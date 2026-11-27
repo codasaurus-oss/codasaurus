@@ -98,6 +98,86 @@ profile, with predictable cost and latency.
 
 ## Target architecture
 
+## One product, two deployment modes
+
+Codasaurus should have one product workflow for every customer. Hosted SaaS and self-hosted
+installations must use the same API contracts, database schema, organization/team model, repository
+onboarding, review profiles, scanner adapters, permissions, audit events, and UI. The deployment
+mode changes who operates the infrastructure, not how a user uses Codasaurus.
+
+### Shared product contract
+
+The following behavior is mandatory in both modes:
+
+- Zitadel-backed sign-in, organization creation, invitations, teams, and capability-based RBAC;
+- GitHub App installation with repository selection, default-branch configuration, and permission
+  preview;
+- identical Fast/Standard/Deep/Custom review profiles;
+- identical LiteLLM model aliases, budget controls, MCP allowlists, scanner execution policies, and
+  finding lifecycle;
+- identical review status, inline comments, checks, SARIF, suppressions, audit history, exports, and
+  retention semantics;
+- identical API versioning and frontend behavior, with feature availability determined by explicit
+  capabilities rather than deployment-specific forks.
+
+### Deployment modes
+
+| Mode | Operated by | Durable services | Product differences |
+| --- | --- | --- | --- |
+| Hosted SaaS | Codasaurus | managed PostgreSQL, Redis, object storage, worker pool, LiteLLM, Zitadel | billing, plan limits, hosted support, managed upgrades |
+| Self-hosted | customer | Docker Compose or Kubernetes PostgreSQL, Redis, object storage, workers, LiteLLM, Zitadel | customer-operated secrets, upgrades, retention, and capacity |
+
+The hosted service is one production profile of the same application, not a separate codebase. A
+self-hosted deployment must be able to run with the same containers and migrations used by the hosted
+environment. Avoid SaaS-only branches in domain logic; use deployment capabilities and policy
+configuration at the boundary.
+
+### Packaging and operations requirements
+
+1. Publish versioned, immutable images for the API, worker, scanner runner, frontend, and optional
+   LiteLLM gateway. Compose is the reference single-node installation; Helm/Kubernetes follows the
+   same images and environment contract.
+2. Ship one migration stream with forward-only, transaction-safe migrations and an explicit supported
+   upgrade path. Hosted migrations run through controlled deployment jobs; self-hosted migrations run
+   through the same image entrypoint or documented command.
+3. Keep provider integrations behind configuration: hosted Zitadel/GitHub/LiteLLM defaults are
+   convenient, while self-hosted users can supply their own endpoints, credentials, storage, and
+   model gateway.
+4. Make all external dependencies replaceable: PostgreSQL, Redis, object storage, Zitadel, LiteLLM,
+   scanner workers, and MCP connectors must have documented hosted and customer-managed options.
+5. Use capability discovery for optional services (object storage, deep scanners, billing, enterprise
+   identity) and show a clear setup action when disabled. Never silently change security behavior.
+6. Provide an install/upgrade/export/restore flow that is tested in Compose and in a production-like
+   multi-worker environment.
+7. Keep tenant and organization identifiers in every durable record, even in a single-organization
+   self-hosted instance. This prevents a later hosted migration from requiring a data-model rewrite.
+
+### Configuration and licensing boundary
+
+Product behavior belongs in versioned application configuration and database-backed organization
+settings. Secrets remain in the configured secret provider; `.env` is only a local bootstrap
+mechanism. Hosted plan enforcement, billing, and support integrations are control-plane modules that
+can be disabled for self-hosting without removing review functionality.
+
+The self-hosted edition must remain operationally complete: users should not be forced to call a
+Codasaurus-hosted endpoint for authentication, reviews, scanner execution, model routing, ticketing,
+or data storage. Optional hosted services can reduce setup effort, but every such dependency needs a
+documented customer-managed alternative.
+
+### Release compatibility
+
+Each release publishes:
+
+- image digests and a compatibility matrix for PostgreSQL, Redis, Zitadel, and LiteLLM;
+- migration notes, rollback boundaries, and backup/restore instructions;
+- a Compose smoke test covering signup, organization/team setup, GitHub repository installation,
+  review execution, scanner profiles, findings, suppression, audit, and teardown;
+- API and frontend contract versions so hosted and self-hosted clients remain aligned.
+
+The acceptance criterion is simple: a user can follow the same journey in both deployment modes and
+reach the same review outcome from the same repository commit, subject only to explicitly configured
+provider or scanner availability.
+
 ```text
 GitHub webhook
   -> durable review job (idempotency key: installation/repository/PR/head SHA)
