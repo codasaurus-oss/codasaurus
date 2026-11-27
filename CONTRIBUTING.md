@@ -61,7 +61,8 @@ The Docker image builds that repository and serves the output; a plain `cargo bu
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 
-# Tests — use a dedicated test database; the suite clears review_jobs
+# Tests — the suite refuses DATABASE_URL and requires a dedicated disposable database
+export CODASAURUS_TEST_DATABASE_URL="postgres://codasaurus:codasaurus@127.0.0.1:5432/codasaurus_test"
 cargo test --locked
 
 # Security and release checks

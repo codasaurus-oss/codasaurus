@@ -1,8 +1,10 @@
 //! End-to-end HTTP harness: every backend route against real Postgres + Redis.
 //!
-//! Run with `DATABASE_URL` and `REDIS_URL` set. All rows use unique suffixes so
+//! Run with `CODASAURUS_TEST_DATABASE_URL` and `REDIS_URL` set. All rows use unique suffixes so
 //! the suite can share one database. Tests are serialized because the app sets
 //! process-wide OIDC/GitHub configuration.
+
+mod common;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
@@ -43,9 +45,7 @@ fn redis_url() -> String {
 }
 
 async fn test_pool() -> db::DbPool {
-    let url = std::env::var("DATABASE_URL")
-        .or_else(|_| std::env::var("CODASAURUS_TEST_DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://codasaurus:codasaurus@127.0.0.1:5432/codasaurus".into());
+    let url = common::database_url();
     db::create_pool(&url)
         .await
         .expect("create postgres test pool")
@@ -2158,8 +2158,7 @@ fn cli_smoke_version_and_health() {
     let stdout = String::from_utf8_lossy(&version.stdout);
     assert!(stdout.contains("codasaurus v"), "version stdout: {stdout}");
 
-    let database_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://codasaurus:codasaurus@127.0.0.1:5432/codasaurus".into());
+    let database_url = common::database_url();
     let health = std::process::Command::new(binary)
         .args(["health", "--host", "127.0.0.1", "--port", "1"])
         .env("DATABASE_URL", database_url)

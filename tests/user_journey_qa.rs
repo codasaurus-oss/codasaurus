@@ -1,5 +1,7 @@
 //! End-to-end QA journey against real Postgres and Redis.
 
+mod common;
+
 use axum::body::Body;
 use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{header, HeaderMap, Request, StatusCode};
@@ -22,9 +24,7 @@ fn unique(prefix: &str) -> String {
 }
 
 fn database_url() -> String {
-    std::env::var("DATABASE_URL")
-        .or_else(|_| std::env::var("CODASAURUS_TEST_DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://codasaurus:codasaurus@127.0.0.1:5432/codasaurus".into())
+    common::database_url()
 }
 
 fn redis_url() -> String {

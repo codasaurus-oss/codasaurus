@@ -1,7 +1,8 @@
 //! Integration tests for auth, webhook security, config wiring, and retry helpers.
 //!
-//! Requires PostgreSQL. Set `DATABASE_URL` or `CODASAURUS_TEST_DATABASE_URL`
-//! (defaults to `postgres://codasaurus:codasaurus@127.0.0.1:5432/codasaurus`).
+//! Requires `CODASAURUS_TEST_DATABASE_URL` pointing to a dedicated disposable database.
+
+mod common;
 
 use axum::body::Body;
 use axum::extract::connect_info::MockConnectInfo;
@@ -15,9 +16,7 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 async fn test_pool() -> db::DbPool {
-    let url = std::env::var("DATABASE_URL")
-        .or_else(|_| std::env::var("CODASAURUS_TEST_DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://codasaurus:codasaurus@127.0.0.1:5432/codasaurus".into());
+    let url = common::database_url();
     db::create_pool(&url)
         .await
         .expect("create postgres test pool")

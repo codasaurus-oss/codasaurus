@@ -343,8 +343,51 @@ pub(crate) use macros::{
 };
 
 #[cfg(test)]
+pub(crate) fn test_database_url() -> String {
+    let test_url = std::env::var("CODASAURUS_TEST_DATABASE_URL")
+        .expect("CODASAURUS_TEST_DATABASE_URL must point to a dedicated disposable test database");
+
+    if std::env::var("DATABASE_URL")
+        .ok()
+        .is_some_and(|runtime_url| same_database_target(&runtime_url, &test_url))
+    {
+        panic!(
+            "CODASAURUS_TEST_DATABASE_URL must not equal DATABASE_URL; use a dedicated test database"
+        );
+    }
+
+    test_url
+}
+
+#[cfg(test)]
+fn same_database_target(left: &str, right: &str) -> bool {
+    let Ok(left) = url::Url::parse(left) else {
+        return false;
+    };
+    let Ok(right) = url::Url::parse(right) else {
+        return false;
+    };
+
+    left.host_str() == right.host_str()
+        && left.port().unwrap_or(5432) == right.port().unwrap_or(5432)
+        && left.path() == right.path()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_database_target_ignores_credentials_and_query_parameters() {
+        assert!(same_database_target(
+            "postgres://app:one@db.example.com:5432/codasaurus?sslmode=require",
+            "postgresql://tests:two@db.example.com/codasaurus"
+        ));
+        assert!(!same_database_target(
+            "postgres://app:one@db.example.com:5432/codasaurus",
+            "postgres://tests:two@db.example.com:5432/codasaurus_test"
+        ));
+    }
 
     #[test]
     fn adds_sslmode_for_remote_hosts() {

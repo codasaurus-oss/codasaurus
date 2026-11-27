@@ -20,6 +20,8 @@ Goal: make the current system measurable and protect behavior before structural 
 
 ### M0-01 — Baseline and repository hygiene (P0)
 
+Status: complete (2026-11-27). Evidence: [implementation baseline](implementation-baseline.md).
+
 Dependencies: none
 
 - Reconcile README, AGENTS, architecture and actual migration paths/configuration.

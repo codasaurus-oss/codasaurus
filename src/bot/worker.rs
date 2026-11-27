@@ -373,11 +373,7 @@ mod tests {
     #[tokio::test]
     async fn enqueue_notifies_ready_listeners() {
         let _guard = crate::db::TEST_POOL_LOCK.lock().await;
-        let url = std::env::var("CODASAURUS_TEST_DATABASE_URL")
-            .or_else(|_| std::env::var("DATABASE_URL"))
-            .unwrap_or_else(|_| {
-                "postgres://codasaurus:codasaurus@127.0.0.1:5432/codasaurus".into()
-            });
+        let url = crate::db::test_database_url();
         let pool = crate::db::create_pool(&url).await.expect("pool");
         let mut listener = sqlx::postgres::PgListener::connect_with(pool.as_pg())
             .await

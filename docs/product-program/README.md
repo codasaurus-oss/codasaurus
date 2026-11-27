@@ -30,6 +30,7 @@ scale, security, compliance, ownership or blast-radius needs justify the operati
 | Document | Purpose |
 | --- | --- |
 | [Proposal](proposal.md) | business problem, outcomes, scope and current-state gap |
+| [Implementation baseline](implementation-baseline.md) | fixed point, repository inventory and initial validation evidence |
 | [System design](system-design.md) | target architecture, ownership, data, security and scale decisions |
 | [Capability specifications](capability-specifications.md) | testable product requirements for every major capability |
 | [Execution plan](execution-plan.md) | dependency-ordered work packages, milestones and release gates |

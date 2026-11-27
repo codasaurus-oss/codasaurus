@@ -1,7 +1,8 @@
 //! Postgres smoke: migrations, queue claim, users/sessions.
 //!
-//! Uses `DATABASE_URL` or `CODASAURUS_TEST_DATABASE_URL`
-//! (defaults to `postgres://codasaurus:codasaurus@127.0.0.1:5432/codasaurus`).
+//! Requires `CODASAURUS_TEST_DATABASE_URL` pointing to a dedicated disposable database.
+
+mod common;
 
 use codasaurus::bot::queue::{self, Outcome};
 use codasaurus::db;
@@ -11,9 +12,7 @@ static TEST_SERIAL: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 fn pg_url() -> String {
-    std::env::var("CODASAURUS_TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://codasaurus:codasaurus@127.0.0.1:5432/codasaurus".into())
+    common::database_url()
 }
 
 #[tokio::test]
