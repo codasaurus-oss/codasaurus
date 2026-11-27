@@ -32,9 +32,8 @@ pub mod oidc;
 pub mod retry;
 pub mod ssrf;
 
-// Cross-cutting support modules. Their implementation surface is kept narrow
-// inside each module; these remain exported for the existing integration
-// harness and downstream embedding users.
+// Cross-cutting support modules. Their implementation surface is crate-local;
+// integration-facing behavior is exposed through the domain modules above.
 pub(crate) mod bot_runtime;
 pub(crate) mod confidence;
 pub(crate) mod context;

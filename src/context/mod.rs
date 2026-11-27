@@ -1,4 +1,4 @@
 //! Repository contribution guidelines and parsed rules.
 
-pub mod guidelines;
-pub mod rules;
+pub(crate) mod guidelines;
+pub(crate) mod rules;
