@@ -88,6 +88,9 @@ cross-tenant fixture data can coexist without uniqueness collisions.
 
 ### M1-02 — Membership authorization (P0)
 
+Status: dashboard sessions resolve the default organization membership and its role. Resource
+scoping, capability evaluation, organization selection and separate operator grants remain open.
+
 Dependencies: M1-01
 
 - Replace instance-global role evaluation with active membership context.

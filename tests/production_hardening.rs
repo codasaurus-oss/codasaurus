@@ -155,7 +155,7 @@ async fn session_tokens_are_random() {
 }
 
 #[tokio::test]
-async fn authenticated_settings_ok() {
+async fn settings_requires_default_organization_membership() {
     let pool = test_pool().await;
     let email = unique_email("settings");
     db::users::create_user(&pool, &email, "password123", "owner")
@@ -163,19 +163,29 @@ async fn authenticated_settings_ok() {
         .unwrap();
     let token = db::sessions::create_session(&pool, &email).await.unwrap();
 
-    let app = app(pool).await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/settings")
-                .header("cookie", format!("codasaurus_session={token}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let app = app(pool.clone()).await;
+    let request = || {
+        Request::builder()
+            .uri("/api/settings")
+            .header("cookie", format!("codasaurus_session={token}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let resp = app.clone().oneshot(request()).await.unwrap();
 
     assert_eq!(resp.status(), StatusCode::OK);
+
+    sqlx::query(
+        "DELETE FROM organization_memberships
+         WHERE user_id = (SELECT id FROM users WHERE email = $1)",
+    )
+    .bind(&email)
+    .execute(pool.as_pg())
+    .await
+    .unwrap();
+
+    let resp = app.oneshot(request()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

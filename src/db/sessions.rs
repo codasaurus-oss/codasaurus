@@ -2,6 +2,14 @@ use crate::db::{db_execute, db_scalar_optional, DbPool};
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct DashboardSessionUser {
+    pub email: String,
+    pub role: String,
+    pub auth_provider: String,
+    pub is_bootstrap: bool,
+}
+
 fn hash_token(token: &str) -> String {
     let digest = Sha256::digest(token.as_bytes());
     hex::encode(digest)
@@ -26,30 +34,29 @@ pub async fn create_session(pool: &DbPool, email: &str) -> Result<String, sqlx::
     Ok(token)
 }
 
-/// Look up a session by raw token. Returns the email if valid and not expired.
+/// Resolve a valid session with access to the default dashboard organization.
 /// Expired rows are pruned by periodic maintenance — not on the hot auth path.
 pub async fn get_session(pool: &DbPool, token: &str) -> Result<Option<String>, sqlx::Error> {
     let token_hash = hash_token(token);
     db_scalar_optional!(
         pool,
         String,
-        "SELECT email FROM sessions WHERE token = ? AND expires_at > NOW()",
+        "SELECT email FROM dashboard_session_memberships WHERE token = ? AND expires_at > NOW()",
         &token_hash
     )
 }
 
-/// Resolve a session and its user in one round-trip.
-pub async fn get_session_user(
+/// Resolve dashboard identity and its membership role in one round-trip.
+pub(crate) async fn get_session_user(
     pool: &DbPool,
     token: &str,
-) -> Result<Option<crate::db::User>, sqlx::Error> {
+) -> Result<Option<DashboardSessionUser>, sqlx::Error> {
     let token_hash = hash_token(token);
     crate::db::db_fetch_optional!(
         pool,
-        crate::db::User,
-        "SELECT u.* FROM sessions s
-         JOIN users u ON u.email = s.email
-         WHERE s.token = ? AND s.expires_at > NOW()",
+        DashboardSessionUser,
+        "SELECT email, role, auth_provider, is_bootstrap
+         FROM dashboard_session_memberships WHERE token = ? AND expires_at > NOW()",
         &token_hash
     )
 }

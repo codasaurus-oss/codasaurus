@@ -9,6 +9,10 @@ IDs on legacy tables because repository, review, job, and settings code still in
 lookups. Identity records and sessions remain instance-wide. Tenant settings in `app_config` still
 need a per-key migration.
 
+Migration 0034 reconciles legacy role changes and makes default-organization membership a
+requirement for dashboard sessions. The compatibility trigger mirrors legacy user creation and role
+changes into that membership. Updating an existing user cannot restore a deleted membership.
+
 ## Deploy and verify
 
 Take a database snapshot before deploying. SQLx applies the migration in one transaction. The

@@ -111,6 +111,44 @@ async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyho
     .await?;
     assert_eq!(joined.rows_affected(), 1);
 
+    // Simulate a role changed by an old binary after version 33 was applied.
+    sqlx::query("UPDATE users SET role = 'maintainer' WHERE email = 'viewer@example.test'")
+        .execute(&mut *tx)
+        .await?;
+    let sessions = FILE_MIGRATOR
+        .iter()
+        .find(|migration| migration.version == 34)
+        .unwrap();
+    sqlx::raw_sql(&sessions.sql).execute(&mut *tx).await?;
+    sqlx::raw_sql(
+        "INSERT INTO sessions (token, email, expires_at)
+         VALUES ('existing-session', 'viewer@example.test', NOW() + INTERVAL '1 day');
+         INSERT INTO users (email, role) VALUES ('new@example.test', 'owner');
+         INSERT INTO sessions (token, email, expires_at)
+         VALUES ('new-session', 'new@example.test', NOW() + INTERVAL '1 day');",
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    let roles: Vec<String> =
+        sqlx::query_scalar("SELECT role FROM dashboard_session_memberships ORDER BY token")
+            .fetch_all(&mut *tx)
+            .await?;
+    assert_eq!(roles, ["maintainer", "owner"]);
+
+    sqlx::raw_sql(
+        "UPDATE users SET role = 'viewer' WHERE email = 'new@example.test';
+         DELETE FROM organization_memberships
+         WHERE user_id = (SELECT id FROM users WHERE email = 'viewer@example.test');
+         UPDATE users SET role = 'owner' WHERE email = 'viewer@example.test';",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let roles: Vec<String> = sqlx::query_scalar("SELECT role FROM dashboard_session_memberships")
+        .fetch_all(&mut *tx)
+        .await?;
+    assert_eq!(roles, ["viewer"]);
+
     tx.rollback().await?;
     Ok(())
 }
