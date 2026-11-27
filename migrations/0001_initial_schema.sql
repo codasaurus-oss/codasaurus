@@ -3,7 +3,7 @@
 -- This migration is intentionally idempotent: existing installations still
 -- pass through the legacy compatibility bridge while new installations get
 -- the same schema from a normal, ordered migration file.
-+CREATE TABLE IF NOT EXISTS schema_version (
+CREATE TABLE IF NOT EXISTS schema_version (
     version BIGINT PRIMARY KEY,
     applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
