@@ -18,7 +18,11 @@ BEGIN
     IF EXISTS (SELECT 1 FROM information_schema.columns c
       WHERE c.table_schema = current_schema() AND c.table_name = item.table_name
         AND c.column_name = item.column_name AND c.data_type = 'text') THEN
+      EXECUTE format('ALTER TABLE %I ALTER COLUMN %I DROP DEFAULT', item.table_name, item.column_name);
       EXECUTE format('ALTER TABLE %I ALTER COLUMN %I TYPE TIMESTAMPTZ USING NULLIF(%I, '''')::timestamptz', item.table_name, item.column_name, item.column_name);
+      IF item.column_name NOT IN ('started_at', 'completed_at') THEN
+        EXECUTE format('ALTER TABLE %I ALTER COLUMN %I SET DEFAULT NOW()', item.table_name, item.column_name);
+      END IF;
     END IF;
   END LOOP;
 END $$;
