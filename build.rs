@@ -2,6 +2,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    // SQLx's embedded migrator reads file-backed migrations at compile time;
+    // explicitly watch the directory so adding a SQL file rebuilds the binary.
+    println!("cargo:rerun-if-changed=migrations/");
+
     // Docker pre-builds the SPA and sets this to skip duplicate work here.
     if std::env::var("CODASAURUS_SKIP_FRONTEND_BUILD").is_ok() {
         println!("cargo:info=Skipping frontend build (CODASAURUS_SKIP_FRONTEND_BUILD=1)");

@@ -2,6 +2,11 @@
 
 use sqlx::PgPool;
 
+/// File-backed SQLx migrations. The legacy runner below remains in place for
+/// the compatibility bridge and will be retired after the historical versions
+/// are split into numbered files.
+pub static FILE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
 const PG_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_version (
     version BIGINT PRIMARY KEY,
@@ -247,6 +252,7 @@ CREATE INDEX IF NOT EXISTS idx_agent_events_type_ts ON agent_events(event_type, 
 "#;
 
 pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
+    FILE_MIGRATOR.run(pool).await?;
     for statement in split_sql(PG_SCHEMA) {
         sqlx::query(&statement).execute(pool).await?;
     }
