@@ -8,6 +8,7 @@ pub mod audit;
 pub mod config;
 pub mod dialect;
 pub mod events;
+pub mod identities;
 pub mod invites;
 pub mod mcp_oauth;
 pub mod migrations;
@@ -15,10 +16,10 @@ pub mod models;
 pub mod repos;
 pub mod reviews;
 pub mod sessions;
+pub mod users;
 
 /// Organization used by existing single-organization installations.
 pub const DEFAULT_ORGANIZATION_ID: &str = "00000000-0000-4000-8000-000000000001";
-pub mod users;
 
 pub use models::*;
 

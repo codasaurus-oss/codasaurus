@@ -26,6 +26,85 @@ fn unique_email(prefix: &str) -> String {
     format!("{prefix}-{}@example.com", uuid::Uuid::new_v4().simple())
 }
 
+#[tokio::test]
+async fn oidc_identity_survives_email_changes_without_linking_existing_accounts() {
+    let pool = test_pool().await;
+    let email = unique_email("oidc");
+    let issuer = "https://id.example.test";
+    let subject = uuid::Uuid::new_v4().to_string();
+    let resolve = db::identities::resolve_oidc_sign_in;
+
+    assert_eq!(
+        resolve(&pool, issuer, &subject, None, true).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve(&pool, issuer, &subject, Some(&email), false)
+            .await
+            .unwrap(),
+        None
+    );
+    let (invite, _) = db::invites::create_invite(
+        &pool,
+        Some(&email),
+        "maintainer",
+        "admin@example.test",
+        7,
+        r#"["repos:read"]"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resolve(&pool, issuer, &subject, Some(&email), false)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(email.as_str())
+    );
+    let (role, capabilities): (String, String) = sqlx::query_as(
+        "SELECT m.role, m.capabilities FROM organization_memberships m
+         JOIN users u ON u.id = m.user_id WHERE u.email = $1",
+    )
+    .bind(&email)
+    .fetch_one(pool.as_pg())
+    .await
+    .unwrap();
+    assert_eq!(role, "maintainer");
+    assert_eq!(capabilities, r#"["repos:read"]"#);
+    let accepted: bool =
+        sqlx::query_scalar("SELECT accepted_at IS NOT NULL FROM invites WHERE id = $1")
+            .bind(invite.id)
+            .fetch_one(pool.as_pg())
+            .await
+            .unwrap();
+    assert!(accepted);
+    assert_eq!(
+        resolve(&pool, issuer, &subject, Some("changed@example.test"), false)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(email.as_str())
+    );
+    assert_eq!(
+        resolve(
+            &pool,
+            "https://other.example.test",
+            &subject,
+            Some(&email),
+            true
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve(&pool, issuer, "different-subject", Some(&email), true)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
 fn redis_url() -> String {
     std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into())
 }

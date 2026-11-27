@@ -340,7 +340,6 @@ pub const ENV_MIRROR_KEYS: &[(&str, &str)] = &[
     ("oidc_redirect_uri", "OIDC_REDIRECT_URI"),
     ("oidc_scopes", "OIDC_SCOPES"),
     ("oidc_allow_open_join", "OIDC_ALLOW_OPEN_JOIN"),
-    ("oidc_allow_unverified_email", "OIDC_ALLOW_UNVERIFIED_EMAIL"),
     ("oidc_allow_public_client", "OIDC_ALLOW_PUBLIC_CLIENT"),
 ];
 

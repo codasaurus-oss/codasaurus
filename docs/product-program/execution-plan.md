@@ -107,6 +107,10 @@ lookup followed by late tenant check; operator permissions cannot be granted by 
 
 ### M1-03 — ZITADEL identity lifecycle (P0)
 
+Status: OIDC account resolution uses verified issuer and subject. The
+[migration runbook](../operations/organization-migration.md) covers legacy account linking.
+Organization lifecycle, provider deactivation, and end-to-end ZITADEL verification remain open.
+
 Dependencies: M1-01, M1-02
 
 - Use stable issuer/subject identity and remove production local-password authority.

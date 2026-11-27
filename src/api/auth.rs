@@ -339,35 +339,21 @@ pub(crate) async fn oidc_callback(
         .ok_or_else(|| ApiError::bad_request("invalid or expired OIDC state"))?;
     let cfg = crate::oidc::OidcConfig::from_env()
         .ok_or_else(|| ApiError::bad_request("OIDC is not configured"))?;
-    let email = crate::oidc::exchange_code(&cfg, &code, &code_verifier)
+    let identity = crate::oidc::exchange_code(&cfg, &code, &code_verifier)
         .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-
-    let existing = db::users::get_user_by_email(&state.pool, &email)
-        .await
-        .map_err(ApiError::internal_error)?;
-    // The user row is only needed for its side effect (create on first OIDC
-    // sign-in); the session below keys off the verified email.
-    if existing.is_none() {
-        match db::invites::accept_oidc(&state.pool, &email)
-            .await
-            .map_err(ApiError::internal_error)?
-        {
-            Some(_) => {}
-            None => {
-                let open_join = crate::util::env_flag("OIDC_ALLOW_OPEN_JOIN");
-                if open_join {
-                    db::users::upsert_oidc_user(&state.pool, &email, "viewer")
-                        .await
-                        .map_err(ApiError::internal_error)?;
-                } else {
-                    return Err(ApiError::bad_request(
-                        "No invite found for this email. Ask an admin for an invite link.",
-                    ));
-                }
-            }
-        }
-    }
+        .map_err(|_| ApiError::bad_request("Unable to verify the identity provider response"))?;
+    let email = db::identities::resolve_oidc_sign_in(
+        &state.pool,
+        &identity.issuer,
+        &identity.subject,
+        identity.verified_email.as_deref(),
+        crate::util::env_flag("OIDC_ALLOW_OPEN_JOIN"),
+    )
+    .await
+    .map_err(ApiError::internal_error)?
+    .ok_or_else(|| {
+        ApiError::forbidden("Sign-in requires a linked account or a verified invited email")
+    })?;
     let token = db::sessions::create_session(&state.pool, &email)
         .await
         .map_err(ApiError::internal_error)?;

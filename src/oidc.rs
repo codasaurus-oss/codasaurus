@@ -4,10 +4,9 @@
 //! `OIDC_CLIENT_SECRET`/`ZITADEL_CLIENT_SECRET`, optional
 //! `OIDC_REDIRECT_URI` / `OIDC_SCOPES` / `PUBLIC_URL`.
 //!
-//! Optional: `OIDC_ALLOW_PUBLIC_CLIENT=1` (empty client secret),
-//! `OIDC_ALLOW_UNVERIFIED_EMAIL=1` (missing `email_verified` claim).
+//! Optional: `OIDC_ALLOW_PUBLIC_CLIENT=1` for an empty client secret.
 //!
-//! ID tokens are verified against the IdP JWKS; email is taken from verified claims.
+//! Account identity comes from a verified ID token. Enrollment requires a verified email.
 
 use anyhow::{bail, Context, Result};
 use argon2::password_hash::rand_core::{OsRng, RngCore};
@@ -96,28 +95,43 @@ struct Discovery {
     token_endpoint: String,
     #[serde(default)]
     jwks_uri: Option<String>,
+    userinfo_endpoint: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct TokenResponse {
     id_token: Option<String>,
+    access_token: Option<String>,
 }
 
-fn id_token_from_response(response: TokenResponse) -> Result<String> {
+fn id_token_from_response(response: &TokenResponse) -> Result<&str> {
     response
         .id_token
+        .as_deref()
         .filter(|token| !token.is_empty())
         .context("OIDC token response missing id_token")
 }
 
-/// The claims this code reads. `iss` and `aud` are deliberately absent: they are
-/// enforced by `Validation::set_issuer` / `set_audience` before decoding, so
-/// carrying unread copies here only invited the question of whether they were.
 #[derive(Debug, Deserialize)]
 struct IdClaims {
+    sub: String,
+    aud: serde_json::Value,
+    azp: Option<String>,
     email: Option<String>,
-    preferred_username: Option<String>,
     email_verified: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct UserInfoClaims {
+    sub: String,
+    email: Option<String>,
+    email_verified: Option<bool>,
+}
+
+pub(crate) struct VerifiedIdentity {
+    pub issuer: String,
+    pub subject: String,
+    pub verified_email: Option<String>,
 }
 
 fn generate_pkce() -> (String, String) {
@@ -168,7 +182,11 @@ pub async fn take_pending(store: &StateStore, state: &str) -> Option<String> {
         .flatten()
 }
 
-pub async fn exchange_code(cfg: &OidcConfig, code: &str, code_verifier: &str) -> Result<String> {
+pub(crate) async fn exchange_code(
+    cfg: &OidcConfig,
+    code: &str,
+    code_verifier: &str,
+) -> Result<VerifiedIdentity> {
     cfg.require_client_secret()?;
     let disc = discover(cfg).await?;
     let jwks_uri = disc
@@ -195,8 +213,26 @@ pub async fn exchange_code(cfg: &OidcConfig, code: &str, code_verifier: &str) ->
         .error_for_status()?
         .json::<TokenResponse>()
         .await?;
-    let id_token = id_token_from_response(resp)?;
-    email_from_verified_jwt(cfg, &id_token, jwks_uri).await
+    let id_token = id_token_from_response(&resp)?;
+    let mut identity = identity_from_verified_jwt(cfg, id_token, jwks_uri).await?;
+    if identity.verified_email.is_none() {
+        if let (Some(endpoint), Some(access_token)) = (&disc.userinfo_endpoint, &resp.access_token)
+        {
+            let userinfo = client
+                .get(endpoint)
+                .bearer_auth(access_token)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<UserInfoClaims>()
+                .await?;
+            if userinfo.sub != identity.subject {
+                bail!("OIDC UserInfo subject does not match the ID token");
+            }
+            identity.verified_email = verified_email(userinfo.email, userinfo.email_verified);
+        }
+    }
+    Ok(identity)
 }
 
 async fn discover(cfg: &OidcConfig) -> Result<Discovery> {
@@ -217,7 +253,11 @@ async fn discover(cfg: &OidcConfig) -> Result<Discovery> {
     Ok(disc)
 }
 
-async fn email_from_verified_jwt(cfg: &OidcConfig, token: &str, jwks_uri: &str) -> Result<String> {
+async fn identity_from_verified_jwt(
+    cfg: &OidcConfig,
+    token: &str,
+    jwks_uri: &str,
+) -> Result<VerifiedIdentity> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()?;
@@ -242,31 +282,37 @@ async fn email_from_verified_jwt(cfg: &OidcConfig, token: &str, jwks_uri: &str) 
     let mut validation = Validation::new(alg);
     validation.set_issuer(std::slice::from_ref(&cfg.issuer));
     validation.set_audience(std::slice::from_ref(&cfg.client_id));
-    // Some IdPs put aud as array — jsonwebtoken handles via set_audience
-    validation.validate_aud = true;
+    validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
 
     let data = decode::<IdClaims>(token, &key, &validation).context("JWT signature verify")?;
-    email_from_claims(&data.claims)
+    identity_from_claims(cfg, data.claims)
 }
 
-fn email_from_claims(claims: &IdClaims) -> Result<String> {
-    if claims.email_verified == Some(false) {
-        bail!("OIDC email_verified claim is false");
+fn identity_from_claims(cfg: &OidcConfig, claims: IdClaims) -> Result<VerifiedIdentity> {
+    if claims.sub.trim().is_empty() || claims.sub.len() > 255 {
+        bail!("invalid OIDC subject");
     }
-    if claims.email_verified.is_none() && !crate::util::env_flag("OIDC_ALLOW_UNVERIFIED_EMAIL") {
-        bail!(
-            "OIDC token missing email_verified claim; set OIDC_ALLOW_UNVERIFIED_EMAIL=1 (or true/yes/on) to allow"
-        );
+    let multiple_audiences = claims.aud.as_array().is_some_and(|values| values.len() > 1);
+    if claims
+        .azp
+        .as_deref()
+        .is_some_and(|azp| azp != cfg.client_id)
+        || (multiple_audiences && claims.azp.is_none())
+    {
+        bail!("OIDC authorized party does not match the client");
     }
-    if let Some(email) = claims.email.as_deref().filter(|e| !e.is_empty()) {
-        return Ok(email.to_string());
-    }
-    if let Some(pref) = claims.preferred_username.as_deref() {
-        if pref.contains('@') {
-            return Ok(pref.to_string());
-        }
-    }
-    bail!("OIDC token has no email claim")
+    Ok(VerifiedIdentity {
+        issuer: cfg.issuer.clone(),
+        subject: claims.sub,
+        verified_email: verified_email(claims.email, claims.email_verified),
+    })
+}
+
+fn verified_email(email: Option<String>, verified: Option<bool>) -> Option<String> {
+    email
+        .filter(|_| verified == Some(true))
+        .map(|email| email.trim().to_lowercase())
+        .filter(|email| email.contains('@') && email.len() <= 254)
 }
 
 #[cfg(test)]
@@ -295,7 +341,7 @@ mod tests {
     fn token_exchange_requires_an_id_token() {
         let response: TokenResponse =
             serde_json::from_str(r#"{"access_token":"access-only"}"#).unwrap();
-        let error = id_token_from_response(response).unwrap_err();
+        let error = id_token_from_response(&response).unwrap_err();
 
         assert!(error.to_string().contains("id_token"), "{error}");
     }
@@ -305,8 +351,31 @@ mod tests {
         let response: TokenResponse =
             serde_json::from_str(r#"{"id_token":"id-token","access_token":"access-token"}"#)
                 .unwrap();
-        let token = id_token_from_response(response).unwrap();
+        let token = id_token_from_response(&response).unwrap();
 
         assert_eq!(token, "id-token");
+    }
+
+    #[test]
+    fn subject_is_required_and_enrollment_email_must_be_verified() {
+        let claims = |sub: &str, email_verified| IdClaims {
+            sub: sub.into(),
+            aud: serde_json::json!(["client", "project"]),
+            azp: Some("client".into()),
+            email: Some("Member@Example.Test".into()),
+            email_verified,
+        };
+        assert!(identity_from_claims(&config(), claims("", Some(true))).is_err());
+        let existing = identity_from_claims(&config(), claims("subject", Some(false))).unwrap();
+        assert_eq!(existing.subject, "subject");
+        assert!(existing.verified_email.is_none());
+        let enrolment = identity_from_claims(&config(), claims("subject", Some(true))).unwrap();
+        assert_eq!(
+            enrolment.verified_email.as_deref(),
+            Some("member@example.test")
+        );
+        let mut wrong_client = claims("subject", Some(true));
+        wrong_client.azp = None;
+        assert!(identity_from_claims(&config(), wrong_client).is_err());
     }
 }

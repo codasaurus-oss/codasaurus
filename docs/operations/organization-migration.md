@@ -17,6 +17,15 @@ Migration 0035 provides the resolved organization to dashboard resource queries.
 enforces matching organization IDs between repositories, reviews, and findings while preserving
 finding deletion when its review is deleted.
 
+Migration 0037 changes OIDC account resolution to the verified issuer and subject. Existing email-only
+OIDC accounts need an operator to verify the exact issuer, subject and local user ID in the identity
+provider before inserting their mapping into `oidc_identities`. Never derive the subject from email.
+Keep a tested local recovery account until the mapping is verified. New accounts require a verified
+email and a pending invite unless open join is explicitly enabled. ZITADEL can supply the email via
+UserInfo, whose subject must match the ID token. The former unverified-email option has no effect.
+[OpenID Connect claim stability](https://openid.net/specs/openid-connect-core-1_0.html#ClaimStability)
+and [ZITADEL claims](https://zitadel.com/docs/apis/openidoauth/claims).
+
 ## Deploy and verify
 
 Take a database snapshot before deploying. SQLx applies the migration in one transaction. The
