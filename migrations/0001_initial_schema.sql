@@ -58,9 +58,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_reviews_repo_pr_sha
 CREATE TABLE IF NOT EXISTS findings (
     id BIGSERIAL PRIMARY KEY,
     review_id BIGINT NOT NULL REFERENCES reviews(id) ON DELETE CASCADE,
-    -- Per review, not global: the same finding recurs on every push, and a
-    -- global UNIQUE made the second review's whole batch insert fail.
-    fingerprint TEXT,
+    fingerprint TEXT UNIQUE,
     file_path TEXT NOT NULL,
     line_start INTEGER,
     line_end INTEGER,
@@ -77,8 +75,7 @@ CREATE TABLE IF NOT EXISTS findings (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_findings_review_fingerprint
-    ON findings(review_id, fingerprint);
+CREATE INDEX IF NOT EXISTS idx_findings_fingerprint ON findings(fingerprint);
 CREATE INDEX IF NOT EXISTS idx_findings_review ON findings(review_id);
 CREATE INDEX IF NOT EXISTS idx_findings_severity ON findings(severity);
 CREATE INDEX IF NOT EXISTS idx_findings_detector ON findings(detector);
@@ -109,9 +106,8 @@ CREATE TABLE IF NOT EXISTS users (
     id BIGSERIAL PRIMARY KEY,
     email TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL DEFAULT '',
-    role TEXT NOT NULL DEFAULT 'owner' CHECK (role IN ('owner', 'maintainer', 'viewer')),
+    role TEXT NOT NULL DEFAULT 'admin' CHECK (role IN ('admin', 'viewer')),
     auth_provider TEXT NOT NULL DEFAULT 'local',
-    is_bootstrap BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -123,20 +119,6 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
-
-CREATE TABLE IF NOT EXISTS invites (
-    id BIGSERIAL PRIMARY KEY,
-    token_hash TEXT UNIQUE NOT NULL,
-    email TEXT,
-    role TEXT NOT NULL CHECK (role IN ('owner', 'maintainer', 'viewer')),
-    created_by TEXT NOT NULL,
-    expires_at TIMESTAMPTZ NOT NULL,
-    accepted_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE INDEX IF NOT EXISTS idx_invites_pending
-    ON invites (expires_at ASC) WHERE accepted_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
     delivery_id TEXT PRIMARY KEY,
@@ -165,16 +147,12 @@ CREATE INDEX IF NOT EXISTS idx_reviewed_commits_in_progress
 
 CREATE TABLE IF NOT EXISTS dismissed_findings (
     fingerprint TEXT NOT NULL,
-    repo_full_name TEXT NOT NULL DEFAULT '',
     detector TEXT NOT NULL,
     file TEXT NOT NULL,
     line INTEGER NOT NULL,
     message TEXT NOT NULL,
     dismissed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    pr_number BIGINT,
-    dismissed_by TEXT,
-    is_maintainer BOOLEAN NOT NULL DEFAULT FALSE,
-    PRIMARY KEY (repo_full_name, fingerprint)
+    PRIMARY KEY (fingerprint)
 );
 
 CREATE TABLE IF NOT EXISTS learned_rules (
@@ -184,23 +162,11 @@ CREATE TABLE IF NOT EXISTS learned_rules (
     message_pattern TEXT,
     action TEXT NOT NULL DEFAULT 'ignore',
     reason TEXT NOT NULL DEFAULT '',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    match_count BIGINT NOT NULL DEFAULT 0,
-    last_matched_at TIMESTAMPTZ,
-    repo_full_name TEXT,
-    status TEXT NOT NULL DEFAULT 'approved',
-    source_count INTEGER NOT NULL DEFAULT 0,
-    approved_at TIMESTAMPTZ,
-    archived_at TIMESTAMPTZ
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_dismissed_detector ON dismissed_findings(detector);
 CREATE INDEX IF NOT EXISTS idx_learned_detector ON learned_rules(detector);
--- Learning scope chain lookups (global '' -> org 'owner/' -> repo 'owner/repo').
-CREATE INDEX IF NOT EXISTS idx_dismissed_findings_scope
-    ON dismissed_findings ((COALESCE(repo_full_name, '')), detector);
-CREATE INDEX IF NOT EXISTS idx_learned_rules_scope
-    ON learned_rules ((COALESCE(repo_full_name, '')), status, detector);
 
 CREATE TABLE IF NOT EXISTS review_jobs (
     id BIGSERIAL PRIMARY KEY,
