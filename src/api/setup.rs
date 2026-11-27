@@ -58,16 +58,6 @@ pub struct LlmBody {
     pub model_alias: Option<String>,
 }
 
-/// LiteLLM needs an explicit provider prefix even for names containing `/`.
-fn upstream_model_name(provider: &str, upstream: &str) -> String {
-    let prefix = format!("{provider}/");
-    if upstream.starts_with(&prefix) {
-        upstream.to_string()
-    } else {
-        format!("{prefix}{upstream}")
-    }
-}
-
 #[derive(Clone, Debug)]
 struct ManagedModel {
     alias: String,
@@ -176,7 +166,7 @@ async fn provision_models(
         for (index, (alias, upstream, _)) in selections.into_iter().enumerate() {
             let request = crate::llm::gateway::ModelRequest {
                 alias: alias.clone(),
-                upstream: upstream_model_name(provider, &upstream),
+                upstream: crate::llm::gateway::qualify_model(provider, &upstream),
                 api_key: key.to_string(),
                 api_base: api_base.clone(),
             };
@@ -200,7 +190,7 @@ async fn provision_models(
             models.push(ManagedModel {
                 alias,
                 id,
-                upstream: upstream_model_name(provider, &upstream),
+                upstream: crate::llm::gateway::qualify_model(provider, &upstream),
             });
         }
         let aliases: Vec<String> = models.iter().map(|model| model.alias.clone()).collect();
@@ -1653,11 +1643,11 @@ mod tests {
     #[test]
     fn upstream_model_name_is_provider_prefixed() {
         assert_eq!(
-            upstream_model_name("openrouter", "liquid/lfm-3-1.7b:free"),
+            crate::llm::gateway::qualify_model("openrouter", "liquid/lfm-3-1.7b:free"),
             "openrouter/liquid/lfm-3-1.7b:free"
         );
         assert_eq!(
-            upstream_model_name("openrouter", "openrouter/foo"),
+            crate::llm::gateway::qualify_model("openrouter", "openrouter/foo"),
             "openrouter/foo"
         );
     }

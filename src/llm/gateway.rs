@@ -45,6 +45,16 @@ pub(crate) fn is_embedding_model_mode(mode: &str) -> bool {
     mode == "embedding"
 }
 
+/// Return the LiteLLM provider-qualified model name used in model requests.
+pub(crate) fn qualify_model(provider: &str, model: &str) -> String {
+    let prefix = format!("{provider}/");
+    if model.starts_with(&prefix) {
+        model.to_string()
+    } else {
+        format!("{prefix}{model}")
+    }
+}
+
 fn path_category(path: &str) -> Option<&'static str> {
     let path = path.trim_end_matches('/').to_ascii_lowercase();
     if path.ends_with("/embeddings") {
