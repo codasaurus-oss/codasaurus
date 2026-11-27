@@ -98,14 +98,18 @@ pub(crate) async fn require_organization(
             "Insufficient permissions for this action",
         ));
     }
-    Ok(OrganizationAccess {
+    Ok(access(user))
+}
+
+fn access(user: db::sessions::DashboardSessionUser) -> OrganizationAccess {
+    OrganizationAccess {
         user: UserView {
             email: user.email,
             role: normalize_role(&user.role).to_string(),
             is_bootstrap: user.is_bootstrap,
         },
         organization_id: user.organization_id,
-    })
+    }
 }
 
 pub async fn require_owner(state: &AppState, headers: &HeaderMap) -> Result<UserView, ApiError> {
@@ -145,54 +149,75 @@ pub async fn require_review_read(
     Ok((access, review))
 }
 
-/// Capability defaults for an invited role; explicit grants are additive and
-/// cannot exceed what the role already permits.
-pub fn preset_capabilities(role: &str, extra: &[String]) -> Vec<String> {
-    let mut caps: Vec<String> = match role {
-        "maintainer" => [
-            "repos:read",
-            "repos:write",
-            "reviews:read",
-            "reviews:write",
-            "settings:read",
-            "mcp:write",
-            "tickets:write",
-        ]
-        .iter()
-        .map(|value| value.to_string())
-        .collect(),
-        "owner" => vec!["*".into()],
-        _ => ["repos:read", "reviews:read"]
-            .iter()
-            .map(|value| value.to_string())
-            .collect(),
-    };
-    for cap in extra {
-        if !caps.contains(cap) {
-            caps.push(cap.clone());
+/// Delegable tenant actions. Setup, credential management, and account
+/// administration continue to use their dedicated role gates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) enum Capability {
+    #[serde(rename = "repos:write")]
+    RepositoryWrite,
+    #[serde(rename = "reviews:write")]
+    ReviewWrite,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct ExplicitGrants {
+    version: u8,
+    additional: Vec<Capability>,
+}
+
+impl ExplicitGrants {
+    pub(crate) fn new(additional: &[Capability]) -> Self {
+        Self {
+            version: 1,
+            additional: [Capability::RepositoryWrite, Capability::ReviewWrite]
+                .into_iter()
+                .filter(|grant| additional.contains(grant))
+                .collect(),
         }
     }
-    caps
+}
+
+pub(crate) fn effective_grants(role: &str, stored: &str) -> Vec<Capability> {
+    match role {
+        "owner" | "admin" | "maintainer" => {
+            vec![Capability::RepositoryWrite, Capability::ReviewWrite]
+        }
+        "viewer" => serde_json::from_str::<ExplicitGrants>(stored)
+            .ok()
+            .filter(|grants| grants.version == 1)
+            .map_or_else(Vec::new, |grants| grants.additional),
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) async fn require_capability(
+    state: &AppState,
+    headers: &HeaderMap,
+    action: Capability,
+) -> Result<OrganizationAccess, ApiError> {
+    let user = session_user(&state.pool, headers).await?;
+    if !effective_grants(&user.role, &user.capabilities).contains(&action) {
+        return Err(ApiError::forbidden(
+            "Insufficient permissions for this action",
+        ));
+    }
+    Ok(access(user))
 }
 
 #[cfg(test)]
 mod capability_tests {
-    use super::preset_capabilities;
+    use super::{effective_grants, Capability};
 
     #[test]
-    fn role_presets_are_unchanged_without_overrides() {
+    fn delegation_does_not_inherit_ambiguous_legacy_grants() {
+        let grants = r#"{"version":1,"additional":["repos:write"]}"#;
         assert_eq!(
-            preset_capabilities("viewer", &[]),
-            vec!["repos:read", "reviews:read"]
+            effective_grants("viewer", grants),
+            [Capability::RepositoryWrite]
         );
-        assert!(preset_capabilities("maintainer", &[]).contains(&"repos:write".into()));
-        assert_eq!(preset_capabilities("owner", &[]), vec!["*".to_string()]);
-    }
-
-    #[test]
-    fn explicit_grants_are_additive() {
-        let caps = preset_capabilities("viewer", &["tickets:write".into()]);
-        assert!(caps.contains(&"tickets:write".into()));
-        assert!(caps.contains(&"repos:read".into()));
+        assert!(effective_grants("viewer", r#"["*","repos:write"]"#).is_empty());
+        assert!(effective_grants("viewer", r#"{"version":1,"additional":["*"]}"#).is_empty());
+        assert!(effective_grants("unknown", grants).is_empty());
+        assert!(effective_grants("maintainer", "[]").contains(&Capability::ReviewWrite));
     }
 }

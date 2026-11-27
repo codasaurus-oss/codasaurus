@@ -415,7 +415,7 @@ async fn maintainer_cannot_invite_but_can_list_repos() {
 }
 
 #[tokio::test]
-async fn invite_accept_creates_session() {
+async fn invite_accept_creates_session_with_only_the_granted_capability() {
     let pool = test_pool().await;
     let owner_email = unique_email("owner");
     db::users::create_user(&pool, &owner_email, "password123", "owner")
@@ -427,7 +427,7 @@ async fn invite_accept_creates_session() {
         "viewer",
         &owner_email,
         7,
-        "[]",
+        r#"{"version":1,"additional":["repos:write"]}"#,
     )
     .await
     .unwrap();
@@ -438,8 +438,9 @@ async fn invite_accept_creates_session() {
         .unwrap();
     let guest_email = pending.email.clone().unwrap();
 
-    let app = app(pool).await;
+    let app = app(pool.clone()).await;
     let resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -458,8 +459,46 @@ async fn invite_accept_creates_session() {
         .unwrap_or("");
     assert!(
         set_cookie.contains("codasaurus_session="),
-        "missing session cookie for {guest_email}: {set_cookie}"
+        "missing session cookie for {guest_email}"
     );
+    let cookie = set_cookie.split(';').next().unwrap();
+    let delete_missing = || {
+        Request::builder()
+            .method("DELETE")
+            .uri("/api/repos/999999999")
+            .header("cookie", cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let authorized = app.clone().oneshot(delete_missing()).await.unwrap();
+    assert_eq!(authorized.status(), StatusCode::NOT_FOUND);
+    let unrelated = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/reviews/dismiss")
+                .header("cookie", cookie)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"fingerprint":"abcdefgh"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unrelated.status(), StatusCode::FORBIDDEN);
+
+    let user = db::users::get_user_by_email(&pool, &guest_email)
+        .await
+        .unwrap()
+        .unwrap();
+    db::users::update_user_role(&pool, user.id, "maintainer")
+        .await
+        .unwrap();
+    db::users::update_user_role(&pool, user.id, "viewer")
+        .await
+        .unwrap();
+    let revoked = app.oneshot(delete_missing()).await.unwrap();
+    assert_eq!(revoked.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -699,7 +738,7 @@ async fn viewer_repo_and_review_reads_go_through_policy() {
         .unwrap_err();
     assert!(matches!(err, api::errors::ApiError::Unauthorized(_)));
 
-    let app = app(pool).await;
+    let app = app(pool.clone()).await;
     let repo_resp = app
         .clone()
         .oneshot(
@@ -714,6 +753,7 @@ async fn viewer_repo_and_review_reads_go_through_policy() {
     assert_eq!(repo_resp.status(), StatusCode::OK);
 
     let review_resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri(format!("/api/reviews/{}", review.id))
@@ -724,6 +764,47 @@ async fn viewer_repo_and_review_reads_go_through_policy() {
         .await
         .unwrap();
     assert_eq!(review_resp.status(), StatusCode::OK);
+
+    sqlx::query("UPDATE users SET capabilities = $1 WHERE email = $2")
+        .bind(r#"{"version":1,"additional":["reviews:write"]}"#)
+        .bind(&email)
+        .execute(pool.as_pg())
+        .await
+        .unwrap();
+    let fingerprint = format!("{}:scope-proof", review.id);
+    sqlx::query(
+        "INSERT INTO findings (review_id, fingerprint, file_path, severity, detector, message)
+         VALUES ($1, $2, 'src/lib.rs', 'info', 'scope-fixture', 'fixture')",
+    )
+    .bind(review.id)
+    .bind(&fingerprint)
+    .execute(pool.as_pg())
+    .await
+    .unwrap();
+    let request = |repo: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/api/reviews/dismiss")
+            .header("cookie", format!("codasaurus_session={token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"fingerprint": fingerprint, "repo": repo, "file": "forged"})
+                    .to_string(),
+            ))
+            .unwrap()
+    };
+    let wrong_repo = app.clone().oneshot(request("other/repo")).await.unwrap();
+    assert_eq!(wrong_repo.status(), StatusCode::NOT_FOUND);
+    let valid = app.oneshot(request(&repo.full_name)).await.unwrap();
+    assert_eq!(valid.status(), StatusCode::OK);
+    let file: String = sqlx::query_scalar(
+        "SELECT file FROM dismissed_findings WHERE repo_full_name = $1 AND fingerprint = 'scope-proof'",
+    )
+    .bind(&repo.full_name)
+    .fetch_one(pool.as_pg())
+    .await
+    .unwrap();
+    assert_eq!(file, "src/lib.rs");
 }
 
 #[tokio::test]

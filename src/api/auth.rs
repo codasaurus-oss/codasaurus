@@ -69,6 +69,7 @@ pub struct UserInfo {
     pub auth_provider: Option<String>,
     #[serde(default)]
     pub is_bootstrap: bool,
+    pub(crate) capabilities: Vec<rbac::Capability>,
 }
 
 #[derive(Deserialize)]
@@ -222,6 +223,10 @@ pub(crate) async fn login(
     let token = db::sessions::create_session(&state.pool, &user.email)
         .await
         .map_err(ApiError::internal_error)?;
+    let user = db::sessions::get_session_user(&state.pool, &token)
+        .await
+        .map_err(ApiError::internal_error)?
+        .ok_or_else(|| ApiError::unauthorized("Authentication required"))?;
     db::audit::log_event(
         &state.pool,
         "user.login",
@@ -240,6 +245,7 @@ pub(crate) async fn login(
                 role: rbac::normalize_role(&user.role).to_string(),
                 auth_provider: None,
                 is_bootstrap: user.is_bootstrap,
+                capabilities: rbac::effective_grants(&user.role, &user.capabilities),
             },
         }),
     ))
@@ -260,6 +266,7 @@ pub(crate) async fn me(
                     role: rbac::normalize_role(&user.role).to_string(),
                     auth_provider: Some(user.auth_provider),
                     is_bootstrap: user.is_bootstrap,
+                    capabilities: rbac::effective_grants(&user.role, &user.capabilities),
                 }),
             });
         }

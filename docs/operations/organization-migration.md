@@ -26,6 +26,11 @@ UserInfo, whose subject must match the ID token. The former unverified-email opt
 [OpenID Connect claim stability](https://openid.net/specs/openid-connect-core-1_0.html#ClaimStability)
 and [ZITADEL claims](https://zitadel.com/docs/apis/openidoauth/claims).
 
+Migration 0038 exposes membership grants to authorization. Existing grant arrays retain role
+defaults because they mix defaults with explicit choices. New invites can delegate repository
+editing and removal or finding moderation. A member with delegated moderation must identify an
+existing finding in their organization's repository. Changing a member's role clears explicit grants.
+
 ## Deploy and verify
 
 Take a database snapshot before deploying. SQLx applies the migration in one transaction. The

@@ -201,24 +201,59 @@ pub(crate) async fn dismiss_finding(
     headers: axum::http::HeaderMap,
     Json(body): Json<DismissBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let user = super::rbac::require_maintainer(&state, &headers).await?;
-    let fp = body.fingerprint.trim();
+    let access =
+        super::rbac::require_capability(&state, &headers, super::rbac::Capability::ReviewWrite)
+            .await?;
+    let stored_fingerprint = body.fingerprint.trim();
+    let fp = stored_fingerprint
+        .rsplit(':')
+        .next()
+        .unwrap_or(stored_fingerprint);
     if fp.len() < 8 {
         return Err(ApiError::bad_request("fingerprint too short"));
     }
-    // Strip review_id: prefix if present from DB storage
-    let fp = fp.rsplit(':').next().unwrap_or(fp);
+    let delegated_finding = if access.user.role == "viewer" {
+        let repo = body
+            .repo
+            .as_deref()
+            .ok_or_else(|| ApiError::bad_request("A repository is required"))?;
+        let finding = crate::db::db_fetch_optional!(
+            &state.pool,
+            (String, String, i64),
+            "SELECT f.detector, f.file_path, r.pr_number
+             FROM findings f
+             JOIN reviews r ON r.organization_id = f.organization_id AND r.id = f.review_id
+             JOIN repos p ON p.organization_id = r.organization_id AND p.id = r.repo_id
+             WHERE f.organization_id = ?::text::uuid AND p.full_name = ? AND f.fingerprint = ?
+             ORDER BY r.id DESC LIMIT 1",
+            &access.organization_id,
+            repo,
+            stored_fingerprint
+        )?;
+        Some(finding.ok_or_else(|| ApiError::not_found("Finding not found"))?)
+    } else {
+        None
+    };
+    let (detector, file, pr_number) = if let Some((detector, file, pr)) = &delegated_finding {
+        (detector.as_str(), file.as_str(), Some(*pr))
+    } else {
+        (
+            body.detector.as_deref().unwrap_or("manual"),
+            body.file.as_deref().unwrap_or(""),
+            body.pr_number,
+        )
+    };
     let store = LearningStore::from_pool(&state.pool);
     store
         .dismiss_fingerprint_for_repo(
             fp,
-            body.detector.as_deref().unwrap_or("manual"),
-            body.file.as_deref().unwrap_or(""),
+            detector,
+            file,
             body.message.as_deref().unwrap_or("dismissed via dashboard"),
             body.repo.as_deref(),
-            body.pr_number,
-            Some(user.email.as_str()),
-            true, // dashboard dismiss requires maintainer
+            pr_number,
+            Some(access.user.email.as_str()),
+            true, // dashboard dismissal is a trusted moderation action
         )
         .await
         .map_err(ApiError::internal_error)?;

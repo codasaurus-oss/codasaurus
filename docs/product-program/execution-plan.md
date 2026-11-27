@@ -91,8 +91,9 @@ cross-tenant fixture data can coexist without uniqueness collisions.
 
 Status: dashboard sessions resolve the default organization membership and its role. Repository
 reads, updates and deletion, review reads, finding exports, audit reads and dashboard rollups use
-that organization in their SQL predicates. Remaining work includes repository sync, other protected resources,
-capability evaluation, organization selection and separate operator grants.
+that organization in their SQL predicates. New invites can delegate repository editing and finding
+moderation, with matching controls in the dashboard. Remaining work includes repository sync,
+team/repository assignments, other protected resources, organization selection and separate operator grants.
 
 Dependencies: M1-01
 

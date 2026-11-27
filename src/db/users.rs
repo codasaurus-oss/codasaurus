@@ -203,7 +203,9 @@ pub async fn update_user_role(pool: &DbPool, id: i64, role: &str) -> Result<User
     db_fetch_one!(
         pool,
         User,
-        "UPDATE users SET role = ? WHERE id = ? RETURNING *",
+        "UPDATE users SET role = ?, capabilities = CASE WHEN role = ? THEN capabilities ELSE '[]' END
+         WHERE id = ? RETURNING *",
+        role,
         role,
         id
     )

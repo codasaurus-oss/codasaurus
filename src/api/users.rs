@@ -61,7 +61,7 @@ pub struct CreateInviteBody {
     pub email: Option<String>,
     pub role: String,
     #[serde(default)]
-    pub capabilities: Vec<String>,
+    pub(crate) capabilities: Vec<rbac::Capability>,
 }
 
 #[derive(Deserialize)]
@@ -134,17 +134,15 @@ pub(crate) async fn create_invite(
         }
     }
 
+    let grants = serde_json::to_string(&rbac::ExplicitGrants::new(&body.capabilities))
+        .map_err(ApiError::internal_error)?;
     let (invite, raw) = db::invites::create_invite(
         &state.pool,
         email.as_deref(),
         &body.role,
         &actor.email,
         7,
-        &serde_json::to_string(&super::rbac::preset_capabilities(
-            &body.role,
-            &body.capabilities,
-        ))
-        .unwrap_or_else(|_| "[]".into()),
+        &grants,
     )
     .await
     .map_err(ApiError::internal_error)?;

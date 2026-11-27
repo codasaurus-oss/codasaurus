@@ -204,7 +204,7 @@ pub(crate) async fn update_repo(
     Json(body): Json<UpdateRepoBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let access =
-        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Maintainer)
+        super::rbac::require_capability(&state, &headers, super::rbac::Capability::RepositoryWrite)
             .await?;
     // Don't persist broken JSON the dashboard could never parse back.
     if !body.config_json.trim().is_empty()
@@ -242,7 +242,7 @@ pub(crate) async fn delete_repo(
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let access =
-        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Maintainer)
+        super::rbac::require_capability(&state, &headers, super::rbac::Capability::RepositoryWrite)
             .await?;
     if !db::repos::delete_repo(&state.pool, &access.organization_id, id).await? {
         return Err(ApiError::not_found(format!("Repo {id} not found")));
