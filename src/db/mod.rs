@@ -1,3 +1,9 @@
+//! PostgreSQL persistence boundary.
+//!
+//! Query modules are grouped by aggregate (`repos`, `reviews`, `users`, and
+//! queue/session support). Schema evolution is file-backed in `migrations/`;
+//! this module does not embed SQL migration source.
+
 pub mod audit;
 pub mod config;
 pub mod dialect;

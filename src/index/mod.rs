@@ -1,4 +1,7 @@
-//! Whole-repo symbol graph index: tree-sitter extraction + Postgres store.
+//! Whole-repo symbol index: tree-sitter extraction, embeddings, and storage.
+//!
+//! Extraction is pure; persistence and semantic search are isolated in their
+//! respective submodules so review code can use deterministic extraction alone.
 
 pub mod embed;
 pub mod extract;

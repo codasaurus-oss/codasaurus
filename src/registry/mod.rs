@@ -1,8 +1,7 @@
-//! Package registry + OSV lookups.
+//! External package and vulnerability metadata providers.
 //!
-//! Async is the source of truth (org-scale reviews). Sync wrappers use
-//! `block_on` for sync callers; the bot already runs detectors in
-//! `spawn_blocking`, so sync wrappers there are safe.
+//! Provider-specific request/response parsing lives in child modules; shared
+//! retry, cache, offline, and client policy remains here.
 
 use crate::retry::{is_reqwest_error_retryable, retry_async, RetryConfig};
 use anyhow::{Context, Result};

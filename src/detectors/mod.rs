@@ -1,3 +1,9 @@
+//! Tier-1, deterministic review detectors.
+//!
+//! Detectors consume parsed files and return findings. They should not depend
+//! on HTTP handlers or mutate durable application state; provider lookups are
+//! isolated behind the registry boundary.
+
 use crate::config::Config;
 use crate::learning::store::LearningStore;
 use crate::parser::ParsedFile;

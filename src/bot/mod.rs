@@ -1,3 +1,9 @@
+//! Webhook-driven review orchestration.
+//!
+//! This module owns review lifecycle policy, queue workers, GitHub calls, and
+//! comment rendering. Persistence remains in [`crate::db`], while pure finding
+//! generation stays in [`crate::detectors`].
+
 use axum::{http::StatusCode, Json};
 use serde::Deserialize;
 use std::collections::HashMap;

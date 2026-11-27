@@ -1,5 +1,7 @@
-//! LLM operations. Provider, model and fallback choice live in the gateway; this
-//! module only sends the aliases the operator configured and parses replies.
+//! LiteLLM-backed inference boundary.
+//!
+//! Provider/model selection belongs to the gateway; this module owns request
+//! shaping, prompts, schemas, budget accounting, and response validation.
 
 pub mod budget;
 mod client;

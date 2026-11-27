@@ -1,3 +1,5 @@
+//! Learned review rules and their durable lifecycle.
+
 pub mod mine;
 pub mod store;
 
