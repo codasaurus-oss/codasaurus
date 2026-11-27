@@ -36,6 +36,12 @@ configuration path; unrelated user changes preserved.
 
 ### M0-02 — Contract and decision records (P0)
 
+Status: complete (2026-11-27). Evidence: [ADR 0002](../adr/0002-tenant-identity-authorization.md),
+[ADR 0003](../adr/0003-durable-review-execution.md),
+[ADR 0004](../adr/0004-scanner-evidence-isolation.md),
+[ADR 0005](../adr/0005-litellm-mcp-authority.md), and
+[ADR 0006](../adr/0006-api-data-release-contract.md).
+
 Dependencies: M0-01
 
 - Accept ADRs for tenancy/RLS, authorization, job state, scanner sandbox, finding identity, artifacts,
