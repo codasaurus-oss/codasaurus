@@ -1,0 +1,3 @@
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS confidence INTEGER;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS judge_rationale TEXT;
+INSERT INTO schema_version(version) VALUES (18) ON CONFLICT DO NOTHING;

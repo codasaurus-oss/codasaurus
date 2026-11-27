@@ -50,10 +50,8 @@ CREATE TABLE IF NOT EXISTS reviews (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_reviews_status ON reviews(status);
 CREATE INDEX IF NOT EXISTS idx_reviews_created ON reviews(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_reviews_repo_created ON reviews(repo_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_reviews_repo_status ON reviews(repo_id, status);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_reviews_repo_pr_sha
     ON reviews(repo_id, pr_number, pr_head_sha);
 

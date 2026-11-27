@@ -16,6 +16,7 @@ use http_body_util::BodyExt;
 use sha2::Sha256;
 use tower::ServiceExt;
 
+use codasaurus::bot::queue;
 use codasaurus::bot::BotConfig;
 use codasaurus::db;
 use codasaurus::learning::store::LearningStore;
@@ -2203,4 +2204,116 @@ async fn manual_default_branch_survives_sync() {
     let stored = db::repos::get_repo(&pool, repo.id).await.unwrap().unwrap();
     assert_eq!(stored.default_branch.as_deref(), Some("develop"));
     db::repos::delete_repo(&pool, repo.id).await.unwrap();
+}
+
+/// Release-gate journey for a clean instance: the bootstrap owner can sign in,
+/// persist wizard configuration, retain a synced repository, enqueue and
+/// complete a review, and leave no fixture rows behind.
+#[tokio::test]
+async fn full_user_journey_bootstrap_auth_config_sync_review_teardown() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = test_pool().await;
+    let email = unique_email("e2e-owner");
+    let repo_name = unique("e2e-repo");
+    let owner = db::users::create_user(&pool, &email, PASSWORD, "owner")
+        .await
+        .expect("bootstrap owner");
+    sqlx::query("UPDATE users SET is_bootstrap = TRUE WHERE id = $1")
+        .bind(owner.id)
+        .execute(pool.as_pg())
+        .await
+        .expect("persist bootstrap flag");
+    let token = db::sessions::create_session(&pool, &email)
+        .await
+        .expect("create session");
+    let app = app(pool.clone()).await;
+
+    let me = call(&app, req("GET", "/api/auth/me", Some(&token), None)).await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.body);
+    assert!(me.body.contains(&email), "{}", me.body);
+    let bootstrap: bool = sqlx::query_scalar("SELECT is_bootstrap FROM users WHERE id = $1")
+        .bind(owner.id)
+        .fetch_one(pool.as_pg())
+        .await
+        .expect("read bootstrap flag");
+    assert!(bootstrap);
+
+    let llm = call(
+        &app,
+        req(
+            "POST",
+            "/api/setup/llm",
+            Some(&token),
+            Some(serde_json::json!({"provider":"litellm","model":"e2e-review"})),
+        ),
+    )
+    .await;
+    assert_eq!(llm.status, StatusCode::OK, "{}", llm.body);
+    assert_eq!(
+        db::config::get_config(&pool, "llm_model")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("e2e-review")
+    );
+
+    let repo = db::repos::create_repo(
+        &pool,
+        &db::models::RepoCreate {
+            github_id: Some((uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64),
+            full_name: format!("e2e/{repo_name}"),
+            owner: "e2e".into(),
+            name: repo_name.clone(),
+            default_branch: Some("main".into()),
+            installation_id: 7,
+            private: true,
+        },
+    )
+    .await
+    .expect("persist synced repository");
+    let repos = call(&app, req("GET", "/api/repos", Some(&token), None)).await;
+    assert_eq!(repos.status, StatusCode::OK, "{}", repos.body);
+    assert!(repos.body.contains(&repo.full_name), "{}", repos.body);
+
+    let job_id = queue::enqueue(&pool, &repo.full_name, 1, "e2e-sha", Some(7), "opened")
+        .await
+        .expect("enqueue review");
+    let claimed = queue::claim_next(&pool, 600)
+        .await
+        .expect("claim review")
+        .expect("queued review");
+    assert_eq!(claimed.id, job_id);
+    assert!(queue::mark_done(&pool, job_id, &claimed.lease_id)
+        .await
+        .expect("complete review"));
+    let status: String = sqlx::query_scalar("SELECT status FROM review_jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_one(pool.as_pg())
+        .await
+        .expect("persist review status");
+    assert_eq!(status, "done");
+
+    sqlx::query("DELETE FROM review_jobs WHERE id = $1")
+        .bind(job_id)
+        .execute(pool.as_pg())
+        .await
+        .expect("teardown review");
+    sqlx::query("DELETE FROM sessions WHERE token = $1")
+        .bind(&token)
+        .execute(pool.as_pg())
+        .await
+        .expect("teardown session");
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(owner.id)
+        .execute(pool.as_pg())
+        .await
+        .expect("teardown owner");
+    sqlx::query("DELETE FROM repos WHERE id = $1")
+        .bind(repo.id)
+        .execute(pool.as_pg())
+        .await
+        .expect("teardown repository");
+    db::config::delete_config(&pool, "llm_model")
+        .await
+        .expect("teardown configuration");
 }

@@ -1,0 +1,14 @@
+ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS lease_id UUID;
+ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS leased_until TIMESTAMPTZ;
+ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS run_at TIMESTAMPTZ;
+ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS max_attempts INTEGER NOT NULL DEFAULT 5;
+ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS priority SMALLINT NOT NULL DEFAULT 100;
+ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS queue_name TEXT NOT NULL DEFAULT 'reviews';
+UPDATE review_jobs SET run_at = COALESCE(updated_at, created_at) WHERE run_at IS NULL;
+ALTER TABLE review_jobs ALTER COLUMN run_at SET DEFAULT NOW();
+ALTER TABLE review_jobs ALTER COLUMN run_at SET NOT NULL;
+ALTER TABLE review_jobs DROP CONSTRAINT IF EXISTS review_jobs_status_check;
+ALTER TABLE review_jobs ADD CONSTRAINT review_jobs_status_check CHECK(status IN ('pending','running','done','failed','dead'));
+CREATE INDEX IF NOT EXISTS idx_review_jobs_ready ON review_jobs(queue_name, priority, run_at, id) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_review_jobs_dead ON review_jobs(queue_name, status, updated_at) WHERE status = 'dead';
+INSERT INTO schema_version(version) VALUES (27) ON CONFLICT DO NOTHING;

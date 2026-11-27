@@ -25,6 +25,12 @@ small test count.
 Every removed test must be classified as duplicate, implementation-detail, or
 superseded, and its important assertion must remain covered elsewhere.
 
+Migration cutover classification: the five tests for `split_sql`, the
+`v22_needs_run` helper, and source-string version markers were implementation
+detail tests. They were removed with the Rust compatibility runner; SQLx now
+parses/checksums the numbered files and the database smoke/E2E tests exercise
+the applied schema and idempotent startup behavior.
+
 ## Runner and gates
 
 The stable default remains Cargo's test harness. `cargo-nextest` may be used in

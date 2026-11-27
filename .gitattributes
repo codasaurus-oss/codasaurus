@@ -1,0 +1,2 @@
+# SQLx migration checksums must not vary by developer/editor line endings.
+*.sql text eol=lf
