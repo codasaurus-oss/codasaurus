@@ -3,6 +3,9 @@
 Status: proposed architecture and delivery plan  
 Scope: Rust backend, review workers, scanner integrations, SaaS product foundations, and the existing React dashboard contract.
 
+The product operating model, configuration boundary, complete customer journey, scanner portfolio,
+and release acceptance bar are defined in [Product Platform Plan 1.0](product-platform-plan-1.0.md).
+
 ## Executive decision
 
 Codasaurus should become a review orchestration platform, not a collection of tightly coupled
