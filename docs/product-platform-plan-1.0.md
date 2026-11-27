@@ -3,6 +3,9 @@
 Status: proposed  
 Companion: [Improvement Plan 1.0](improvement-plan-1.0.md)
 
+The detailed onboarding, recurring journeys, navigation, owner administration, operator console, and
+visual direction are defined in [Product User Journey and Administration](product-user-journey.md).
+
 ## Product definition
 
 Codasaurus is a GitHub-native pull-request review platform. It combines deterministic code review,
