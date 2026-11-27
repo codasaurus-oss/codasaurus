@@ -1,7 +1,9 @@
 # Codasaurus Product Platform Plan 1.0
 
-Status: proposed  
-Companion: [Improvement Plan 1.0](improvement-plan-1.0.md)
+Status: accepted product direction
+
+Companions: [Improvement Plan 1.0](improvement-plan-1.0.md) and
+[ADR 0001: Rust product platform](adr/0001-rust-product-platform.md)
 
 The detailed onboarding, recurring journeys, navigation, owner administration, operator console, and
 visual direction are defined in [Product User Journey and Administration](product-user-journey.md).
@@ -33,6 +35,29 @@ review execution, evidence and remediation, governance, usage, and support diagn
    capability-scoped, tenant-scoped, auditable, and revocable.
 6. **A review fails safely.** Tool, model, queue, or publication failure leaves a visible terminal
    status with retry diagnostics; it never silently marks a pull request clean.
+7. **Build a business, not bespoke deployments.** Onboarding, entitlements, billing, support,
+   upgrades, telemetry, and enterprise controls are repeatable product capabilities. Customer-specific
+   needs become safe configuration available to a market segment, not private forks.
+8. **Keep Rust authoritative.** Rust owns tenant policy, durable review state, evidence, usage, and
+   audit. Separate process roles by measured load and isolation needs; do not rewrite in Django or
+   create microservices before a proven boundary pays for its operational cost.
+
+## Commercial operating model
+
+The product must support acquisition, activation, conversion, retention, expansion, and support—not
+only review execution. The shared platform therefore includes:
+
+- product analytics for signup-to-install conversion, time to first review, weekly active
+  repositories, finding outcomes, retention, cost-to-serve, and plan expansion signals;
+- plans, trials, entitlements, quotas, usage warnings, invoices, and predictable overage behavior;
+- tenant-aware support diagnostics, redacted bundles, time-bound audited support access, service
+  status, and incident communication;
+- privacy, retention, export, deletion, data residency, and enterprise procurement evidence;
+- one release train and compatibility policy for hosted and self-hosted customers.
+
+Customer value and business health are reviewed together: review precision, accepted remediation,
+coverage and latency sit beside activation, retention, gross margin, support burden, and expansion.
+Shipping more findings or scanners is not success when it increases noise or cost without retention.
 
 ## Common customer journey
 
@@ -217,6 +242,24 @@ metrics, traces, alerting, and audit export.
 Compose is the developer/small-installation reference. Helm/Kubernetes is the production reference.
 Both consume the same pinned images, migration stream, API contract, and environment schema.
 
+The first production topology is a modular Rust system with separately scalable API, review-worker,
+and scanner-runner process roles. It is deliberately not a fleet of independently versioned
+microservices. Extract a network service only when measurements show distinct scaling, security,
+compliance, ownership, or blast-radius requirements that cannot be met by the existing boundary.
+
+Scale decisions follow the bottleneck: API replicas for request traffic, fair review workers for queue
+depth, tool-specific pools for scanner resource profiles, LiteLLM controls for model concurrency and
+budget, and object storage for large evidence. Database indexes, replicas, and partitioning require
+query and workload evidence rather than speculative complexity.
+
+Every tenant-owned row and job carries `organization_id`; authorization begins from explicit tenant
+context. PostgreSQL row-level security is added as defense in depth only after tenant ownership and a
+non-bypass deployment role are verified. Cross-tenant negative tests remain the primary release gate.
+
+OpenTelemetry correlates webhook ingress through queue, scanners, LiteLLM, validation, and GitHub
+publication. Tenant-safe metrics expose queue age, review latency, scanner/model cost, failure and
+quality signals so capacity and unit economics can be managed from the same evidence.
+
 ## Hosted SaaS control plane
 
 Hosted-only work remains at a narrow boundary: plans, payment/tax/invoices, trials and overages,
@@ -270,6 +313,21 @@ Exit: the model cannot bypass authorization or gate policy; each AI finding is r
 
 Exit: hosted and self-hosted organizations complete the full review/governance journey without a code fork.
 
+### Release F — staged commercial launch
+
+- Pass internal alpha, design-partner alpha, closed beta, public beta, and general-availability gates
+  defined in [ADR 0001](adr/0001-rust-product-platform.md).
+- Validate plan packaging and willingness to pay with measured usage and support cost before locking
+  long-term pricing.
+- Publish security, privacy, data handling, support, status, upgrade and compatibility commitments.
+- Exercise incident response, backup restore, release rollback, tenant export/deletion, abuse handling,
+  and customer-approved support access.
+- Publish immutable images, SBOMs and build provenance, and align the development lifecycle with NIST
+  SSDF and SLSA.
+
+Exit: paid customers can onboard, receive value, understand usage and limits, obtain support, upgrade
+or leave safely, while Codasaurus can operate the service within measured reliability and margin goals.
+
 ## Production acceptance scorecard
 
 - Fresh install to first review passes an end-to-end test for hosted-like and self-hosted configurations.
@@ -279,6 +337,10 @@ Exit: hosted and self-hosted organizations complete the full review/governance j
 - Backup/restore and migrations are tested from the prior supported release.
 - Rust, frontend, API-contract, Compose, and isolated full end-to-end gates are green.
 - Release artifacts are pinned and carry upgrade notes, compatibility matrix, and provenance where available.
+- Activation, retention, cost per completed review, model/scanner spend, support burden, and plan
+  entitlement behavior are observable per tenant without exposing customer source or secrets.
+- Commercial launch gates include billing sandbox/production checks, privacy/export/deletion,
+  incident communication, support access, and restore/rollback exercises—not only CI success.
 
 ## Immediate decisions
 
@@ -288,4 +350,6 @@ Exit: hosted and self-hosted organizations complete the full review/governance j
 4. Select tools by licensing review and benchmarks, not stars or trend.
 5. Keep the Rust control plane authoritative for tenancy, policy, review state, evidence, and audit;
    external tools remain replaceable analyzers.
+6. Use [ADR 0001](adr/0001-rust-product-platform.md) as the architecture and commercial-launch
+   decision record; revisit it only with measured delivery, reliability, scale, or unit-economics data.
 

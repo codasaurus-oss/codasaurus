@@ -1,5 +1,10 @@
 # Codasaurus Improvement Plan 1.0
 
+Architecture and commercial launch decisions are governed by
+[ADR 0001: Keep Rust as the Codasaurus product platform](adr/0001-rust-product-platform.md) and the
+[Product Platform Plan](product-platform-plan-1.0.md). This plan improves one commercial product,
+not a hobby project or a collection of customer-specific deployments.
+
 Status: proposed architecture and delivery plan  
 Scope: Rust backend, review workers, scanner integrations, SaaS product foundations, and the existing React dashboard contract.
 
