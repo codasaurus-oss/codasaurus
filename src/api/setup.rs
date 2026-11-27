@@ -1510,12 +1510,13 @@ pub(crate) async fn setup_admin(
     headers: axum::http::HeaderMap,
     Json(body): Json<AdminBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    // Only allow first owner without auth; subsequent creates require owner.
+    // The bootstrap secret creates the first operator. Subsequent uses of
+    // this instance setup route require the existing operator.
     let owner_exists = db::users::owner_exists(&state.pool)
         .await
         .map_err(setup_db_error)?;
     if owner_exists {
-        super::rbac::require_owner(&state, &headers).await?;
+        super::rbac::require_instance_operator(&state, &headers).await?;
         validate_admin_body(&body)?;
     } else {
         first_owner_gate(&state.redis, peer, &headers, &body).await?;

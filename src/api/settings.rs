@@ -30,7 +30,6 @@ const OIDC_KEYS: &[&str] = &[
     "oidc_redirect_uri",
     "oidc_scopes",
     "oidc_allow_open_join",
-    "oidc_allow_unverified_email",
     "oidc_allow_public_client",
 ];
 
@@ -116,7 +115,6 @@ const ALLOWED_KEYS: &[&str] = &[
     "oidc_redirect_uri",
     "oidc_scopes",
     "oidc_allow_open_join",
-    "oidc_allow_unverified_email",
     "oidc_allow_public_client",
 ];
 
@@ -149,7 +147,7 @@ pub(crate) async fn get_settings(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    super::rbac::require_maintainer(&state, &headers).await?;
+    let actor = super::rbac::require_maintainer(&state, &headers).await?;
     let entries = db::config::get_all_config(&state.pool).await?;
 
     // Never expose connection strings or retired keys (still present on upgraded
@@ -159,11 +157,14 @@ pub(crate) async fn get_settings(
         "llm_base_url",
         "allow_local_llm",
         "openrouter_api_key",
+        "oidc_allow_unverified_email",
     ];
 
     let mut map = serde_json::Map::new();
     for entry in entries {
-        if HIDDEN_KEYS.contains(&entry.key.as_str()) {
+        if HIDDEN_KEYS.contains(&entry.key.as_str())
+            || (!actor.is_bootstrap && OIDC_KEYS.contains(&entry.key.as_str()))
+        {
             continue;
         }
         let value = mask_if_sensitive(&entry.key, entry.value);
@@ -172,7 +173,7 @@ pub(crate) async fn get_settings(
 
     // Fill missing mirrors from process env so the form shows effective values.
     for (db_key, env_key) in db::config::ENV_MIRROR_KEYS {
-        if map.contains_key(*db_key) {
+        if map.contains_key(*db_key) || (!actor.is_bootstrap && OIDC_KEYS.contains(db_key)) {
             continue;
         }
         if let Ok(val) = std::env::var(env_key) {
@@ -285,7 +286,6 @@ fn validate_setting(key: &str, value: &str) -> Result<(), ApiError> {
         | "insecure_cookies"
         | "secure_cookies"
         | "oidc_allow_open_join"
-        | "oidc_allow_unverified_email"
         | "oidc_allow_public_client"
         | "offline_mode" => parse_boolish(value, key)?,
         "public_url" | "oidc_redirect_uri" if !value.trim().is_empty() => {
@@ -322,10 +322,15 @@ pub(crate) async fn set_setting(
     Path(key): Path<String>,
     Json(body): Json<SetSettingBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let actor = super::rbac::require_owner(&state, &headers).await?;
     if !ALLOWED_KEYS.contains(&key.as_str()) {
+        super::rbac::require_owner(&state, &headers).await?;
         return Err(ApiError::bad_request(format!("Unknown setting: {key}")));
     }
+    let actor = if OIDC_KEYS.contains(&key.as_str()) {
+        super::rbac::require_instance_operator(&state, &headers).await?
+    } else {
+        super::rbac::require_owner(&state, &headers).await?
+    };
     // Don't persist the masked placeholder from GET /settings.
     // Empty `metrics_token` clears the token; other secrets keep prior values when blank.
     if SENSITIVE_KEYS.contains(&key.as_str()) {
@@ -537,7 +542,7 @@ pub(crate) async fn delete_oidc_settings(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let actor = super::rbac::require_owner(&state, &headers).await?;
+    let actor = super::rbac::require_instance_operator(&state, &headers).await?;
     clear_mirrored_keys(&state.pool, OIDC_KEYS).await?;
     db::audit::log_event(
         &state.pool,
@@ -559,7 +564,7 @@ pub(crate) async fn test_oidc_connection(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    super::rbac::require_maintainer(&state, &headers).await?;
+    super::rbac::require_instance_operator(&state, &headers).await?;
 
     let issuer = config_or_env(&state.pool, "oidc_issuer", "OIDC_ISSUER")
         .await

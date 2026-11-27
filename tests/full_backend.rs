@@ -163,6 +163,14 @@ async fn seed_user(pool: &db::DbPool, role: &str) -> (String, String, i64) {
     (email, token, user.id)
 }
 
+async fn seed_operator(pool: &db::DbPool) -> String {
+    let email = unique_email("operator");
+    db::users::create_bootstrap_owner(pool, &email, PASSWORD)
+        .await
+        .unwrap();
+    db::sessions::create_session(pool, &email).await.unwrap()
+}
+
 async fn seed_repo(pool: &db::DbPool) -> db::models::Repo {
     let name = unique("repo");
     db::repos::create_repo(
@@ -763,7 +771,8 @@ async fn setup_endpoints_database_llm_public_url() {
 async fn setup_endpoints_github_and_admin_freeze() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = test_pool().await;
-    let (_email, token, _id) = seed_user(&pool, "owner").await;
+    let token = seed_operator(&pool).await;
+    let (_, tenant_owner, _) = seed_user(&pool, "owner").await;
     let app = app(pool.clone()).await;
 
     let setup_no_auth = call(
@@ -825,6 +834,18 @@ async fn setup_endpoints_github_and_admin_freeze() {
     )
     .await;
     assert_eq!(no_auth.status, StatusCode::UNAUTHORIZED, "{}", no_auth.body);
+
+    let denied = call(
+        &app,
+        req(
+            "POST",
+            "/api/setup/admin",
+            Some(&tenant_owner),
+            Some(serde_json::json!({"email": new_admin, "password": PASSWORD})),
+        ),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.body);
 
     let with_owner = call(
         &app,
@@ -1517,6 +1538,7 @@ async fn settings_endpoints_destructive_connection_clears() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = test_pool().await;
     let (_owner, owner_token, _) = seed_user(&pool, "owner").await;
+    let operator_token = seed_operator(&pool).await;
     let (_viewer, viewer_token, _) = seed_user(&pool, "viewer").await;
     let app = app(pool.clone()).await;
 
@@ -1535,6 +1557,32 @@ async fn settings_endpoints_destructive_connection_clears() {
     let denied = call(
         &app,
         req("DELETE", "/api/settings/oidc", Some(&viewer_token), None),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.body);
+    let tenant_owner_settings =
+        call(&app, req("GET", "/api/settings", Some(&owner_token), None)).await;
+    assert_eq!(tenant_owner_settings.status, StatusCode::OK);
+    assert!(!tenant_owner_settings.body.contains("oidc_client_id"));
+    let denied_write = call(
+        &app,
+        req(
+            "PUT",
+            "/api/settings/oidc_client_id",
+            Some(&owner_token),
+            Some(serde_json::json!({"value": "unapproved"})),
+        ),
+    )
+    .await;
+    assert_eq!(
+        denied_write.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        denied_write.body
+    );
+    let denied = call(
+        &app,
+        req("DELETE", "/api/settings/oidc", Some(&owner_token), None),
     )
     .await;
     assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.body);
@@ -1557,7 +1605,7 @@ async fn settings_endpoints_destructive_connection_clears() {
 
     let oidc = call(
         &app,
-        req("DELETE", "/api/settings/oidc", Some(&owner_token), None),
+        req("DELETE", "/api/settings/oidc", Some(&operator_token), None),
     )
     .await;
     assert_eq!(oidc.status, StatusCode::OK, "{}", oidc.body);
@@ -2039,6 +2087,17 @@ async fn users_endpoints_team_and_invites() {
             .unwrap()
             .is_bootstrap
     );
+    let former_operator = call(
+        &app,
+        req(
+            "POST",
+            format!("/api/users/{}/transfer-bootstrap", target.id),
+            Some(&actor_token),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(former_operator.status, StatusCode::FORBIDDEN);
 
     let remove = call(
         &app,

@@ -116,6 +116,17 @@ pub async fn require_owner(state: &AppState, headers: &HeaderMap) -> Result<User
     require_role(&state.pool, headers, MinRole::Owner).await
 }
 
+pub(crate) async fn require_instance_operator(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<UserView, ApiError> {
+    let user = session_user(&state.pool, headers).await?;
+    if !user.is_bootstrap {
+        return Err(ApiError::forbidden("Instance operator access required"));
+    }
+    Ok(access(user).user)
+}
+
 pub async fn require_maintainer(
     state: &AppState,
     headers: &HeaderMap,

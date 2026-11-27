@@ -267,12 +267,7 @@ pub(crate) async fn transfer_bootstrap(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let actor = rbac::require_owner(&state, &headers).await?;
-    if !actor.is_bootstrap {
-        return Err(ApiError::forbidden(
-            "Only the bootstrap owner can transfer that role",
-        ));
-    }
+    let actor = rbac::require_instance_operator(&state, &headers).await?;
     let target = db::users::get_user_by_id(&state.pool, id)
         .await?
         .ok_or_else(|| ApiError::not_found("User not found"))?;
@@ -284,7 +279,9 @@ pub(crate) async fn transfer_bootstrap(
             "Bootstrap can only transfer to another owner",
         ));
     }
-    let updated = db::users::transfer_bootstrap(&state.pool, id).await?;
+    let updated = db::users::transfer_bootstrap(&state.pool, &actor.email, id)
+        .await?
+        .ok_or_else(|| ApiError::forbidden("Operator or recipient changed during transfer"))?;
     audit_user(&state.pool, "user.bootstrap_transfer", &actor.email, id).await;
     Ok(Json(user_json(&updated)))
 }

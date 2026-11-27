@@ -35,6 +35,11 @@ Migration 0039 revokes dashboard sessions when their default membership is remov
 membership requires a new sign-in. PostgreSQL session expiration and cookie lifetime now share
 `CODASAURUS_SESSION_MAX_AGE_SECS` for newly issued sessions.
 
+The existing bootstrap assignment is the instance operator grant. An ordinary organization owner
+can manage members through invitations. Only the operator can write, test, read, or clear instance
+OIDC settings, use the setup admin route after bootstrap, or transfer the operator grant. Transfers
+validate the current grant and receiving owner in one transaction.
+
 ## Deploy and verify
 
 Take a database snapshot before deploying. SQLx applies the migration in one transaction. The

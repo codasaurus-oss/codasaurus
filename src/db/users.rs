@@ -204,29 +204,51 @@ pub async fn update_user_role(pool: &DbPool, id: i64, role: &str) -> Result<User
         pool,
         User,
         "UPDATE users SET role = ?, capabilities = CASE WHEN role = ? THEN capabilities ELSE '[]' END
-         WHERE id = ? RETURNING *",
+         WHERE id = ? AND (NOT is_bootstrap OR ? = 'owner') RETURNING *",
         role,
         role,
-        id
+        id,
+        role
     )
 }
 
 /// Move the bootstrap flag to another user (must already be an owner).
-pub async fn transfer_bootstrap(pool: &DbPool, to_user_id: i64) -> Result<User, sqlx::Error> {
-    sqlx::query_as(
-        "WITH cleared AS (
-           UPDATE users SET is_bootstrap = FALSE WHERE is_bootstrap = TRUE
-         )
-         UPDATE users SET is_bootstrap = TRUE, role = 'owner'
-         WHERE id = $1 RETURNING *",
+pub async fn transfer_bootstrap(
+    pool: &DbPool,
+    from_email: &str,
+    to_user_id: i64,
+) -> Result<Option<User>, sqlx::Error> {
+    let mut tx = pool.as_pg().begin().await?;
+    let cleared =
+        sqlx::query("UPDATE users SET is_bootstrap = FALSE WHERE email = $1 AND is_bootstrap")
+            .bind(from_email)
+            .execute(&mut *tx)
+            .await?;
+    if cleared.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let target = sqlx::query_as(
+        "UPDATE users SET is_bootstrap = TRUE
+         WHERE id = $1 AND role = 'owner' AND email <> $2 RETURNING *",
     )
     .bind(to_user_id)
-    .fetch_one(pool.as_pg())
-    .await
+    .bind(from_email)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if target.is_some() {
+        tx.commit().await?;
+    } else {
+        tx.rollback().await?;
+    }
+    Ok(target)
 }
 
 pub async fn delete_user(pool: &DbPool, id: i64) -> Result<bool, sqlx::Error> {
-    let n = db_execute!(pool, "DELETE FROM users WHERE id = ?", id)?;
+    let n = db_execute!(
+        pool,
+        "DELETE FROM users WHERE id = ? AND NOT is_bootstrap",
+        id
+    )?;
     Ok(n > 0)
 }
 
