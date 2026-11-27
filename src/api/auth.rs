@@ -32,10 +32,6 @@ fn provider_managed() -> bool {
     zitadel_managed() && crate::oidc::OidcConfig::enabled()
 }
 
-fn session_max_age() -> u64 {
-    crate::env::u64("CODASAURUS_SESSION_MAX_AGE_SECS", 604_800)
-}
-
 fn login_rate_limit() -> u32 {
     crate::env::u32("CODASAURUS_LOGIN_RATE_LIMIT", 10)
 }
@@ -130,7 +126,7 @@ fn cookie_should_be_secure() -> bool {
 fn set_cookie(token: &str) -> String {
     let mut cookie = format!(
         "{SESSION_COOKIE}={token}; HttpOnly; Path=/; Max-Age={}; SameSite=Lax",
-        session_max_age()
+        db::sessions::max_age_secs()
     );
     if cookie_should_be_secure() {
         cookie.push_str("; Secure");
@@ -144,6 +140,13 @@ fn clear_cookie() -> String {
         cookie.push_str("; Secure");
     }
     cookie
+}
+
+fn session_error(error: sqlx::Error) -> ApiError {
+    match error {
+        sqlx::Error::RowNotFound => ApiError::unauthorized("Authentication required"),
+        error => ApiError::internal_error(error),
+    }
 }
 
 fn auth_rate_key(peer: IpAddr, headers: &axum::http::HeaderMap, email: &str) -> String {
@@ -222,7 +225,7 @@ pub(crate) async fn login(
     // request, not return 200 with a cleared cookie that looks logged out.
     let token = db::sessions::create_session(&state.pool, &user.email)
         .await
-        .map_err(ApiError::internal_error)?;
+        .map_err(session_error)?;
     let user = db::sessions::get_session_user(&state.pool, &token)
         .await
         .map_err(ApiError::internal_error)?
@@ -363,7 +366,7 @@ pub(crate) async fn oidc_callback(
     })?;
     let token = db::sessions::create_session(&state.pool, &email)
         .await
-        .map_err(ApiError::internal_error)?;
+        .map_err(session_error)?;
     db::audit::log_event(&state.pool, "user.login", Some(&email), Some("user"), None).await;
     let cookie = set_cookie(&token);
     Ok((
@@ -465,7 +468,7 @@ pub(crate) async fn accept_invite(
 
     let session = db::sessions::create_session(&state.pool, &user.email)
         .await
-        .map_err(ApiError::internal_error)?;
+        .map_err(session_error)?;
     db::audit::log_event(
         &state.pool,
         "user.accept",

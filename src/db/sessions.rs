@@ -17,21 +17,38 @@ fn hash_token(token: &str) -> String {
     hex::encode(digest)
 }
 
+pub(crate) fn max_age_secs() -> i64 {
+    crate::env::u64("CODASAURUS_SESSION_MAX_AGE_SECS", 604_800).min(i32::MAX as u64) as i64
+}
+
 /// Create a session for the given email. Returns the raw session token (cookie value).
-/// Only the SHA-256 hash is stored in the database. Sessions expire after 7 days.
+/// Only the SHA-256 hash is stored. Issuance and membership revocation synchronize
+/// on the membership row, and the database uses the same lifetime as the cookie.
 pub async fn create_session(pool: &DbPool, email: &str) -> Result<String, sqlx::Error> {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
     let token = hex::encode(bytes);
     let token_hash = hash_token(&token);
 
-    db_execute!(
+    let inserted = db_execute!(
         pool,
-        "INSERT INTO sessions (token, email, expires_at)
-         VALUES (?, ?, NOW() + INTERVAL '7 days')",
+        "WITH account AS MATERIALIZED (
+             SELECT id, email FROM users WHERE email = ? FOR KEY SHARE
+         )
+         INSERT INTO sessions (token, email, expires_at)
+         SELECT ?, u.email, NOW() + (?::bigint * INTERVAL '1 second')
+         FROM account AS u
+         JOIN organization_memberships AS m ON m.user_id = u.id
+         WHERE m.organization_id = ?::text::uuid
+         FOR KEY SHARE OF m",
+        email,
         &token_hash,
-        email
+        max_age_secs(),
+        super::DEFAULT_ORGANIZATION_ID
     )?;
+    if inserted == 0 {
+        return Err(sqlx::Error::RowNotFound);
+    }
 
     Ok(token)
 }

@@ -31,6 +31,10 @@ defaults because they mix defaults with explicit choices. New invites can delega
 editing and removal or finding moderation. A member with delegated moderation must identify an
 existing finding in their organization's repository. Changing a member's role clears explicit grants.
 
+Migration 0039 revokes dashboard sessions when their default membership is removed. Restoring
+membership requires a new sign-in. PostgreSQL session expiration and cookie lifetime now share
+`CODASAURUS_SESSION_MAX_AGE_SECS` for newly issued sessions.
+
 ## Deploy and verify
 
 Take a database snapshot before deploying. SQLx applies the migration in one transaction. The

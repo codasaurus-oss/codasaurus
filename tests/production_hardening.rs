@@ -263,6 +263,27 @@ async fn settings_requires_default_organization_membership() {
     .await
     .unwrap();
 
+    let resp = app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE email = $1")
+        .bind(&email)
+        .fetch_one(pool.as_pg())
+        .await
+        .unwrap();
+    assert_eq!(sessions, 0);
+    assert!(matches!(
+        db::sessions::create_session(&pool, &email).await,
+        Err(sqlx::Error::RowNotFound)
+    ));
+    sqlx::query(
+        "INSERT INTO organization_memberships (organization_id, user_id, role)
+         SELECT $1::text::uuid, id, role FROM users WHERE email = $2",
+    )
+    .bind(db::DEFAULT_ORGANIZATION_ID)
+    .bind(&email)
+    .execute(pool.as_pg())
+    .await
+    .unwrap();
     let resp = app.oneshot(request()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
