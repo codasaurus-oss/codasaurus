@@ -36,14 +36,15 @@ pub async fn emit_llm_call(
 }
 
 /// Sum estimated spend for the last ~24 hours for operator telemetry.
-pub async fn spend_usd_last_day(pool: &DbPool) -> f64 {
+pub async fn spend_usd_last_day(pool: &DbPool, organization_id: &str) -> f64 {
     db_scalar!(
         pool,
         f64,
         "SELECT COALESCE(SUM(cost_usd_est), 0)::float8
          FROM agent_events
-         WHERE event_type = 'llm.call'
-           AND ts >= NOW() - INTERVAL '1 day'"
+         WHERE organization_id = ?::text::uuid AND event_type = 'llm.call'
+           AND ts >= NOW() - INTERVAL '1 day'",
+        organization_id
     )
     .unwrap_or(0.0)
 }

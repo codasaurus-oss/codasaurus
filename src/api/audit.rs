@@ -29,28 +29,26 @@ pub(crate) async fn list_audit(
     headers: axum::http::HeaderMap,
     Query(params): Query<ListAuditParams>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    super::rbac::require_maintainer(&state, &headers).await?;
+    let access =
+        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Maintainer)
+            .await?;
     let limit = params.per_page.or(params.limit).unwrap_or(50).clamp(1, 500);
     let offset = if let Some(page) = params.page {
-        ((page.max(1) - 1) * limit).max(0)
+        (page.max(1) - 1).saturating_mul(limit)
     } else {
         params.offset.unwrap_or(0).max(0)
     };
     let event_type = params.event_type.as_deref();
 
     let (entries, total) = tokio::join!(
-        db::audit::list_audit_entries(&state.pool, event_type, limit, offset),
-        async {
-            match event_type {
-                Some(et) => crate::db::db_scalar!(
-                    &state.pool,
-                    i64,
-                    "SELECT COUNT(*) FROM audit_log WHERE event_type = ?",
-                    et
-                ),
-                None => crate::db::db_scalar!(&state.pool, i64, "SELECT COUNT(*) FROM audit_log"),
-            }
-        },
+        db::audit::list_audit_entries(
+            &state.pool,
+            &access.organization_id,
+            event_type,
+            limit,
+            offset
+        ),
+        db::audit::count_audit_entries(&state.pool, &access.organization_id, event_type),
     );
     let entries = entries?;
     let total = total?;

@@ -567,6 +567,49 @@ async fn viewer_repo_and_review_reads_go_through_policy() {
     assert!(read.is_ok());
     assert_eq!(read.unwrap().1.review.repo_id, repo.id);
 
+    let owner = db::DEFAULT_ORGANIZATION_ID;
+    let other = uuid::Uuid::new_v4().to_string();
+    for (organization_id, expected) in [(owner, true), (&other, false)] {
+        let repos = db::repos::list_repos(&pool, organization_id).await.unwrap();
+        assert_eq!(repos.iter().any(|row| row.id == repo.id), expected);
+        let reviews = db::reviews::list_reviews(
+            &pool,
+            organization_id,
+            Some(repo.id),
+            Some("pending"),
+            20,
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reviews.iter().any(|row| row.review.id == review.id),
+            expected
+        );
+        assert_eq!(
+            db::reviews::count_reviews(&pool, organization_id, Some(repo.id), Some("pending"))
+                .await
+                .unwrap(),
+            i64::from(expected),
+        );
+        assert_eq!(
+            db::reviews::get_review_with_repo(&pool, organization_id, review.id)
+                .await
+                .unwrap()
+                .is_some(),
+            expected,
+        );
+    }
+    assert!(
+        !db::repos::update_repo(&pool, &other, repo.id, "", true, Some("wrong-branch"))
+            .await
+            .unwrap()
+    );
+    assert!(!db::repos::delete_repo(&pool, &other, repo.id)
+        .await
+        .unwrap());
+    assert!(require_repo_read(&state, &headers, repo.id).await.is_ok());
+
     let empty = axum::http::HeaderMap::new();
     let err = require_repo_read(&state, &empty, repo.id)
         .await

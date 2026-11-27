@@ -301,9 +301,16 @@ async fn bulk_repo_upsert_preserves_local_config_and_active_state() {
     .await
     .expect("create existing repo");
     let config = r#"{"checks":{"secrets":false}}"#;
-    db::repos::update_repo(&pool, existing.id, config, true, None)
-        .await
-        .expect("configure existing repo");
+    db::repos::update_repo(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        existing.id,
+        config,
+        true,
+        None,
+    )
+    .await
+    .expect("configure existing repo");
 
     let affected = db::repos::upsert_repos(
         &pool,
@@ -349,10 +356,10 @@ async fn bulk_repo_upsert_preserves_local_config_and_active_state() {
         .expect("inserted repo");
     assert!(!inserted.active);
 
-    db::repos::delete_repo(&pool, updated.id)
+    db::repos::delete_repo(&pool, db::DEFAULT_ORGANIZATION_ID, updated.id)
         .await
         .expect("cleanup");
-    db::repos::delete_repo(&pool, inserted.id)
+    db::repos::delete_repo(&pool, db::DEFAULT_ORGANIZATION_ID, inserted.id)
         .await
         .expect("cleanup");
 }
@@ -384,7 +391,7 @@ async fn bulk_installation_upsert_activates_new_repos() {
         .expect("lookup repo")
         .expect("repo");
     assert!(repo.active);
-    db::repos::delete_repo(&pool, repo.id)
+    db::repos::delete_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
         .await
         .expect("cleanup");
 }
@@ -803,7 +810,7 @@ async fn latest_completed_findings_ignore_newer_pending_reviews() {
     assert_eq!(prior[0].message, "completed");
     assert_eq!(prior[0].confidence, Some(4));
     assert_eq!(prior[0].judge_rationale.as_deref(), Some("grounded"));
-    db::repos::delete_repo(&pool, repo.id)
+    db::repos::delete_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
         .await
         .expect("cleanup");
 }

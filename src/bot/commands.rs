@@ -1232,7 +1232,7 @@ async fn spawn_digest(ctx: WebhookContext, pr_number: i64) {
     match timeout(Duration::from_secs(60), async move {
         let token = get_installation_token(&ctx.cfg, ctx.inst_id).await?;
         let body = if let Some(pool) = bot_db_pool() {
-            let stats = crate::db::reviews::get_stats(pool)
+            let stats = crate::db::reviews::get_stats(pool, crate::db::DEFAULT_ORGANIZATION_ID)
                 .await
                 .unwrap_or_else(|_| serde_json::json!({}));
             let reviews = stats

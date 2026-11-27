@@ -1,6 +1,5 @@
 use crate::db::models::*;
 use crate::db::{db_fetch_all, db_fetch_one, db_fetch_optional, DbPool};
-use sqlx::FromRow;
 
 #[derive(Debug, sqlx::FromRow)]
 pub struct ReviewWithRepo {
@@ -11,50 +10,75 @@ pub struct ReviewWithRepo {
 
 pub async fn list_reviews(
     pool: &DbPool,
+    organization_id: &str,
     repo_id: Option<i64>,
     status: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<ReviewWithRepo>, sqlx::Error> {
-    let mut query = sqlx::QueryBuilder::new(
-        "SELECT r.*, COALESCE(repo.full_name, '') AS repo_full_name
-         FROM reviews r LEFT JOIN repos repo ON repo.id = r.repo_id",
+    let mut query = organization_reviews_query(
+        "SELECT r.*, repo.full_name AS repo_full_name",
+        organization_id,
+        repo_id,
+        status,
     );
-    let mut filtered = false;
-    if let Some(repo_id) = repo_id {
-        query.push(" WHERE r.repo_id = ").push_bind(repo_id);
-        filtered = true;
-    }
-    if let Some(status) = status {
-        query
-            .push(if filtered {
-                " AND r.status = "
-            } else {
-                " WHERE r.status = "
-            })
-            .push_bind(status);
-    }
     query
-        .push(" ORDER BY r.created_at DESC LIMIT ")
+        .push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ")
         .push_bind(limit)
         .push(" OFFSET ")
         .push_bind(offset);
-    let rows = query.build().fetch_all(pool.as_pg()).await?;
-    rows.into_iter()
-        .map(|row| ReviewWithRepo::from_row(&row))
-        .collect()
+    query.build_query_as().fetch_all(pool.as_pg()).await
+}
+
+pub async fn count_reviews(
+    pool: &DbPool,
+    organization_id: &str,
+    repo_id: Option<i64>,
+    status: Option<&str>,
+) -> Result<i64, sqlx::Error> {
+    organization_reviews_query("SELECT COUNT(*)", organization_id, repo_id, status)
+        .build_query_scalar()
+        .fetch_one(pool.as_pg())
+        .await
+}
+
+fn organization_reviews_query<'a>(
+    select: &'static str,
+    organization_id: &'a str,
+    repo_id: Option<i64>,
+    status: Option<&'a str>,
+) -> sqlx::QueryBuilder<'a, sqlx::Postgres> {
+    let mut query = sqlx::QueryBuilder::new(select);
+    query
+        .push(
+            " FROM reviews r JOIN repos repo
+                ON repo.id = r.repo_id AND repo.organization_id = r.organization_id
+              WHERE r.organization_id = ",
+        )
+        .push_bind(organization_id)
+        .push("::text::uuid");
+    if let Some(repo_id) = repo_id {
+        query.push(" AND r.repo_id = ").push_bind(repo_id);
+    }
+    if let Some(status) = status {
+        query.push(" AND r.status = ").push_bind(status);
+    }
+    query
 }
 
 pub async fn get_review_with_repo(
     pool: &DbPool,
+    organization_id: &str,
     id: i64,
 ) -> Result<Option<ReviewWithRepo>, sqlx::Error> {
     db_fetch_optional!(
         pool,
         ReviewWithRepo,
         "SELECT r.*, repo.full_name AS repo_full_name
-         FROM reviews r JOIN repos repo ON repo.id = r.repo_id
-         WHERE r.id = ?",
+         FROM reviews r JOIN repos repo
+           ON repo.id = r.repo_id AND repo.organization_id = r.organization_id
+         WHERE r.organization_id = ?::text::uuid AND r.id = ?",
+        organization_id,
         id
     )
 }
@@ -156,6 +180,21 @@ pub async fn get_findings_for_review(
         pool,
         Finding,
         "SELECT * FROM findings WHERE review_id = ? ORDER BY severity, file_path",
+        review_id
+    )
+}
+
+pub(crate) async fn get_organization_findings(
+    pool: &DbPool,
+    organization_id: &str,
+    review_id: i64,
+) -> Result<Vec<Finding>, sqlx::Error> {
+    db_fetch_all!(
+        pool,
+        Finding,
+        "SELECT * FROM findings WHERE organization_id = ?::text::uuid AND review_id = ?
+         ORDER BY severity, file_path",
+        organization_id,
         review_id
     )
 }
@@ -276,7 +315,10 @@ async fn insert_findings_on(
     Ok(())
 }
 
-pub async fn get_stats(pool: &DbPool) -> Result<serde_json::Value, sqlx::Error> {
+pub async fn get_stats(
+    pool: &DbPool,
+    organization_id: &str,
+) -> Result<serde_json::Value, sqlx::Error> {
     #[derive(sqlx::FromRow)]
     struct StatsRow {
         total_repos: i64,
@@ -289,22 +331,22 @@ pub async fn get_stats(pool: &DbPool) -> Result<serde_json::Value, sqlx::Error> 
 
     let stats: StatsRow = sqlx::query_as(
         "SELECT
-           (SELECT COUNT(*) FROM repos WHERE active = $1) AS total_repos,
+           (SELECT COUNT(*) FROM repos WHERE organization_id = $1::text::uuid AND active) AS total_repos,
            (SELECT COUNT(*) FROM reviews
-            WHERE created_at >= CURRENT_DATE
+            WHERE organization_id = $1::text::uuid AND created_at >= CURRENT_DATE
               AND created_at < CURRENT_DATE + INTERVAL '1 day') AS total_reviews_today,
            (SELECT AVG(CASE WHEN status = 'passed' THEN 100.0 WHEN status = 'failed' THEN 0.0 ELSE NULL END)::float8
             FROM reviews
-            WHERE created_at >= NOW() - INTERVAL '30 days') AS pass_rate,
+            WHERE organization_id = $1::text::uuid AND created_at >= NOW() - INTERVAL '30 days') AS pass_rate,
            (SELECT COUNT(*) FROM findings f
-            INNER JOIN reviews r ON r.id = f.review_id
-            WHERE r.created_at >= NOW() - INTERVAL '30 days') AS total_findings,
+            INNER JOIN reviews r ON r.id = f.review_id AND r.organization_id = f.organization_id
+            WHERE r.organization_id = $1::text::uuid AND r.created_at >= NOW() - INTERVAL '30 days') AS total_findings,
            (SELECT COUNT(*) FROM reviews
-            WHERE created_at >= NOW() - INTERVAL '7 days') AS reviews_last_7_days,
+            WHERE organization_id = $1::text::uuid AND created_at >= NOW() - INTERVAL '7 days') AS reviews_last_7_days,
            (SELECT COUNT(*) FROM dismissed_findings
-            WHERE dismissed_at >= NOW() - INTERVAL '7 days') AS dismissals_last_7_days",
+            WHERE organization_id = $1::text::uuid AND dismissed_at >= NOW() - INTERVAL '7 days') AS dismissals_last_7_days",
     )
-    .bind(true)
+    .bind(organization_id)
     .fetch_one(pool.as_pg())
     .await?;
 

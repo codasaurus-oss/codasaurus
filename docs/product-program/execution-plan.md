@@ -72,8 +72,9 @@ Goal: make every product action safely organization-owned before commercial or f
 
 ### M1-01 — Organization schema and migration (P0)
 
-Status: expansion implemented. The [organization migration runbook](../operations/organization-migration.md)
-records the compatibility boundary and the work required before enabling a second tenant.
+Status: expansion implemented with composite foreign keys for repositories, reviews, and findings.
+The [organization migration runbook](../operations/organization-migration.md) records the
+compatibility boundary and the work required before enabling a second tenant.
 
 Dependencies: M0-02
 
@@ -88,8 +89,10 @@ cross-tenant fixture data can coexist without uniqueness collisions.
 
 ### M1-02 — Membership authorization (P0)
 
-Status: dashboard sessions resolve the default organization membership and its role. Resource
-scoping, capability evaluation, organization selection and separate operator grants remain open.
+Status: dashboard sessions resolve the default organization membership and its role. Repository
+reads, updates and deletion, review reads, finding exports, audit reads and dashboard rollups use
+that organization in their SQL predicates. Remaining work includes repository sync, other protected resources,
+capability evaluation, organization selection and separate operator grants.
 
 Dependencies: M1-01
 

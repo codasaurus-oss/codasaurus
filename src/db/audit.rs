@@ -1,5 +1,5 @@
 use crate::db::models::*;
-use crate::db::{db_execute, db_fetch_all, DbPool};
+use crate::db::{db_execute, DbPool};
 
 /// Default audit log retention (days). Override with `CODASAURUS_AUDIT_RETENTION_DAYS`.
 pub const DEFAULT_RETENTION_DAYS: i64 = 90;
@@ -14,27 +14,46 @@ pub fn retention_days() -> i64 {
 
 pub async fn list_audit_entries(
     pool: &DbPool,
+    organization_id: &str,
     event_type: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<AuditEntry>, sqlx::Error> {
-    match event_type {
-        Some(et) => db_fetch_all!(
-            pool,
-            AuditEntry,
-            "SELECT * FROM audit_log WHERE event_type = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
-            et,
-            limit,
-            offset
-        ),
-        None => db_fetch_all!(
-            pool,
-            AuditEntry,
-            "SELECT * FROM audit_log ORDER BY created_at DESC LIMIT ? OFFSET ?",
-            limit,
-            offset
-        ),
+    scoped_audit_query("SELECT *", organization_id, event_type)
+        .push(" ORDER BY created_at DESC, id DESC LIMIT ")
+        .push_bind(limit)
+        .push(" OFFSET ")
+        .push_bind(offset)
+        .build_query_as()
+        .fetch_all(pool.as_pg())
+        .await
+}
+
+pub async fn count_audit_entries(
+    pool: &DbPool,
+    organization_id: &str,
+    event_type: Option<&str>,
+) -> Result<i64, sqlx::Error> {
+    scoped_audit_query("SELECT COUNT(*)", organization_id, event_type)
+        .build_query_scalar()
+        .fetch_one(pool.as_pg())
+        .await
+}
+
+fn scoped_audit_query<'a>(
+    select: &'static str,
+    organization_id: &'a str,
+    event_type: Option<&'a str>,
+) -> sqlx::QueryBuilder<'a, sqlx::Postgres> {
+    let mut query = sqlx::QueryBuilder::new(select);
+    query
+        .push(" FROM audit_log WHERE organization_id = ")
+        .push_bind(organization_id)
+        .push("::text::uuid");
+    if let Some(event_type) = event_type {
+        query.push(" AND event_type = ").push_bind(event_type);
     }
+    query
 }
 
 pub async fn log_event(

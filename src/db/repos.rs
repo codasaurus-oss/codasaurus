@@ -1,8 +1,27 @@
 use crate::db::models::*;
 use crate::db::{db_execute, db_fetch_all, db_fetch_one, db_fetch_optional, DbPool};
 
-pub async fn list_repos(pool: &DbPool) -> Result<Vec<Repo>, sqlx::Error> {
-    db_fetch_all!(pool, Repo, "SELECT * FROM repos ORDER BY full_name")
+pub async fn list_repos(pool: &DbPool, organization_id: &str) -> Result<Vec<Repo>, sqlx::Error> {
+    db_fetch_all!(
+        pool,
+        Repo,
+        "SELECT * FROM repos WHERE organization_id = ?::text::uuid ORDER BY full_name",
+        organization_id
+    )
+}
+
+pub(crate) async fn get_organization_repo(
+    pool: &DbPool,
+    organization_id: &str,
+    id: i64,
+) -> Result<Option<Repo>, sqlx::Error> {
+    db_fetch_optional!(
+        pool,
+        Repo,
+        "SELECT * FROM repos WHERE organization_id = ?::text::uuid AND id = ?",
+        organization_id,
+        id
+    )
 }
 
 pub async fn get_repo(pool: &DbPool, id: i64) -> Result<Option<Repo>, sqlx::Error> {
@@ -114,66 +133,73 @@ async fn upsert_repos_with_active(
 
 pub async fn update_repo(
     pool: &DbPool,
+    organization_id: &str,
     id: i64,
     config_json: &str,
     active: bool,
     default_branch: Option<&str>,
-) -> Result<(), sqlx::Error> {
-    db_execute!(
+) -> Result<bool, sqlx::Error> {
+    let updated = db_execute!(
         pool,
-        "UPDATE repos SET config_json = ?, active = ?,          default_branch = COALESCE(?, default_branch),          updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        "UPDATE repos SET config_json = ?, active = ?,
+             default_branch = COALESCE(?, default_branch), updated_at = CURRENT_TIMESTAMP
+         WHERE organization_id = ?::text::uuid AND id = ?",
         config_json,
         active,
         default_branch,
+        organization_id,
         id
     )?;
-    Ok(())
+    Ok(updated != 0)
 }
 
-pub async fn delete_repo(pool: &DbPool, id: i64) -> Result<(), sqlx::Error> {
+pub async fn delete_repo(
+    pool: &DbPool,
+    organization_id: &str,
+    id: i64,
+) -> Result<bool, sqlx::Error> {
     let mut tx = pool.as_pg().begin().await?;
-    let full_name: Option<(String,)> = sqlx::query_as("SELECT full_name FROM repos WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if let Some((ref name,)) = full_name {
-        let like = format!("{name}/%");
-        sqlx::query("DELETE FROM review_jobs WHERE repo = $1")
-            .bind(name)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM review_comments WHERE repo_pr LIKE $1")
-            .bind(&like)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM reviewed_commits WHERE repo_pr LIKE $1")
-            .bind(&like)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM dismissed_findings WHERE repo_full_name = $1")
-            .bind(name)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM learned_rules WHERE repo_full_name = $1")
-            .bind(name)
-            .execute(&mut *tx)
-            .await?;
+    let name: Option<String> = sqlx::query_scalar(
+        "SELECT full_name FROM repos WHERE organization_id = $1::text::uuid AND id = $2 FOR UPDATE",
+    )
+    .bind(organization_id)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(name) = name else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    let prefix = format!("{name}/");
+    for (statement, value) in [
+        ("DELETE FROM review_jobs WHERE organization_id = $1::text::uuid AND repo = $2", name.as_str()),
+        ("DELETE FROM review_comments WHERE organization_id = $1::text::uuid AND starts_with(repo_pr, $2)", prefix.as_str()),
+        ("DELETE FROM reviewed_commits WHERE organization_id = $1::text::uuid AND starts_with(repo_pr, $2)", prefix.as_str()),
+        ("DELETE FROM dismissed_findings WHERE organization_id = $1::text::uuid AND repo_full_name = $2", name.as_str()),
+        ("DELETE FROM learned_rules WHERE organization_id = $1::text::uuid AND repo_full_name = $2", name.as_str()),
+    ] {
+        sqlx::query(statement).bind(organization_id).bind(value).execute(&mut *tx).await?;
     }
     // Prefer explicit cleanup so installs without ON DELETE CASCADE still succeed.
     sqlx::query(
-        "DELETE FROM findings WHERE review_id IN (SELECT id FROM reviews WHERE repo_id = $1)",
+        "DELETE FROM findings WHERE organization_id = $1::text::uuid AND review_id IN (
+            SELECT id FROM reviews WHERE organization_id = $1::text::uuid AND repo_id = $2
+         )",
     )
+    .bind(organization_id)
     .bind(id)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM reviews WHERE repo_id = $1")
+    sqlx::query("DELETE FROM reviews WHERE organization_id = $1::text::uuid AND repo_id = $2")
+        .bind(organization_id)
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM repos WHERE id = $1")
+    sqlx::query("DELETE FROM repos WHERE organization_id = $1::text::uuid AND id = $2")
+        .bind(organization_id)
         .bind(id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(true)
 }

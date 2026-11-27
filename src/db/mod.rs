@@ -15,6 +15,9 @@ pub mod models;
 pub mod repos;
 pub mod reviews;
 pub mod sessions;
+
+/// Organization used by existing single-organization installations.
+pub const DEFAULT_ORGANIZATION_ID: &str = "00000000-0000-4000-8000-000000000001";
 pub mod users;
 
 pub use models::*;

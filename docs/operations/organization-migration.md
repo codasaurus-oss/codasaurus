@@ -13,6 +13,10 @@ Migration 0034 reconciles legacy role changes and makes default-organization mem
 requirement for dashboard sessions. The compatibility trigger mirrors legacy user creation and role
 changes into that membership. Updating an existing user cannot restore a deleted membership.
 
+Migration 0035 provides the resolved organization to dashboard resource queries. Migration 0036
+enforces matching organization IDs between repositories, reviews, and findings while preserving
+finding deletion when its review is deleted.
+
 ## Deploy and verify
 
 Take a database snapshot before deploying. SQLx applies the migration in one transaction. The

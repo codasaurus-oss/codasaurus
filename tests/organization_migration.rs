@@ -149,6 +149,37 @@ async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyho
         .await?;
     assert_eq!(roles, ["viewer"]);
 
+    for migration in FILE_MIGRATOR
+        .iter()
+        .filter(|migration| matches!(migration.version, 35 | 36))
+    {
+        sqlx::raw_sql(&migration.sql).execute(&mut *tx).await?;
+    }
+
+    // Exercise the constraints that will remain after the legacy checks are lifted.
+    sqlx::raw_sql(
+        "ALTER TABLE reviews DROP CONSTRAINT legacy_bootstrap_organization;
+         ALTER TABLE findings DROP CONSTRAINT legacy_bootstrap_organization;",
+    )
+    .execute(&mut *tx)
+    .await?;
+    rejects(
+        &mut tx,
+        "INSERT INTO reviews (organization_id, repo_id, pr_number)
+         SELECT o.id, r.id, 2 FROM organizations o CROSS JOIN repos r
+         WHERE o.slug = 'second' AND r.full_name = 'example/repo'",
+        "23503",
+    )
+    .await?;
+    rejects(
+        &mut tx,
+        "INSERT INTO findings (organization_id, review_id, file_path, severity, detector, message)
+         SELECT o.id, r.id, 'src/main.rs', 'info', 'fixture', 'wrong organization'
+         FROM organizations o CROSS JOIN reviews r WHERE o.slug = 'second'",
+        "23503",
+    )
+    .await?;
+
     tx.rollback().await?;
     Ok(())
 }

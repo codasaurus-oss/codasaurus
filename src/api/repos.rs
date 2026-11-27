@@ -34,8 +34,10 @@ pub(crate) async fn list_repos(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    super::rbac::require_role(&state.pool, &headers, super::rbac::MinRole::Viewer).await?;
-    let repos = db::repos::list_repos(&state.pool).await?;
+    let access =
+        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Viewer)
+            .await?;
+    let repos = db::repos::list_repos(&state.pool, &access.organization_id).await?;
     Ok(Json(json!(repos)))
 }
 
@@ -201,7 +203,9 @@ pub(crate) async fn update_repo(
     Path(id): Path<i64>,
     Json(body): Json<UpdateRepoBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    super::rbac::require_maintainer(&state, &headers).await?;
+    let access =
+        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Maintainer)
+            .await?;
     // Don't persist broken JSON the dashboard could never parse back.
     if !body.config_json.trim().is_empty()
         && serde_json::from_str::<serde_json::Value>(&body.config_json).is_err()
@@ -215,14 +219,18 @@ pub(crate) async fn update_repo(
     {
         return Err(ApiError::bad_request("default_branch must not be empty"));
     }
-    db::repos::update_repo(
+    if !db::repos::update_repo(
         &state.pool,
+        &access.organization_id,
         id,
         &body.config_json,
         body.active,
         body.default_branch.as_deref(),
     )
-    .await?;
+    .await?
+    {
+        return Err(ApiError::not_found(format!("Repo {id} not found")));
+    }
     Ok(Json(json!({ "status": "ok" })))
 }
 
@@ -233,7 +241,11 @@ pub(crate) async fn delete_repo(
     headers: axum::http::HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    super::rbac::require_maintainer(&state, &headers).await?;
-    db::repos::delete_repo(&state.pool, id).await?;
+    let access =
+        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Maintainer)
+            .await?;
+    if !db::repos::delete_repo(&state.pool, &access.organization_id, id).await? {
+        return Err(ApiError::not_found(format!("Repo {id} not found")));
+    }
     Ok(Json(json!({ "status": "ok" })))
 }

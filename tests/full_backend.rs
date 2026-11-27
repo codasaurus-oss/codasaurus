@@ -2182,9 +2182,16 @@ fn cli_smoke_version_and_health() {
 async fn manual_default_branch_survives_sync() {
     let pool = test_pool().await;
     let repo = seed_repo(&pool).await;
-    db::repos::update_repo(&pool, repo.id, "", true, Some("develop"))
-        .await
-        .unwrap();
+    db::repos::update_repo(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        repo.id,
+        "",
+        true,
+        Some("develop"),
+    )
+    .await
+    .unwrap();
     let synced = db::repos::create_repo(
         &pool,
         &db::models::RepoCreate {
@@ -2202,7 +2209,9 @@ async fn manual_default_branch_survives_sync() {
     assert_eq!(synced.default_branch.as_deref(), Some("develop"));
     let stored = db::repos::get_repo(&pool, repo.id).await.unwrap().unwrap();
     assert_eq!(stored.default_branch.as_deref(), Some("develop"));
-    db::repos::delete_repo(&pool, repo.id).await.unwrap();
+    db::repos::delete_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
+        .await
+        .unwrap();
 }
 
 /// Release-gate journey for a clean instance: the bootstrap owner can sign in,

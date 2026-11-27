@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct DashboardSessionUser {
+    pub organization_id: String,
     pub email: String,
     pub role: String,
     pub auth_provider: String,
@@ -55,7 +56,7 @@ pub(crate) async fn get_session_user(
     crate::db::db_fetch_optional!(
         pool,
         DashboardSessionUser,
-        "SELECT email, role, auth_provider, is_bootstrap
+        "SELECT organization_id::text AS organization_id, email, role, auth_provider, is_bootstrap
          FROM dashboard_session_memberships WHERE token = ? AND expires_at > NOW()",
         &token_hash
     )

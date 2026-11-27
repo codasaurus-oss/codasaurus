@@ -5,7 +5,6 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::db;
-use crate::db::DbPool;
 use crate::learning::store::LearningStore;
 
 use super::errors::ApiError;
@@ -45,15 +44,24 @@ pub(crate) async fn list_reviews(
     headers: axum::http::HeaderMap,
     Query(params): Query<ListReviewsParams>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    super::rbac::require_role(&state.pool, &headers, super::rbac::MinRole::Viewer).await?;
+    let access =
+        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Viewer)
+            .await?;
     let limit = params.limit.unwrap_or(20).clamp(1, 200);
     let offset = params.offset.unwrap_or(0).max(0);
     let repo_id = params.repo_id;
     let status = params.status.as_deref();
 
     let (reviews, total) = tokio::join!(
-        db::reviews::list_reviews(&state.pool, repo_id, status, limit, offset),
-        count_reviews(&state.pool, repo_id, status),
+        db::reviews::list_reviews(
+            &state.pool,
+            &access.organization_id,
+            repo_id,
+            status,
+            limit,
+            offset
+        ),
+        db::reviews::count_reviews(&state.pool, &access.organization_id, repo_id, status),
     );
     let reviews = reviews?;
     let total = total?;
@@ -80,37 +88,6 @@ pub(crate) async fn list_reviews(
     })))
 }
 
-/// Helper: COUNT query matching list_reviews filters.
-async fn count_reviews(
-    pool: &DbPool,
-    repo_id: Option<i64>,
-    status: Option<&str>,
-) -> Result<i64, ApiError> {
-    let count = match (repo_id, status) {
-        (Some(rid), Some(st)) => crate::db::db_scalar!(
-            pool,
-            i64,
-            "SELECT COUNT(*) FROM reviews WHERE repo_id = ? AND status = ?",
-            rid,
-            st
-        )?,
-        (Some(rid), None) => crate::db::db_scalar!(
-            pool,
-            i64,
-            "SELECT COUNT(*) FROM reviews WHERE repo_id = ?",
-            rid
-        )?,
-        (None, Some(st)) => crate::db::db_scalar!(
-            pool,
-            i64,
-            "SELECT COUNT(*) FROM reviews WHERE status = ?",
-            st
-        )?,
-        (None, None) => crate::db::db_scalar!(pool, i64, "SELECT COUNT(*) FROM reviews")?,
-    };
-    Ok(count)
-}
-
 /// GET /api/reviews/:id
 #[utoipa::path(get, path = "/api/reviews/{id}", tag = "reviews", params(("id" = i64, Path, description = "Resource id")), responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
 pub(crate) async fn get_review(
@@ -118,8 +95,9 @@ pub(crate) async fn get_review(
     headers: axum::http::HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (_user, detail) = super::rbac::require_review_read(&state, &headers, id).await?;
-    let findings = db::reviews::get_findings_for_review(&state.pool, id).await?;
+    let (access, detail) = super::rbac::require_review_read(&state, &headers, id).await?;
+    let findings =
+        db::reviews::get_organization_findings(&state.pool, &access.organization_id, id).await?;
     let review = detail.review;
     let repo_full_name = (!detail.repo_full_name.is_empty()).then_some(detail.repo_full_name);
 
@@ -172,9 +150,10 @@ pub(crate) async fn get_review_findings(
     headers: axum::http::HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    super::rbac::require_review_read(&state, &headers, id).await?;
+    let (access, _) = super::rbac::require_review_read(&state, &headers, id).await?;
 
-    let findings = db::reviews::get_findings_for_review(&state.pool, id).await?;
+    let findings =
+        db::reviews::get_organization_findings(&state.pool, &access.organization_id, id).await?;
 
     let mut grouped: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
         std::collections::BTreeMap::new();
@@ -197,8 +176,9 @@ pub(crate) async fn get_review_sarif(
     headers: axum::http::HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<axum::response::Response, ApiError> {
-    let (_user, detail) = super::rbac::require_review_read(&state, &headers, id).await?;
-    let findings = db::reviews::get_findings_for_review(&state.pool, id).await?;
+    let (access, detail) = super::rbac::require_review_read(&state, &headers, id).await?;
+    let findings =
+        db::reviews::get_organization_findings(&state.pool, &access.organization_id, id).await?;
     let review = detail.review;
     let repo_full_name = detail.repo_full_name;
 

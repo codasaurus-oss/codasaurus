@@ -12,6 +12,7 @@ use super::AppState;
 
 #[derive(Default)]
 struct StatsCache {
+    organization_id: String,
     fetched_at: Option<Instant>,
     value: Option<serde_json::Value>,
 }
@@ -65,11 +66,16 @@ pub(crate) async fn stats(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Belt and suspenders: middleware already gates protected routes, but the
     // handler must stay closed even if served from the unguarded `router()`.
-    super::rbac::require_role(&state.pool, &headers, super::rbac::MinRole::Viewer).await?;
+    let access =
+        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Viewer)
+            .await?;
+    let organization_id = access.organization_id.as_str();
+    let legacy_organization = organization_id == db::DEFAULT_ORGANIZATION_ID;
     let mut cache = STATS_CACHE.lock().await;
-    if cache
-        .fetched_at
-        .is_some_and(|at| at.elapsed() < stats_cache_ttl())
+    if cache.organization_id == organization_id
+        && cache
+            .fetched_at
+            .is_some_and(|at| at.elapsed() < stats_cache_ttl())
     {
         if let Some(cached) = &cache.value {
             return Ok(Json(cached.clone()));
@@ -97,27 +103,38 @@ pub(crate) async fn stats(
         spend_usd_last_day,
         daily_budget_usd,
     ) = tokio::join!(
-        db::reviews::get_stats(pool),
+        db::reviews::get_stats(pool, organization_id),
         async {
             crate::db::db_fetch_all!(
                 pool,
                 RecentReview,
                 "SELECT r.id, COALESCE(repo.full_name, '') AS repo_name, r.pr_number, r.pr_title, r.status, r.created_at
                  FROM reviews r
-                 LEFT JOIN repos repo ON repo.id = r.repo_id
-                 ORDER BY r.created_at DESC
-                 LIMIT 10"
+                 INNER JOIN repos repo ON repo.id = r.repo_id AND repo.organization_id = r.organization_id
+                 WHERE r.organization_id = ?::text::uuid
+                 ORDER BY r.created_at DESC, r.id DESC
+                 LIMIT 10",
+                organization_id
             )
-        },
-        async {
-            crate::db::db_scalar!(pool, i64, "SELECT COUNT(*) FROM dismissed_findings").unwrap_or(0)
         },
         async {
             crate::db::db_scalar!(
                 pool,
                 i64,
-                "SELECT COUNT(*) FROM findings WHERE detector IN ('secrets','vulnerabilities','iac','hallucinated-imports','phantom-deps')
-                 AND review_id IN (SELECT id FROM reviews WHERE created_at >= NOW() - INTERVAL '30 days')"
+                "SELECT COUNT(*) FROM dismissed_findings WHERE organization_id = ?::text::uuid",
+                organization_id
+            )
+            .unwrap_or(0)
+        },
+        async {
+            crate::db::db_scalar!(
+                pool,
+                i64,
+                "SELECT COUNT(*) FROM findings f JOIN reviews r
+                   ON r.id = f.review_id AND r.organization_id = f.organization_id
+                 WHERE r.organization_id = ?::text::uuid AND r.created_at >= NOW() - INTERVAL '30 days'
+                 AND f.detector IN ('secrets','vulnerabilities','iac','hallucinated-imports','phantom-deps')",
+                organization_id
             )
             .unwrap_or(0)
         },
@@ -127,9 +144,11 @@ pub(crate) async fn stats(
                 DayCount,
                 "SELECT (created_at AT TIME ZONE 'UTC')::date AS day, COUNT(*)::bigint AS count
                  FROM reviews
-                 WHERE created_at >= (NOW() AT TIME ZONE 'UTC')::date - INTERVAL '13 days'
+                 WHERE organization_id = ?::text::uuid
+                   AND created_at >= (NOW() AT TIME ZONE 'UTC')::date - INTERVAL '13 days'
                  GROUP BY 1
-                 ORDER BY 1 ASC"
+                 ORDER BY 1 ASC",
+                organization_id
             )
             .unwrap_or_default()
         },
@@ -139,10 +158,12 @@ pub(crate) async fn stats(
                 DayCount,
                 "SELECT (r.created_at AT TIME ZONE 'UTC')::date AS day, COUNT(*)::bigint AS count
                  FROM findings f
-                 INNER JOIN reviews r ON r.id = f.review_id
-                 WHERE r.created_at >= (NOW() AT TIME ZONE 'UTC')::date - INTERVAL '13 days'
+                 INNER JOIN reviews r ON r.id = f.review_id AND r.organization_id = f.organization_id
+                 WHERE r.organization_id = ?::text::uuid
+                   AND r.created_at >= (NOW() AT TIME ZONE 'UTC')::date - INTERVAL '13 days'
                  GROUP BY 1
-                 ORDER BY 1 ASC"
+                 ORDER BY 1 ASC",
+                organization_id
             )
             .unwrap_or_default()
         },
@@ -152,11 +173,12 @@ pub(crate) async fn stats(
                 DetectorCount,
                 "SELECT f.detector, COUNT(*)::bigint AS count
                  FROM findings f
-                 INNER JOIN reviews r ON r.id = f.review_id
-                 WHERE r.created_at >= NOW() - INTERVAL '30 days'
+                 INNER JOIN reviews r ON r.id = f.review_id AND r.organization_id = f.organization_id
+                 WHERE r.organization_id = ?::text::uuid AND r.created_at >= NOW() - INTERVAL '30 days'
                  GROUP BY f.detector
                  ORDER BY count DESC
-                 LIMIT 12"
+                 LIMIT 12",
+                organization_id
             )
             .unwrap_or_default()
         },
@@ -166,8 +188,9 @@ pub(crate) async fn stats(
                 StatusCount,
                 "SELECT status, COUNT(*)::bigint AS count
                  FROM reviews
-                 WHERE created_at >= NOW() - INTERVAL '7 days'
-                 GROUP BY status"
+                 WHERE organization_id = ?::text::uuid AND created_at >= NOW() - INTERVAL '7 days'
+                 GROUP BY status",
+                organization_id
             )
             .unwrap_or_default()
         },
@@ -176,8 +199,9 @@ pub(crate) async fn stats(
                 pool,
                 i64,
                 "SELECT COUNT(*) FROM findings f
-                 INNER JOIN reviews r ON r.id = f.review_id
-                 WHERE r.created_at >= NOW() - INTERVAL '7 days'"
+                 INNER JOIN reviews r ON r.id = f.review_id AND r.organization_id = f.organization_id
+                 WHERE r.organization_id = ?::text::uuid AND r.created_at >= NOW() - INTERVAL '7 days'",
+                organization_id
             )
             .unwrap_or(0)
         },
@@ -186,9 +210,10 @@ pub(crate) async fn stats(
                 pool,
                 i64,
                 "SELECT COUNT(*) FROM findings f
-                 INNER JOIN reviews r ON r.id = f.review_id
-                 WHERE r.created_at >= NOW() - INTERVAL '14 days'
-                   AND r.created_at < NOW() - INTERVAL '7 days'"
+                 INNER JOIN reviews r ON r.id = f.review_id AND r.organization_id = f.organization_id
+                 WHERE r.organization_id = ?::text::uuid AND r.created_at >= NOW() - INTERVAL '14 days'
+                   AND r.created_at < NOW() - INTERVAL '7 days'",
+                organization_id
             )
             .unwrap_or(0)
         },
@@ -197,8 +222,9 @@ pub(crate) async fn stats(
                 pool,
                 i64,
                 "SELECT COUNT(*) FROM reviews
-                 WHERE created_at >= NOW() - INTERVAL '14 days'
-                   AND created_at < NOW() - INTERVAL '7 days'"
+                 WHERE organization_id = ?::text::uuid AND created_at >= NOW() - INTERVAL '14 days'
+                   AND created_at < NOW() - INTERVAL '7 days'",
+                organization_id
             )
             .unwrap_or(0)
         },
@@ -207,8 +233,9 @@ pub(crate) async fn stats(
                 pool,
                 i64,
                 "SELECT COUNT(*) FROM dismissed_findings
-                 WHERE dismissed_at >= NOW() - INTERVAL '14 days'
-                   AND dismissed_at < NOW() - INTERVAL '7 days'"
+                 WHERE organization_id = ?::text::uuid AND dismissed_at >= NOW() - INTERVAL '14 days'
+                   AND dismissed_at < NOW() - INTERVAL '7 days'",
+                organization_id
             )
             .unwrap_or(0)
         },
@@ -218,7 +245,8 @@ pub(crate) async fn stats(
                 Option<f64>,
                 "SELECT AVG(CASE WHEN status = 'passed' THEN 100.0 WHEN status = 'failed' THEN 0.0 ELSE NULL END)::float8
                  FROM reviews
-                 WHERE created_at >= NOW() - INTERVAL '7 days'"
+                 WHERE organization_id = ?::text::uuid AND created_at >= NOW() - INTERVAL '7 days'",
+                organization_id
             )
             .ok()
             .flatten()
@@ -229,14 +257,21 @@ pub(crate) async fn stats(
                 Option<f64>,
                 "SELECT AVG(CASE WHEN status = 'passed' THEN 100.0 WHEN status = 'failed' THEN 0.0 ELSE NULL END)::float8
                  FROM reviews
-                 WHERE created_at >= NOW() - INTERVAL '14 days'
-                   AND created_at < NOW() - INTERVAL '7 days'"
+                 WHERE organization_id = ?::text::uuid AND created_at >= NOW() - INTERVAL '14 days'
+                   AND created_at < NOW() - INTERVAL '7 days'",
+                organization_id
             )
             .ok()
             .flatten()
         },
-        crate::db::events::spend_usd_last_day(pool),
-        crate::llm::budget::daily_budget_usd(Some(pool)),
+        crate::db::events::spend_usd_last_day(pool, organization_id),
+        async {
+            if legacy_organization {
+                Some(crate::llm::budget::daily_budget_usd(Some(pool)).await)
+            } else {
+                None
+            }
+        },
     );
     let mut core: serde_json::Value = core?;
     let recent_rows: Vec<RecentReview> = recent_rows?;
@@ -291,9 +326,9 @@ pub(crate) async fn stats(
         obj.insert(
             "llm".into(),
             json!({
-                "requests": crate::metrics::llm_request_count(),
-                "prompt_chars": crate::metrics::llm_prompt_chars_total(),
-                "spend_usd_estimate": crate::metrics::llm_spend_usd_estimate(),
+                "requests": legacy_organization.then(crate::metrics::llm_request_count),
+                "prompt_chars": legacy_organization.then(crate::metrics::llm_prompt_chars_total),
+                "spend_usd_estimate": legacy_organization.then(crate::metrics::llm_spend_usd_estimate),
                 "spend_usd_last_day": spend_usd_last_day,
                 "daily_budget_usd": daily_budget_usd,
                 "note": "Estimates from agent_events + process metrics; not billing truth.",
@@ -420,6 +455,7 @@ pub(crate) async fn stats(
     }
 
     *cache = StatsCache {
+        organization_id: organization_id.to_owned(),
         fetched_at: Some(Instant::now()),
         value: Some(core.clone()),
     };
