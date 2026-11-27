@@ -5,6 +5,10 @@ Architecture and commercial launch decisions are governed by
 [Product Platform Plan](product-platform-plan-1.0.md). This plan improves one commercial product,
 not a hobby project or a collection of customer-specific deployments.
 
+The finalized implementation sequence and launch gates are defined in the
+[Codasaurus Product Program 1.0](product-program/README.md). Where phase numbering differs, the
+program's milestone dependencies and capability acceptance scenarios govern execution.
+
 Status: proposed architecture and delivery plan  
 Scope: Rust backend, review workers, scanner integrations, SaaS product foundations, and the existing React dashboard contract.
 

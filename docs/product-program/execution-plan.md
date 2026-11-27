@@ -1,0 +1,437 @@
+# Execution Plan
+
+## How to execute
+
+Work is organized into milestones and work packages. IDs are stable for issues, commits and release
+notes. Packages may run in parallel only when their dependencies and shared schema/API contracts are
+settled. Every package includes design/ADR updates, migrations, backend, frontend, tests, telemetry,
+documentation and cleanup when applicable.
+
+Priority meanings:
+
+- **P0:** blocks safe product operation or all later work.
+- **P1:** required for design-partner use or launch.
+- **P2:** required before GA but can follow proven core value.
+- **P3:** expansion after GA evidence.
+
+## Milestone 0: Freeze the contract and establish a trustworthy baseline
+
+Goal: make the current system measurable and protect behavior before structural changes.
+
+### M0-01 — Baseline and repository hygiene (P0)
+
+Dependencies: none
+
+- Reconcile README, AGENTS, architecture and actual migration paths/configuration.
+- Inventory public APIs, schema, environment variables, secrets, background jobs and external calls.
+- Remove only proven dead code/config/tests; retain regression coverage for critical behavior.
+- Classify tests by contract, integration, security, migration, E2E or redundant implementation detail.
+- Record current review fixtures, latency, completion/failure and finding-quality baselines.
+- Add a documentation link/structure gate for this program.
+
+Exit evidence: clean CI baseline; current-state inventory; benchmark corpus; no unexplained schema or
+configuration path; unrelated user changes preserved.
+
+### M0-02 — Contract and decision records (P0)
+
+Dependencies: M0-01
+
+- Accept ADRs for tenancy/RLS, authorization, job state, scanner sandbox, finding identity, artifacts,
+  model/tool authority, billing/entitlements, data retention and deployment parity.
+- Establish API versioning, error, pagination, idempotency and deprecation conventions.
+- Define supported release/upgrade window and feature-flag lifecycle.
+- Define product analytics events with privacy classification.
+
+Exit evidence: ADR set accepted; OpenAPI baseline captured; capability-to-test ownership assigned.
+
+### M0-03 — Observability and correlation foundation (P0)
+
+Dependencies: M0-01
+
+- Add OpenTelemetry trace/metric/log abstraction and OTLP export configuration.
+- Create correlation IDs across HTTP, webhook, queue and GitHub operations.
+- Define redaction and safe-attribute rules before adding tenant identifiers.
+- Establish local trace/metric validation and production dashboard-as-code location.
+
+Exit evidence: one current review trace; secrets/source absent from telemetry; baseline dashboards.
+
+## Milestone 1: Tenant and identity spine
+
+Goal: make every product action safely organization-owned before commercial or feature expansion.
+
+### M1-01 — Organization schema and migration (P0)
+
+Dependencies: M0-02
+
+- Add organizations, memberships, teams, team memberships and organization invitations.
+- Add organization ownership to GitHub installations, repositories, reviews, jobs, findings,
+  learning, indexes, MCP connections, settings and audit.
+- Backfill through a bootstrap organization, update unique constraints, then enforce non-null/FKs.
+- Add migration upgrade/downgrade-boundary and real-PostgreSQL tests.
+
+Exit evidence: no tenant-owned durable table lacks ownership; upgrade from current schema succeeds;
+cross-tenant fixture data can coexist without uniqueness collisions.
+
+### M1-02 — Membership authorization (P0)
+
+Dependencies: M1-01
+
+- Replace instance-global role evaluation with active membership context.
+- Implement capability presets and repository assignment checks.
+- Centralize authorization decisions and safe not-found/forbidden behavior.
+- Separate platform operator grants and break-glass policy.
+- Add exhaustive role/capability and cross-tenant negative tests.
+
+Exit evidence: all tenant routes/jobs require explicit organization; no handler performs global object
+lookup followed by late tenant check; operator permissions cannot be granted by tenant owners.
+
+### M1-03 — ZITADEL identity lifecycle (P0)
+
+Dependencies: M1-01, M1-02
+
+- Use stable issuer/subject identity and remove production local-password authority.
+- Implement signup/sign-in, membership discovery, organization creation/join and logout/revocation.
+- Reconcile ZITADEL deactivation/deletion events with local membership state.
+- Preserve bootstrap/break-glass recovery without exposing it to normal users.
+
+Exit evidence: new, invited, suspended and multi-organization users pass E2E; secrets/session state are
+revoked within documented bounds.
+
+### M1-04 — Tenant defense in depth (P1)
+
+Dependencies: M1-02 and complete tenant-query migration
+
+- Introduce transaction-scoped tenant context.
+- Add PostgreSQL RLS policies using a non-owner, non-`BYPASSRLS` application role.
+- Test worker, migration, support and administrative role behavior explicitly.
+- Add query/policy regression tests and an emergency rollback procedure.
+
+Exit evidence: application and RLS layers independently block representative cross-tenant reads and
+writes; migrations/backups operate through separate controlled roles.
+
+## Milestone 2: Complete activation and GitHub lifecycle
+
+Goal: a customer reaches a useful first review without operator intervention.
+
+### M2-01 — Platform bootstrap separation (P0)
+
+Dependencies: M0-02, M1-03
+
+- Separate operator readiness from authenticated customer onboarding.
+- Minimize environment contract and validate production security requirements.
+- Persist readiness without storing provider credentials in tracked configuration.
+- Make LiteLLM optional for deterministic first review while clearly presenting its state.
+
+Exit evidence: clean volume starts; restart resumes; invalid production configuration fails early.
+
+### M2-02 — GitHub installation ownership (P0)
+
+Dependencies: M1-02, M2-01
+
+- Model installation identity, permissions, organization ownership and lifecycle.
+- Implement manifest/install callback with state binding and GitHub organization selection.
+- Explain missing organization visibility/approval and suspended/uninstalled states.
+- Make repository sync idempotent across add/remove/rename/transfer.
+
+Exit evidence: personal and organization installation cases are tested; duplicate callbacks/webhooks
+are harmless; no installation can be claimed by another tenant.
+
+### M2-03 — Repository policy model (P0)
+
+Dependencies: M2-02
+
+- Create versioned organization defaults and repository overrides.
+- Add default branch, profile, gate/comment, model/scanner, retention and integration policy.
+- Expose effective values and inheritance source through a versioned API.
+- Migrate current repository configuration and remove duplicated raw settings.
+
+Exit evidence: UI/API show effective policy; historical reviews retain policy version; schema has no
+redundant authoritative configuration fields.
+
+### M2-04 — Resumable onboarding experience (P0)
+
+Dependencies: M2-01, M2-02, M2-03
+
+- Build organization-first wizard with readiness, identity, GitHub, repository, policy, optional AI
+  and first-review stages.
+- Persist step state and preserve previously entered LiteLLM configuration in Settings.
+- Add blockers, progress, skip/resume and success handoff to the dashboard.
+- Add accessibility and responsive behavior.
+
+Exit evidence: Playwright journey passes against a real backend in Cloud-like and Compose modes;
+first deterministic review needs no environment edit or operator database action.
+
+## Milestone 3: Durable review and scanner platform
+
+Goal: produce complete, explainable and failure-isolated review results.
+
+### M3-01 — Review plan and state machine (P0)
+
+Dependencies: M0-02, M1-01, M2-03
+
+- Persist review plan, stages, immutable commit/policy identity and status transitions.
+- Harden idempotency, leases, heartbeats, retry, dead-letter, supersession and cancellation.
+- Add per-tenant fairness and concurrency controls.
+- Reconcile idempotent GitHub check/comment publication.
+
+Exit evidence: crash/recovery, force-push, replay and partial-publish tests pass; queue never produces
+a false clean result.
+
+### M3-02 — Finding/evidence domain (P0)
+
+Dependencies: M3-01
+
+- Normalize provenance, severity, confidence, policy effect, fingerprint and validation.
+- Add scan runs, artifacts, triage assignment, dismissal and expiring suppression.
+- Implement object storage with checksums, retention and authorized download.
+- Migrate existing findings/dismissals and eliminate duplicate fields/tables after compatibility.
+
+Exit evidence: stable fixture fingerprints; deduplication explains merged provenance; secrets are
+redacted across database, artifact, API, comment and telemetry paths.
+
+### M3-03 — Scanner adapter contract (P0)
+
+Dependencies: M3-01, M3-02
+
+- Define capability/request/result protocol and fake-scanner conformance kit.
+- Put existing detectors behind the adapter without behavior loss.
+- Add per-adapter timeout, cancellation, output and failure reporting.
+- Build benchmark/normalization fixtures and scanner admission checklist.
+
+Exit evidence: built-in adapter output is differentially equivalent; malformed/crashed fake tools are
+isolated; every result has exact tool/config provenance.
+
+### M3-04 — Isolated scanner runner (P0)
+
+Dependencies: M3-03
+
+- Implement runner process/container lifecycle and resource profiles.
+- Enforce read-only repository input, scratch isolation, non-root, limits and deny-default egress.
+- Add signed/digest-pinned tool manifest and offline cache/database strategy.
+- Add runner metrics, cancellation and safe raw-report collection.
+
+Exit evidence: adversarial integration suite proves file, process, network, resource and output
+boundaries; unapproved tool digest cannot run.
+
+### M3-05 — Initial external scanner portfolio (P1)
+
+Dependencies: M3-04
+
+- Integrate OSV/OSV-Scanner, Gitleaks, SBOM generation and zizmor one at a time.
+- Benchmark incremental signal, false positives, latency, resource use and licensing.
+- Add Semgrep/IaC only behind opt-in after passing admission.
+- Expose profile expectations and per-tool failure in UI/API.
+
+Exit evidence: each admitted scanner has pinned provenance, fixtures, benchmark decision and kill
+switch; default profile meets agreed latency/noise envelope.
+
+## Milestone 4: Trustworthy AI, context and actions
+
+Goal: make AI useful and agentic without transferring authorization or truth to the model.
+
+### M4-01 — LiteLLM contract consolidation (P0)
+
+Dependencies: M3-01, M3-02
+
+- Remove provider-specific/dead paths and enforce one gateway boundary.
+- Separate model aliases from providers; persist approved model policy and encrypted credential refs.
+- Version prompts/output schemas and consolidate retry responsibility with LiteLLM.
+- Record budget, tokens, cost, latency, cache/routing and failure provenance.
+
+Exit evidence: offline zero-egress test; provider contract tests; setup/Settings round-trip preserves
+configuration; no credential appears in logs/API.
+
+### M4-02 — Evidence-bounded review synthesis (P0)
+
+Dependencies: M4-01, M3-02, repository context/index contract
+
+- Build deterministic context bundles from diff, symbols, policy and scanner evidence.
+- Validate structured output, locations, evidence, duplicates and severity/confidence.
+- Render AI findings distinctly from deterministic blockers.
+- Evaluate prompt/model changes on the benchmark corpus before promotion.
+
+Exit evidence: regression report shows precision/location/cost/latency; invalid output cannot publish;
+AI outage preserves deterministic review.
+
+### M4-03 — MCP connection platform (P1)
+
+Dependencies: M1-02, M4-01
+
+- Unify catalog and custom MCP entries with add/edit/remove and safe defaults.
+- Implement OAuth discovery/callback/token lifecycle where supported.
+- Add tool discovery, capability/risk classification, allowlists and audit.
+- Replace duplicate Jira/Linear credential flows where MCP meets lifecycle requirements; retain a
+  native adapter only where documented gaps require it.
+
+Exit evidence: review agent can use approved read-only tools by default profile; cross-tenant token,
+prompt injection, SSRF, size/time and revocation tests pass.
+
+### M4-04 — Human-approved actions (P1)
+
+Dependencies: M4-02, M4-03
+
+- Define typed action registry and exact-argument approval tokens.
+- Add ticket creation first, then draft remediation branch/commit only after security review.
+- Make approval expiry, capability, actor and external result auditable.
+- Add reconciliation for partial external success.
+
+Exit evidence: model cannot mutate without valid approval; changed arguments invalidate approval;
+replay does not duplicate external action.
+
+## Milestone 5: Team product, commerce and operations
+
+Goal: operate Codasaurus as a repeatable business and give customers governance.
+
+### M5-01 — Product-native administration (P1)
+
+Dependencies: M1-02, M2-03, M3-02
+
+- Finish member/team/repository/integration/audit/data owner surfaces.
+- Simplify advanced settings with grouped typed forms and progressive disclosure.
+- Build daily dashboards around review status, coverage, quality, latency and remediation.
+- Add empty/error/loading/accessibility states and generated contract validation.
+
+Exit evidence: owner completes all normal administration without raw JSON, environment or database
+access; unauthorized controls/routes are absent and server-denied.
+
+### M5-02 — Entitlement and usage ledger (P0)
+
+Dependencies: M1-01, M3-01, M4-01
+
+- Model plans, entitlements, subscriptions, usage events/aggregates and grace policy.
+- Meter active contributors, repositories, reviews, scanner time, model usage and storage.
+- Enforce capabilities/quotas at domain boundaries with visible warnings.
+- Provide self-hosted capacity and optional license/support state.
+
+Exit evidence: usage replay is idempotent; totals reconcile to review/scanner/model records; plan
+changes cannot alter historical usage or review correctness.
+
+### M5-03 — Cloud billing (P1)
+
+Dependencies: M5-02, packaging/pricing decision
+
+- Integrate Stripe Checkout/Billing/customer portal first through an adapter.
+- Process trial/subscription/payment lifecycle through verified idempotent webhooks.
+- Add invoice/tax/legal entity configuration and dunning/grace behavior.
+- Evaluate GitHub Marketplace only after its listing/installation thresholds and channel economics are
+  met; do not make it the sole billing system.
+
+Exit evidence: billing test clocks/sandbox cover signup, upgrade, downgrade, cancellation, failed
+payment and recovery; entitlement truth reconciles after outages/replays.
+
+### M5-04 — Operator console and support (P1)
+
+Dependencies: M0-03, M1-02, M3-01, M5-02
+
+- Build `/ops` health, queue, failure, version, migration, rollout and usage views.
+- Add customer-approved/time-bound support grants and redacted diagnostic bundles.
+- Implement safe retry/cancel/reconcile actions with reason and confirmation.
+- Create runbooks and ownership for every operator action.
+
+Exit evidence: common incidents are diagnosed without direct database access; support access expiry
+and audit are tested; destructive actions are fail-closed.
+
+### M5-05 — Data lifecycle (P1)
+
+Dependencies: M1-01, M3-02, M5-01
+
+- Create data inventory, retention schedules, export and deletion workflows.
+- Implement credential rotation/revocation and artifact lifecycle rules.
+- Add legal hold abstraction only when contractual need is defined.
+- Publish privacy/model/subprocessor behavior for review.
+
+Exit evidence: export/deletion E2E across PostgreSQL, object storage, Redis caches and integrations;
+retention job is bounded and auditable.
+
+## Milestone 6: Packaging, assurance and launch
+
+Goal: prove the product can be bought, operated, upgraded and supported.
+
+### M6-01 — Reproducible packaging (P0)
+
+Dependencies: stable process roles and configuration contract
+
+- Produce immutable minimal images, SBOMs, signatures/attestations and version metadata.
+- Complete Compose preflight, health, backup/restore, upgrade and teardown.
+- Build Helm chart for external/managed dependencies and isolated runner pools.
+- Add air-gap artifact manifest and offline dependency/scanner database process.
+
+Exit evidence: fresh/upgrade/restore E2E in Compose and Kubernetes; images contain no build secrets;
+Cloud and self-hosted use identical application artifacts.
+
+### M6-02 — Reliability and disaster recovery (P0)
+
+Dependencies: M0-03, M3-01, M6-01
+
+- Set provisional SLIs/SLOs, error budgets, alerting and capacity thresholds.
+- Load/soak webhook, queue, worker, scanner, model and database paths.
+- Exercise PostgreSQL/object restore, Redis loss, LiteLLM outage, GitHub outage and regional failover
+  assumptions.
+- Document RPO/RTO by deployment profile and incident communication.
+
+Exit evidence: recovery exercises meet published targets; SLO dashboard and paging have owners;
+failure modes produce correct customer-visible states.
+
+### M6-03 — Security and compliance readiness (P0)
+
+Dependencies: all security-sensitive milestones
+
+- Complete threat models, external penetration test and remediation.
+- Establish vulnerability disclosure, security contact, incident response and access review.
+- Map controls/evidence to NIST SSDF and a future SOC 2 program without claiming certification.
+- Complete DPA/privacy/terms/acceptable-use/support policy with qualified counsel.
+
+Exit evidence: no unresolved critical/high launch blocker; evidence inventory and control owners exist;
+public trust material is accurate and approved.
+
+### M6-04 — Documentation and support readiness (P0)
+
+Dependencies: M6-01, supported product behavior
+
+- Publish versioned user, owner, operator, deployment, upgrade, backup, API and troubleshooting docs.
+- Add support intake/severity/response process, status page and known-issues policy.
+- Validate docs on clean machines/environments.
+
+Exit evidence: an uninvolved tester completes Cloud and self-hosted journeys using published docs;
+support drill routes and resolves representative incidents.
+
+### M6-05 — Beta and GA gates (P0)
+
+Dependencies: M5 and M6 packages
+
+- Run internal alpha, design-partner alpha, closed beta and public beta gates.
+- Measure activation, review quality, retention, reliability, gross-margin inputs and support burden.
+- Freeze GA scope; defer features that do not improve a launch gate.
+- Run final release, rollback, billing, export/deletion, backup/restore and incident simulations.
+
+Exit evidence: all [Commercial Launch Plan](commercial-launch-plan.md) gates and
+[Assurance Plan](assurance-plan.md) thresholds are met or explicitly accepted by named owners.
+
+## Post-GA expansion (P3)
+
+Consider only from customer and usage evidence:
+
+- GitLab, Bitbucket or Azure DevOps adapters;
+- CLI/IDE review surfaces;
+- custom roles and policies;
+- more scanner packs or verified-secret egress;
+- dedicated tenant/region execution;
+- additional billing channels;
+- narrow service extraction;
+- narrowly scoped non-Rust business service where measured delivery benefit exceeds distributed-system
+  cost.
+
+## Global definition of done
+
+A work package is complete only when:
+
+1. requirements and threat/tenant implications are explicit;
+2. migration and compatibility behavior are tested;
+3. Rust and frontend contracts agree;
+4. authorization has positive and negative tests;
+5. observability and audit are present and redacted;
+6. failure, retry, rollback-boundary and cleanup behavior are proven;
+7. Cloud and self-hosted behavior is equivalent where required;
+8. user/operator documentation is updated;
+9. CI gates pass and the final diff has a security/dead-code review;
+10. traceability evidence is linked before milestone closure.

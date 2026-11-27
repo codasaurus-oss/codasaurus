@@ -5,6 +5,10 @@ Status: accepted product direction
 Companions: [Improvement Plan 1.0](improvement-plan-1.0.md) and
 [ADR 0001: Rust product platform](adr/0001-rust-product-platform.md)
 
+Execution source of truth: [Codasaurus Product Program 1.0](product-program/README.md). The program
+adds normative capability requirements, dependency-ordered work packages, commercial launch gates,
+assurance evidence, and traceability to this product direction.
+
 The detailed onboarding, recurring journeys, navigation, owner administration, operator console, and
 visual direction are defined in [Product User Journey and Administration](product-user-journey.md).
 
