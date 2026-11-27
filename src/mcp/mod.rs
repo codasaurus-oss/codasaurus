@@ -5,9 +5,9 @@
 //! `.codasaurus.toml`'s `checks.mcp_tools`. Configured servers are enabled by
 //! default; offline mode remains structurally inert.
 
-pub mod cache;
-pub mod catalog;
-pub mod client;
+pub(crate) mod cache;
+pub(crate) mod catalog;
+pub(crate) mod client;
 
 use crate::db::DbPool;
 use std::sync::Arc;
