@@ -3,11 +3,11 @@
 //! Provider/model selection belongs to the gateway; this module owns request
 //! shaping, prompts, schemas, budget accounting, and response validation.
 
-pub mod budget;
+pub(crate) mod budget;
 mod client;
 mod config;
 mod cost;
-pub mod gateway;
+pub(crate) mod gateway;
 mod prompts;
 mod schema;
 

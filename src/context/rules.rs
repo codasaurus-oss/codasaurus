@@ -29,7 +29,7 @@ static FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Debug, Clone)]
 pub enum ExtractedRule {
     /// A markdown checklist item from `- [ ]` / `- [x]`
-    ChecklistItem { text: String, checked: bool },
+    ChecklistItem { text: String },
     /// A required file path mentioned in the guidelines
     FileRequired { path: String },
     /// A branch naming pattern mentioned
@@ -73,10 +73,8 @@ pub fn parse_guidelines_md(content: &str) -> Vec<ExtractedRule> {
         }
 
         if let Some(caps) = CHECKBOX_RE.captures(line) {
-            let checked = matches!(&caps[1], "x" | "X");
             rules.push(ExtractedRule::ChecklistItem {
                 text: caps[2].trim().to_string(),
-                checked,
             });
             continue;
         }
@@ -114,7 +112,6 @@ pub fn parse_guidelines_md(content: &str) -> Vec<ExtractedRule> {
             if let Some(item) = bullet_item(line) {
                 rules.push(ExtractedRule::ChecklistItem {
                     text: item.to_string(),
-                    checked: false,
                 });
             }
         }

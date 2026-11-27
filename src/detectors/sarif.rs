@@ -3,7 +3,6 @@
 //! conversion only — it does not add detection depth beyond what `Findings`
 //! already reports.
 
-use super::Findings;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -57,12 +56,6 @@ fn sarif_level(severity: &str) -> &'static str {
         "warning" => "warning",
         _ => "note",
     }
-}
-
-/// Convert findings into a `sarifLog` document for one run.
-pub fn findings_to_sarif(findings: &Findings, repo_full_name: &str, commit_sha: &str) -> Value {
-    let converted: Vec<SarifFinding> = findings.findings.iter().map(SarifFinding::from).collect();
-    sarif_from(&converted, repo_full_name, commit_sha)
 }
 
 /// Convert persisted DB findings (as returned by `db::reviews::get_findings_for_review`)
@@ -144,7 +137,13 @@ fn sarif_from(findings: &[SarifFinding], repo_full_name: &str, commit_sha: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::detectors::Finding;
+    use crate::detectors::{Finding, Findings};
+
+    fn render(findings: &Findings) -> Value {
+        let converted: Vec<SarifFinding> =
+            findings.findings.iter().map(SarifFinding::from).collect();
+        sarif_from(&converted, "acme/widgets", "deadbeef")
+    }
 
     #[test]
     fn maps_severity_and_location() {
@@ -165,7 +164,7 @@ mod tests {
             }],
         };
 
-        let sarif = findings_to_sarif(&findings, "acme/widgets", "deadbeef");
+        let sarif = render(&findings);
         assert_eq!(sarif["version"], "2.1.0");
         let run = &sarif["runs"][0];
         assert_eq!(
@@ -199,7 +198,7 @@ mod tests {
                 reachability: None,
             }],
         };
-        let sarif = findings_to_sarif(&findings, "acme/widgets", "deadbeef");
+        let sarif = render(&findings);
         let region = &sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["region"];
         assert_eq!(region["startLine"], 1);
         assert_eq!(region["startColumn"], 1);

@@ -280,7 +280,6 @@ mod tests {
             },
             ExtractedRule::ChecklistItem {
                 text: "Add tests".into(),
-                checked: false,
             },
         ]);
         let findings = detect_remote(&[gf], "fix/typo", &["wip stuff".into()], &[], "Fix typo");

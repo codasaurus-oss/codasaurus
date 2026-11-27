@@ -670,13 +670,6 @@ impl GatewayClient {
         Ok(())
     }
 
-    /// Issue a model-scoped virtual key. Applications never use the master key.
-    /// A positive budget is enforced by LiteLLM and resets daily.
-    pub async fn issue_key(&self, alias: &str, daily_budget_usd: f64) -> Result<String> {
-        self.issue_key_for_models(&[alias.to_string()], daily_budget_usd)
-            .await
-    }
-
     /// Issue a model-scoped virtual key for every configured role.
     pub async fn issue_key_for_models(
         &self,
@@ -1254,7 +1247,10 @@ mod tests {
     async fn issue_key_uses_master_key_and_returns_key() {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let base = spawn(captured.clone()).await;
-        let key = mock(&base).issue_key("alias", 0.0).await.unwrap();
+        let key = mock(&base)
+            .issue_key_for_models(&["alias".into()], 0.0)
+            .await
+            .unwrap();
         assert_eq!(key, "sk-virtual");
         let rows = captured.lock().unwrap();
         assert_eq!(rows[0].1, "Bearer sk-master");
@@ -1267,7 +1263,10 @@ mod tests {
         let base = spawn(captured.clone()).await;
         let client = mock(&base);
 
-        client.issue_key("alias", 12.5).await.unwrap();
+        client
+            .issue_key_for_models(&["alias".into()], 12.5)
+            .await
+            .unwrap();
         client.update_key_budget("sk-virtual", 12.5).await.unwrap();
         client.update_key_budget("sk-virtual", 0.0).await.unwrap();
 
@@ -1291,7 +1290,10 @@ mod tests {
         let base = spawn(captured.clone()).await;
         let client = mock(&base);
         for budget in [-1.0, f64::NAN, f64::INFINITY] {
-            assert!(client.issue_key("alias", budget).await.is_err());
+            assert!(client
+                .issue_key_for_models(&["alias".into()], budget)
+                .await
+                .is_err());
             assert!(client
                 .update_key_budget("sk-virtual", budget)
                 .await
