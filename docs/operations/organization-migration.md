@@ -1,0 +1,34 @@
+# Organization migration
+
+Migration 0033 creates the default organization, backfills existing membership assignments and valid
+GitHub installation IDs, and adds required ownership to legacy tenant data. Teams can reuse a slug
+across organizations. A team member must belong to the same organization as the team.
+
+Existing application writes use the default organization. A database check rejects other organization
+IDs on legacy tables because repository, review, job, and settings code still includes instance-wide
+lookups. Identity records and sessions remain instance-wide. Tenant settings in `app_config` still
+need a per-key migration.
+
+## Deploy and verify
+
+Take a database snapshot before deploying. SQLx applies the migration in one transaction. The
+constant ownership default avoids a row rewrite, but constraint validation can scan tables and the
+DDL can block concurrent traffic. Plan a maintenance window for deployments with existing data.
+
+Use the PostgreSQL integration tests to check both a fresh SQLx migration and an upgrade from a
+populated version 32 schema. Confirm that existing findings, member grants, and external installation
+IDs survive, current queue writers still work, and invalid team and job ownership is rejected.
+
+If the migration fails, SQLx rolls back the transaction. If the upgrade succeeds and a binary
+rollback is needed, use the pre-upgrade snapshot or run a compatibility check first. An older SQLx
+migrator may reject an applied version absent from its embedded migration set.
+
+## Before enabling a second tenant
+
+Reconcile bootstrap memberships and installations with their current legacy sources at cutover.
+Route and authorize repository, queue, and dashboard operations by organization. Apply tenant keys
+and composite relationships alongside the new queries. Remove bootstrap defaults and compatibility
+checks only after that cutover and its cross-organization tests pass.
+
+[PostgreSQL column changes](https://www.postgresql.org/docs/current/ddl-alter.html)
+and [constraint behavior](https://www.postgresql.org/docs/current/ddl-constraints.html).

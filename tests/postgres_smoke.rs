@@ -704,13 +704,10 @@ async fn recent_maintainer_dismissals_are_ordered_by_recency() {
 
     let store = codasaurus::learning::store::LearningStore::from_pool(&pool);
     let rows = store
-        .recent_maintainer_dismissals(Some(&repo), 2)
+        .recent_maintainer_dismissals(Some(&repo), 1)
         .await
         .expect("recent dismissals");
-    assert!(rows.contains(&(new_detector, "new noise".to_string())));
-    assert!(!rows
-        .iter()
-        .any(|(detector, _)| detector.starts_with("a-old-")));
+    assert_eq!(rows, [(new_detector, "new noise".to_string())]);
 
     sqlx::query("DELETE FROM dismissed_findings WHERE repo_full_name = $1")
         .bind(&repo)

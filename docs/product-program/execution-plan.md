@@ -72,6 +72,9 @@ Goal: make every product action safely organization-owned before commercial or f
 
 ### M1-01 — Organization schema and migration (P0)
 
+Status: expansion implemented. The [organization migration runbook](../operations/organization-migration.md)
+records the compatibility boundary and the work required before enabling a second tenant.
+
 Dependencies: M0-02
 
 - Add organizations, memberships, teams, team memberships and organization invitations.

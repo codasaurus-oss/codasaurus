@@ -1,0 +1,133 @@
+//! Populated v32 upgrade and tenant schema constraints on real PostgreSQL.
+
+mod common;
+
+use codasaurus::db::migrations::FILE_MIGRATOR;
+use sqlx::{Connection, PgConnection, PgTransaction};
+
+const BOOTSTRAP_ID: &str = "00000000-0000-4000-8000-000000000001";
+
+#[tokio::test]
+async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyhow::Result<()> {
+    let mut connection = PgConnection::connect(&common::database_url()).await?;
+    let mut tx = connection.begin().await?;
+    let schema = format!("organization_test_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(&format!("SET LOCAL search_path TO {schema}, public"))
+        .execute(&mut *tx)
+        .await?;
+
+    for migration in FILE_MIGRATOR
+        .iter()
+        .filter(|migration| migration.version <= 32)
+    {
+        sqlx::raw_sql(&migration.sql).execute(&mut *tx).await?;
+    }
+    sqlx::raw_sql(
+        "INSERT INTO users (email, role, capabilities)
+         VALUES ('viewer@example.test', 'viewer', '[\"repos:read\"]');
+         INSERT INTO repos (full_name, owner, name, installation_id)
+         VALUES ('example/repo', 'example', 'repo', 123), ('example/local', 'example', 'local', 0);
+         INSERT INTO reviews (repo_id, pr_number)
+         SELECT id, 1 FROM repos WHERE full_name = 'example/repo';
+         INSERT INTO findings (review_id, file_path, severity, detector, message)
+         SELECT id, 'src/main.rs', 'info', 'fixture', 'preserve this finding' FROM reviews;",
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    let expansion = FILE_MIGRATOR
+        .iter()
+        .find(|migration| migration.version == 33)
+        .unwrap();
+    sqlx::raw_sql(&expansion.sql).execute(&mut *tx).await?;
+    let finding: (String, String) =
+        sqlx::query_as("SELECT organization_id::text, message FROM findings")
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(
+        finding,
+        (BOOTSTRAP_ID.into(), "preserve this finding".into())
+    );
+    let membership: (String, String, String) = sqlx::query_as(
+        "SELECT organization_id::text, role, capabilities FROM organization_memberships",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(
+        membership,
+        (
+            BOOTSTRAP_ID.into(),
+            "viewer".into(),
+            "[\"repos:read\"]".into()
+        )
+    );
+    let installations: Vec<i64> = sqlx::query_scalar("SELECT id FROM github_installations")
+        .fetch_all(&mut *tx)
+        .await?;
+    assert_eq!(installations, [123]);
+
+    let owner: String = sqlx::query_scalar(
+        "INSERT INTO review_jobs (repo, pr_number, head_sha)
+         VALUES ('example/repo', 1, 'after-upgrade') RETURNING organization_id::text",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(owner, BOOTSTRAP_ID);
+
+    sqlx::raw_sql(
+        "INSERT INTO organizations (slug, name) VALUES ('second', 'Second');
+         INSERT INTO teams (organization_id, slug, name)
+         SELECT id, 'engineering', 'Engineering' FROM organizations;",
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    rejects(
+        &mut tx,
+        "INSERT INTO review_jobs (repo, pr_number, head_sha, organization_id)
+         SELECT 'example/repo', 2, 'second', id FROM organizations WHERE slug = 'second'",
+        "23514",
+    )
+    .await?;
+    rejects(
+        &mut tx,
+        "INSERT INTO team_memberships (organization_id, team_id, user_id)
+         SELECT teams.organization_id, teams.id, users.id
+         FROM teams JOIN organizations ON organizations.id = teams.organization_id CROSS JOIN users
+         WHERE organizations.slug = 'second'",
+        "23503",
+    )
+    .await?;
+
+    let joined = sqlx::query(
+        "INSERT INTO team_memberships (organization_id, team_id, user_id)
+         SELECT teams.organization_id, teams.id, members.user_id FROM teams
+         JOIN organization_memberships AS members USING (organization_id)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(joined.rows_affected(), 1);
+
+    tx.rollback().await?;
+    Ok(())
+}
+
+async fn rejects(tx: &mut PgTransaction<'_>, statement: &str, code: &str) -> anyhow::Result<()> {
+    let mut savepoint = tx.begin().await?;
+    let error = sqlx::query(statement)
+        .execute(&mut *savepoint)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some(code)
+    );
+    savepoint.rollback().await?;
+    Ok(())
+}
