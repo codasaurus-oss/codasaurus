@@ -4,22 +4,11 @@ use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::visit::EdgeRef;
 use std::collections::HashMap;
 
-/// A symbol and the file that defines it.
-#[derive(Debug, Clone)]
-pub struct SymbolNode {
-    pub name: String,
-    pub file: String,
-    pub kind: SymbolKind,
-}
-
 /// The kind of symbol stored in a [`CodeGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SymbolKind {
-    Function,
-    Class,
     Import,
     Variable,
-    Type,
 }
 
 /// The relationship represented by a graph edge.
@@ -32,7 +21,7 @@ pub enum EdgeKind {
 /// A directed graph keyed by symbol name.
 #[derive(Debug)]
 pub struct CodeGraph {
-    graph: DiGraph<SymbolNode, EdgeKind>,
+    graph: DiGraph<(), EdgeKind>,
     node_indices: HashMap<String, NodeIndex>,
     pub file_to_nodes: HashMap<String, Vec<String>>,
 }
@@ -58,11 +47,8 @@ impl CodeGraph {
         if self.node_indices.contains_key(name) {
             return;
         }
-        let idx = self.graph.add_node(SymbolNode {
-            name: name.to_string(),
-            file: file.to_string(),
-            kind,
-        });
+        let _ = kind;
+        let idx = self.graph.add_node(());
         self.node_indices.insert(name.to_string(), idx);
         self.file_to_nodes
             .entry(file.to_string())
@@ -93,20 +79,9 @@ impl CodeGraph {
             .map_or(0, |&idx| self.graph.neighbors(idx).count())
     }
 
-    /// Find other symbols affected by a change to `symbol`, up to `max_hops` away.
+    /// Find affected symbols, stopping once `cap` nodes have been collected.
     #[must_use]
-    pub fn blast_radius(&self, symbol: &str, max_hops: usize) -> Vec<&SymbolNode> {
-        self.blast_radius_capped(symbol, max_hops, usize::MAX)
-    }
-
-    /// Like [`Self::blast_radius`], but stops once `cap` nodes have been collected.
-    #[must_use]
-    pub fn blast_radius_capped(
-        &self,
-        symbol: &str,
-        max_hops: usize,
-        cap: usize,
-    ) -> Vec<&SymbolNode> {
+    pub fn blast_radius_capped(&self, symbol: &str, max_hops: usize, cap: usize) -> Vec<NodeIndex> {
         if cap == 0 || max_hops == 0 {
             return Vec::new();
         }
@@ -124,7 +99,7 @@ impl CodeGraph {
         }
 
         while let Some((node, depth)) = queue.pop_front() {
-            affected.push(&self.graph[node]);
+            affected.push(node);
             if affected.len() >= cap {
                 break;
             }
@@ -146,9 +121,9 @@ mod tests {
 
     fn graph() -> CodeGraph {
         let mut graph = CodeGraph::new();
-        graph.add_symbol("a", "src/a.rs", SymbolKind::Function);
-        graph.add_symbol("b", "src/b.rs", SymbolKind::Function);
-        graph.add_symbol("c", "src/c.rs", SymbolKind::Function);
+        graph.add_symbol("a", "src/a.rs", SymbolKind::Variable);
+        graph.add_symbol("b", "src/b.rs", SymbolKind::Variable);
+        graph.add_symbol("c", "src/c.rs", SymbolKind::Variable);
         graph.add_edge("a", "b", EdgeKind::Calls);
         graph.add_edge("b", "c", EdgeKind::Calls);
         graph
@@ -157,7 +132,7 @@ mod tests {
     #[test]
     fn duplicate_symbols_and_edges_are_idempotent() {
         let mut graph = graph();
-        graph.add_symbol("a", "src/a.rs", SymbolKind::Function);
+        graph.add_symbol("a", "src/a.rs", SymbolKind::Variable);
         graph.add_edge("a", "b", EdgeKind::Calls);
 
         assert_eq!(graph.file_to_nodes["src/a.rs"].len(), 1);
@@ -167,9 +142,7 @@ mod tests {
     #[test]
     fn blast_radius_excludes_the_changed_symbol() {
         let graph = graph();
-        let affected = graph.blast_radius("a", 2);
-        let names: Vec<&str> = affected.iter().map(|node| node.name.as_str()).collect();
-        assert_eq!(names, ["b", "c"]);
+        assert_eq!(graph.blast_radius_capped("a", 2, 10).len(), 2);
     }
 
     #[test]

@@ -35,14 +35,14 @@ pub mod ssrf;
 // Cross-cutting support modules. Their implementation surface is kept narrow
 // inside each module; these remain exported for the existing integration
 // harness and downstream embedding users.
-pub mod bot_runtime;
-pub mod confidence;
-pub mod context;
-pub mod dep_parser;
-pub mod env;
-pub mod gates;
-pub mod graph;
-pub mod metrics;
-pub mod registry;
-pub mod storage;
-pub mod util;
+pub(crate) mod bot_runtime;
+pub(crate) mod confidence;
+pub(crate) mod context;
+pub(crate) mod dep_parser;
+pub(crate) mod env;
+pub(crate) mod gates;
+pub(crate) mod graph;
+pub(crate) mod metrics;
+pub(crate) mod registry;
+pub(crate) mod storage;
+pub(crate) mod util;

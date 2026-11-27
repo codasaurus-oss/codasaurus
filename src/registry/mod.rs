@@ -64,7 +64,6 @@ static OSV_CACHE: LazyLock<RwLock<OsvCacheMap>> = LazyLock::new(|| RwLock::new(H
 
 #[derive(Debug, Clone)]
 pub struct Metadata {
-    pub name: String,
     pub license: Option<String>,
 }
 
@@ -199,14 +198,12 @@ pub(super) async fn check_status(
 pub(super) async fn fetch_metadata(
     url: &str,
     accept: Option<&str>,
-    package: &str,
     extract_license: fn(&serde_json::Value) -> Option<String>,
 ) -> Result<Option<Metadata>> {
     let Some(data) = fetch_json(url, accept).await? else {
         return Ok(None);
     };
     Ok(Some(Metadata {
-        name: package.to_string(),
         license: extract_license(&data),
     }))
 }

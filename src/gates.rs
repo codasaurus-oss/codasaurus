@@ -16,12 +16,12 @@ impl Default for QualityGate {
             name: "codasaurus way".into(),
             conditions: vec![
                 GateCondition {
-                    metric: GateMetric::NewBlockerIssues,
+                    metric: GateMetric::BlockerIssues,
                     operator: GateOperator::Gt,
                     threshold: 0.0,
                 },
                 GateCondition {
-                    metric: GateMetric::NewMediumIssues,
+                    metric: GateMetric::MediumIssues,
                     operator: GateOperator::Gt,
                     threshold: 5.0,
                 },
@@ -38,18 +38,18 @@ pub struct GateCondition {
 }
 
 /// Findings only carry three severities ("blocking"/"warning"/"info"), so
-/// `NewHighIssues` is an alias for `NewBlockerIssues` and `NewMediumIssues`
-/// is an alias for `NewWarningIssues`. Kept as separate variants for
+/// `HighIssues` is an alias for `BlockerIssues` and `MediumIssues`
+/// is an alias for `WarningIssues`. Kept as separate variants for
 /// backward-compatible config (`new_high_issues` / `new_medium_issues`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GateMetric {
-    NewIssues,
-    NewBlockerIssues,
-    NewHighIssues,
-    NewMediumIssues,
-    NewWarningIssues,
-    NewInfoIssues,
+    Issues,
+    BlockerIssues,
+    HighIssues,
+    MediumIssues,
+    WarningIssues,
+    InfoIssues,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,12 +109,12 @@ pub fn evaluate_gate(gate: &QualityGate, findings: &[Finding]) -> GateResult {
     let mut failed = Vec::new();
     for cond in &gate.conditions {
         let actual = match cond.metric {
-            GateMetric::NewIssues => findings.len() as f64,
-            GateMetric::NewBlockerIssues => *counts.get("blocking").unwrap_or(&0) as f64,
-            GateMetric::NewHighIssues => *counts.get("blocking").unwrap_or(&0) as f64,
-            GateMetric::NewMediumIssues => *counts.get("warning").unwrap_or(&0) as f64,
-            GateMetric::NewWarningIssues => *counts.get("warning").unwrap_or(&0) as f64,
-            GateMetric::NewInfoIssues => *counts.get("info").unwrap_or(&0) as f64,
+            GateMetric::Issues => findings.len() as f64,
+            GateMetric::BlockerIssues => *counts.get("blocking").unwrap_or(&0) as f64,
+            GateMetric::HighIssues => *counts.get("blocking").unwrap_or(&0) as f64,
+            GateMetric::MediumIssues => *counts.get("warning").unwrap_or(&0) as f64,
+            GateMetric::WarningIssues => *counts.get("warning").unwrap_or(&0) as f64,
+            GateMetric::InfoIssues => *counts.get("info").unwrap_or(&0) as f64,
         };
         if !cond.threshold.is_finite() || cond.operator.eval(actual, cond.threshold) {
             failed.push(FailedCondition {
@@ -151,12 +151,12 @@ pub fn gate_summary(result: &GateResult) -> String {
 
 fn parse_metric(s: &str) -> GateMetric {
     match s {
-        "new_blocker_issues" => GateMetric::NewBlockerIssues,
-        "new_high_issues" => GateMetric::NewHighIssues,
-        "new_medium_issues" => GateMetric::NewMediumIssues,
-        "new_warning_issues" => GateMetric::NewWarningIssues,
-        "new_info_issues" => GateMetric::NewInfoIssues,
-        _ => GateMetric::NewIssues,
+        "new_blocker_issues" => GateMetric::BlockerIssues,
+        "new_high_issues" => GateMetric::HighIssues,
+        "new_medium_issues" => GateMetric::MediumIssues,
+        "new_warning_issues" => GateMetric::WarningIssues,
+        "new_info_issues" => GateMetric::InfoIssues,
+        _ => GateMetric::Issues,
     }
 }
 
@@ -287,7 +287,7 @@ mod tests {
         let gate = QualityGate {
             name: "invalid".into(),
             conditions: vec![GateCondition {
-                metric: GateMetric::NewIssues,
+                metric: GateMetric::Issues,
                 operator: GateOperator::Gt,
                 threshold: f64::NAN,
             }],

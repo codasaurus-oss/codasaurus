@@ -23,7 +23,6 @@ pub async fn metadata_async(package: &str) -> anyhow::Result<Option<super::Metad
     super::fetch_metadata(
         &super::registry_url(URL, package),
         Some(ACCEPT),
-        package,
         extract_license,
     )
     .await

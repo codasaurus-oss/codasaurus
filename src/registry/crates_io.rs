@@ -19,11 +19,5 @@ pub(super) fn extract_license(data: &serde_json::Value) -> Option<String> {
 }
 
 pub async fn metadata_async(package: &str) -> anyhow::Result<Option<super::Metadata>> {
-    super::fetch_metadata(
-        &super::registry_url(URL, package),
-        None,
-        package,
-        extract_license,
-    )
-    .await
+    super::fetch_metadata(&super::registry_url(URL, package), None, extract_license).await
 }
