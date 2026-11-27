@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-11-27
+- Amended: 2026-11-27 — monetization planning deferred until core product readiness
 - Owners: Codasaurus maintainers
 - Review trigger: material evidence that this architecture blocks product delivery or target SLOs
 
@@ -18,7 +19,7 @@ recreate the riskiest review, queue, scanner, and authorization behavior before 
 value. Django's advantages can be obtained through a product-native operations console, explicit API
 contracts, and disciplined migrations without replacing the review platform.
 
-The business needs fast iteration, but it also needs predictable unit economics, tenant isolation,
+The business needs fast iteration, but it also needs predictable operating cost, tenant isolation,
 safe execution of hostile inputs, an operable hosted service, and a credible self-hosted package.
 
 ## Decision
@@ -50,16 +51,15 @@ privilege, or failure-isolation profiles differ. A role becomes an independently
 service only after measurements demonstrate that an in-repository/process boundary is insufficient.
 
 Hosted and self-hosted deployments use the same application images, migration stream, APIs, role
-model, review profiles, and user journey. Hosted-only billing, tax, abuse, and support-access code is
-an optional boundary around the shared product, not a fork of review behavior.
+model, review profiles, and user journey. Hosted-only abuse and support-access code is an optional
+boundary around the shared product, not a fork of review behavior. Monetization is deferred.
 
 ## Business architecture
 
 Codasaurus is optimized for a repeatable business rather than bespoke customer projects:
 
 - one automated onboarding flow and one tenant control plane;
-- plans and entitlements expressed as capabilities and quotas, never code forks;
-- usage metering for seats, active repositories, scanner time, model spend, storage, and retention;
+- operational measurement for active repositories, scanner time, model spend, storage, and retention;
 - a customer-facing owner console and a separate, audited `/ops` console for Codasaurus operators;
 - support bundles and time-bound support access instead of direct production database access;
 - tenant-aware product analytics covering activation, time to first review, adoption, quality,
@@ -67,8 +67,8 @@ Codasaurus is optimized for a repeatable business rather than bespoke customer p
 - enterprise requirements (SSO, audit export, retention, regional or isolated execution) built as
   generally available configuration and plan capabilities.
 
-Self-hosted customers receive the same review and governance product. Billing can be disabled, but
-identity, tenancy, policy, audit, upgrades, backup/restore, and diagnostics cannot be removed.
+Self-hosted customers receive the same review and governance product. Identity, tenancy, policy,
+audit, upgrades, backup/restore, and diagnostics cannot be removed.
 
 ## Data and tenant isolation
 
@@ -82,7 +82,7 @@ authorization; table owners and roles with `BYPASSRLS` can bypass policies.
 
 Migrations are forward-only, individually versioned, transaction-safe where PostgreSQL permits, and
 tested from every supported release. Destructive changes use expand/backfill/contract deployment
-steps. Redis never becomes the only copy of review, identity, entitlement, or audit state.
+steps. Redis never becomes the only copy of review, identity or audit state.
 
 ## Scale and reliability model
 
@@ -127,12 +127,13 @@ Launch progresses by evidence, not dates:
    queue recovery; migration and backup/restore tests; no unresolved critical security finding.
 2. **Design-partner alpha:** real organizations complete onboarding without operator database work;
    tenant-isolation tests pass; support diagnostics and feature/usage telemetry are usable.
-3. **Closed beta:** plans and entitlements, billing sandbox, quotas, deletion/export, incident
-   response, status communication, documented support and measured review quality/unit economics.
+3. **Closed beta:** deletion/export, incident response, status communication, documented support and
+   measured review quality/operating cost.
 4. **Public beta:** capacity and abuse tests, public security/privacy terms, upgrade compatibility,
    on-call runbooks, recovery exercises, and provisional SLOs met over a representative window.
-5. **General availability:** paid checkout and invoicing, support commitments, operational error
-   budgets, dependency/supply-chain evidence, and a rollback-tested release process.
+5. **Core product readiness:** support commitments, operational error budgets,
+   dependency/supply-chain evidence, and a rollback-tested release process. Monetization is planned
+   separately after this gate.
 
 Initial targets are provisional until beta telemetry establishes realistic baselines: 99.9% monthly
 availability for webhook acceptance and authenticated API, webhook persistence under two seconds at

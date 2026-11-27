@@ -1,6 +1,6 @@
 # Codasaurus Improvement Plan 1.0
 
-Architecture and commercial launch decisions are governed by
+Architecture and product launch decisions are governed by
 [ADR 0001: Keep Rust as the Codasaurus product platform](adr/0001-rust-product-platform.md) and the
 [Product Platform Plan](product-platform-plan-1.0.md). This plan improves one commercial product,
 not a hobby project or a collection of customer-specific deployments.
@@ -136,7 +136,7 @@ The following behavior is mandatory in both modes:
 
 | Mode | Operated by | Durable services | Product differences |
 | --- | --- | --- | --- |
-| Hosted SaaS | Codasaurus | managed PostgreSQL, Redis, object storage, worker pool, LiteLLM, Zitadel | billing, plan limits, hosted support, managed upgrades |
+| Hosted SaaS | Codasaurus | managed PostgreSQL, Redis, object storage, worker pool, LiteLLM, Zitadel | hosted support and managed upgrades; monetization deferred |
 | Self-hosted | customer | Docker Compose or Kubernetes PostgreSQL, Redis, object storage, workers, LiteLLM, Zitadel | customer-operated secrets, upgrades, retention, and capacity |
 
 The hosted service is one production profile of the same application, not a separate codebase. A
@@ -157,7 +157,7 @@ configuration at the boundary.
    model gateway.
 4. Make all external dependencies replaceable: PostgreSQL, Redis, object storage, Zitadel, LiteLLM,
    scanner workers, and MCP connectors must have documented hosted and customer-managed options.
-5. Use capability discovery for optional services (object storage, deep scanners, billing, enterprise
+5. Use capability discovery for optional services (object storage, deep scanners, enterprise
    identity) and show a clear setup action when disabled. Never silently change security behavior.
 6. Provide an install/upgrade/export/restore flow that is tested in Compose and in a production-like
    multi-worker environment.
@@ -168,8 +168,8 @@ configuration at the boundary.
 
 Product behavior belongs in versioned application configuration and database-backed organization
 settings. Secrets remain in the configured secret provider; `.env` is only a local bootstrap
-mechanism. Hosted plan enforcement, billing, and support integrations are control-plane modules that
-can be disabled for self-hosting without removing review functionality.
+mechanism. Hosted support integrations are control-plane modules that can be disabled for self-hosting
+without removing review functionality. Monetization is planned only after core product readiness.
 
 The self-hosted edition must remain operationally complete: users should not be forced to call a
 Codasaurus-hosted endpoint for authentication, reviews, scanner execution, model routing, ticketing,
@@ -240,8 +240,7 @@ Initial profiles:
 2. The owner connects Zitadel and GitHub, previews requested permissions, and installs the app on a
    selected GitHub organization/repository rather than granting blanket access.
 3. The owner creates teams, invites members, and assigns fine-grained capabilities: manage members,
-   install repositories, edit review policy, manage models/secrets, triage findings, manage billing,
-   and read analytics.
+   install repositories, edit review policy, manage models/secrets, triage findings, and read analytics.
 4. The repository setup screen chooses the default branch, review profile, comment policy, scanner
    packs, LLM model aliases through LiteLLM, data retention, and ticket/MCP connections.
 5. The first pull request shows a durable progress timeline: queued, deterministic scans, external
@@ -252,8 +251,8 @@ Initial profiles:
    configured MCP connector. Every state change is audited.
 8. Owners get repository/team analytics: precision proxy (accepted versus dismissed), duplicate rate,
    scan coverage, time to first finding, P95 review time, cost per PR, vulnerability age, and trend.
-9. Billing and usage show seats, repositories, scanner minutes, LLM tokens, storage, quotas, and
-   overage behavior before a limit is reached.
+9. Operational dashboards show repositories, scanner work, LLM use and storage for capacity and cost
+   visibility; they do not implement customer billing.
 10. Export and offboarding cover findings, audit events, configuration, and deletion/retention policy.
 
 ## Delivery phases
@@ -306,15 +305,15 @@ per-tenant budgets; record tool calls as evidence and audit events.
 
 ### Phase 5 — SaaS operations
 
-Complete organization/team RBAC, GitHub installation lifecycle, billing/usage metering, quotas,
-audit export, retention, support diagnostics, and self-hosted versus hosted configuration. Add
+Complete organization/team RBAC, GitHub installation lifecycle, audit export, retention, support
+diagnostics, and self-hosted versus hosted configuration. Add
 OpenTelemetry traces and per-tenant metrics for queue depth, scan time, model cost, tool failures,
 and false-positive proxies.
 
 ### Phase 6 — reliability and commercial readiness
 
 Define SLOs, retry/backoff/dead-letter behavior, disaster recovery, migrations/rollback, backup restore
-tests, upgrade compatibility, regional deployment, documentation, pricing, trial limits, and support
+tests, upgrade compatibility, regional deployment, documentation, and support
 runbooks. Expand Git providers only after the GitHub path is reliable and measured.
 
 ## Quality gates

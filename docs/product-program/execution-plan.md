@@ -37,7 +37,7 @@ configuration path; unrelated user changes preserved.
 Dependencies: M0-01
 
 - Accept ADRs for tenancy/RLS, authorization, job state, scanner sandbox, finding identity, artifacts,
-  model/tool authority, billing/entitlements, data retention and deployment parity.
+  model/tool authority, data retention and deployment parity.
 - Establish API versioning, error, pagination, idempotency and deprecation conventions.
 - Define supported release/upgrade window and feature-flag lifecycle.
 - Define product analytics events with privacy classification.
@@ -278,9 +278,9 @@ Dependencies: M4-02, M4-03
 Exit evidence: model cannot mutate without valid approval; changed arguments invalidate approval;
 replay does not duplicate external action.
 
-## Milestone 5: Team product, commerce and operations
+## Milestone 5: Team product and operations
 
-Goal: operate Codasaurus as a repeatable business and give customers governance.
+Goal: operate Codasaurus reliably and give customers complete governance before monetization work.
 
 ### M5-01 — Product-native administration (P1)
 
@@ -294,34 +294,9 @@ Dependencies: M1-02, M2-03, M3-02
 Exit evidence: owner completes all normal administration without raw JSON, environment or database
 access; unauthorized controls/routes are absent and server-denied.
 
-### M5-02 — Entitlement and usage ledger (P0)
+### M5-02 — Operator console and support (P1)
 
-Dependencies: M1-01, M3-01, M4-01
-
-- Model plans, entitlements, subscriptions, usage events/aggregates and grace policy.
-- Meter active contributors, repositories, reviews, scanner time, model usage and storage.
-- Enforce capabilities/quotas at domain boundaries with visible warnings.
-- Provide self-hosted capacity and optional license/support state.
-
-Exit evidence: usage replay is idempotent; totals reconcile to review/scanner/model records; plan
-changes cannot alter historical usage or review correctness.
-
-### M5-03 — Cloud billing (P1)
-
-Dependencies: M5-02, packaging/pricing decision
-
-- Integrate Stripe Checkout/Billing/customer portal first through an adapter.
-- Process trial/subscription/payment lifecycle through verified idempotent webhooks.
-- Add invoice/tax/legal entity configuration and dunning/grace behavior.
-- Evaluate GitHub Marketplace only after its listing/installation thresholds and channel economics are
-  met; do not make it the sole billing system.
-
-Exit evidence: billing test clocks/sandbox cover signup, upgrade, downgrade, cancellation, failed
-payment and recovery; entitlement truth reconciles after outages/replays.
-
-### M5-04 — Operator console and support (P1)
-
-Dependencies: M0-03, M1-02, M3-01, M5-02
+Dependencies: M0-03, M1-02, M3-01
 
 - Build `/ops` health, queue, failure, version, migration, rollout and usage views.
 - Add customer-approved/time-bound support grants and redacted diagnostic bundles.
@@ -331,7 +306,7 @@ Dependencies: M0-03, M1-02, M3-01, M5-02
 Exit evidence: common incidents are diagnosed without direct database access; support access expiry
 and audit are tested; destructive actions are fail-closed.
 
-### M5-05 — Data lifecycle (P1)
+### M5-03 — Data lifecycle (P1)
 
 Dependencies: M1-01, M3-02, M5-01
 
@@ -345,7 +320,7 @@ retention job is bounded and auditable.
 
 ## Milestone 6: Packaging, assurance and launch
 
-Goal: prove the product can be bought, operated, upgraded and supported.
+Goal: prove the product can be launched, operated, upgraded and supported.
 
 ### M6-01 — Reproducible packaging (P0)
 
@@ -400,11 +375,11 @@ support drill routes and resolves representative incidents.
 Dependencies: M5 and M6 packages
 
 - Run internal alpha, design-partner alpha, closed beta and public beta gates.
-- Measure activation, review quality, retention, reliability, gross-margin inputs and support burden.
+- Measure activation, review quality, retention, reliability, operating cost and support burden.
 - Freeze GA scope; defer features that do not improve a launch gate.
-- Run final release, rollback, billing, export/deletion, backup/restore and incident simulations.
+- Run final release, rollback, export/deletion, backup/restore and incident simulations.
 
-Exit evidence: all [Commercial Launch Plan](commercial-launch-plan.md) gates and
+Exit evidence: all [Product Launch Plan](commercial-launch-plan.md) gates and
 [Assurance Plan](assurance-plan.md) thresholds are met or explicitly accepted by named owners.
 
 ## Post-GA expansion (P3)
@@ -416,10 +391,17 @@ Consider only from customer and usage evidence:
 - custom roles and policies;
 - more scanner packs or verified-secret egress;
 - dedicated tenant/region execution;
-- additional billing channels;
 - narrow service extraction;
 - narrowly scoped non-Rust business service where measured delivery benefit exceeds distributed-system
   cost.
+
+## Deferred final planning gate: monetization
+
+Pricing, plans, trials, customer usage metering, entitlements, payments, subscriptions, invoicing,
+tax, marketplace billing and license enforcement are outside the active implementation plan. After
+Milestone 6 proves the core product journey, review quality, operating cost, Cloud operation and
+self-hosted parity, create a separate proposal using measured customer and cost evidence. No active
+milestone depends on payment or billing implementation.
 
 ## Global definition of done
 

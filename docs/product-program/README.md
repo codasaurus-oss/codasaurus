@@ -13,12 +13,12 @@ Codasaurus is one codebase and one product with two operating models:
 
 | Model | Operator | Commercial relationship | Product contract |
 | --- | --- | --- | --- |
-| Codasaurus Cloud | Codasaurus | subscription, usage and enterprise contracts | complete |
-| Self-hosted/on-premises | customer or partner | open-source use plus optional commercial support/enterprise terms | complete |
+| Codasaurus Cloud | Codasaurus | commercially operated service; monetization design is deferred | complete |
+| Self-hosted/on-premises | customer or partner | customer-operated product; commercial terms are deferred | complete |
 
 Both models use the same Rust domain logic, React application, database schema, migrations, API,
-roles, review profiles, scanner contracts, audit events, and upgrade stream. Cloud-only payment,
-tax, fraud and Codasaurus support operations are capability-gated modules around the shared product.
+roles, review profiles, scanner contracts, audit events, and upgrade stream. Future Cloud-only payment
+or commercial-account operations will be capability-gated modules around the shared product.
 Self-hosted deployments never require a Codasaurus-hosted runtime service to review code.
 
 Rust remains the product platform. The initial scale unit is a modular deployment with separately
@@ -33,7 +33,7 @@ scale, security, compliance, ownership or blast-radius needs justify the operati
 | [System design](system-design.md) | target architecture, ownership, data, security and scale decisions |
 | [Capability specifications](capability-specifications.md) | testable product requirements for every major capability |
 | [Execution plan](execution-plan.md) | dependency-ordered work packages, milestones and release gates |
-| [Commercial and launch plan](commercial-launch-plan.md) | packaging, pricing validation, go-to-market and launch operations |
+| [Product and launch plan](commercial-launch-plan.md) | customer discovery, positioning and launch operations; monetization deferred |
 | [Assurance plan](assurance-plan.md) | testing, SLOs, security, compliance, observability and risk controls |
 | [Traceability matrix](traceability.md) | mapping from outcomes and requirements to work and evidence |
 
@@ -47,16 +47,17 @@ with this program, this program and accepted ADRs take precedence.
 1. **Sell outcomes, not AI activity.** Success is fewer escaped defects, faster trusted reviews,
    predictable policy enforcement and lower review burden—not comment volume or token consumption.
 2. **One product, two operating models.** Cloud and on-premises share behavior and releases.
-3. **Tenant isolation before monetization.** Billing a tenant whose data boundary is ambiguous is not
-   an acceptable launch state.
+3. **Product value before monetization.** Tenant isolation, review quality and a complete customer
+   journey come first. Payment, pricing, metered entitlements and billing are planned only after the
+   core product is proven.
 4. **Deterministic evidence before model synthesis.** Models explain and extend evidence; they do not
    silently replace policy or scanner truth.
 5. **Fail visible and recoverable.** A partial review is labelled partial. No dependency failure may
    create a false clean result.
 6. **Product configuration belongs in the product.** Environment variables bootstrap infrastructure;
    authenticated owners configure organizations and repositories in the browser.
-7. **Automate the repeated path.** Onboarding, upgrades, entitlement changes, support and offboarding
-   must not depend on direct database edits.
+7. **Automate the repeated path.** Onboarding, upgrades, support and offboarding must not depend on
+   direct database edits.
 8. **Earn complexity with measurements.** No speculative microservices, database partitioning,
    scanner accumulation, custom roles or regional topology.
 9. **Secure hostile inputs by construction.** Repository content, patches, scanners, model output,
@@ -72,12 +73,12 @@ The program is complete when:
 - organization, repository, job, evidence, secrets, usage and audit data are tenant-scoped and tested;
 - review execution is durable, idempotent, observable and isolated from untrusted scanners;
 - deterministic and AI findings have explicit provenance, confidence and policy authority;
-- owners can manage members, repositories, integrations, policy, usage, billing/capacity and data;
+- owners can manage members, repositories, integrations, policy, operational capacity and data;
 - Codasaurus operators can diagnose incidents without unrestricted customer-data access;
 - installation, upgrade, backup, restore, export, deletion and rollback are exercised automatically;
-- plans and entitlements are enforceable without branching domain behavior;
+- future monetization can be added at a defined boundary without branching review behavior;
 - public security, privacy, support, status and compatibility commitments exist;
-- launch SLOs and unit-economics guardrails have been met over a representative beta window.
+- launch SLOs and operational cost guardrails have been met over a representative beta window.
 
 ## Execution rule
 

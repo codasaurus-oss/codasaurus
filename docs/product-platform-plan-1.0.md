@@ -6,7 +6,7 @@ Companions: [Improvement Plan 1.0](improvement-plan-1.0.md) and
 [ADR 0001: Rust product platform](adr/0001-rust-product-platform.md)
 
 Execution source of truth: [Codasaurus Product Program 1.0](product-program/README.md). The program
-adds normative capability requirements, dependency-ordered work packages, commercial launch gates,
+adds normative capability requirements, dependency-ordered work packages, product launch gates,
 assurance evidence, and traceability to this product direction.
 
 The detailed onboarding, recurring journeys, navigation, owner administration, operator console, and
@@ -30,7 +30,7 @@ review execution, evidence and remediation, governance, usage, and support diagn
    functionality.
 2. **Browser-managed tenant setup.** Environment variables configure the platform and infrastructure.
    Authenticated organization owners configure repositories, review policy, models, scanner profiles,
-   integrations, users, and billing/usage from the frontend.
+   integrations, users, and operational capacity from the frontend.
 3. **Deterministic evidence first.** A finding preserves origin, version, rule/advisory ID, location,
    fingerprint, severity, evidence, and remediation. LLM output is an additional explainable stage.
 4. **No fork-first integrations.** Consume external scanner releases through isolated adapters. Fork
@@ -39,8 +39,8 @@ review execution, evidence and remediation, governance, usage, and support diagn
    capability-scoped, tenant-scoped, auditable, and revocable.
 6. **A review fails safely.** Tool, model, queue, or publication failure leaves a visible terminal
    status with retry diagnostics; it never silently marks a pull request clean.
-7. **Build a business, not bespoke deployments.** Onboarding, entitlements, billing, support,
-   upgrades, telemetry, and enterprise controls are repeatable product capabilities. Customer-specific
+7. **Build a business, not bespoke deployments.** Onboarding, support, upgrades, telemetry, and
+   enterprise controls are repeatable product capabilities. Customer-specific
    needs become safe configuration available to a market segment, not private forks.
 8. **Keep Rust authoritative.** Rust owns tenant policy, durable review state, evidence, usage, and
    audit. Separate process roles by measured load and isolation needs; do not rewrite in Django or
@@ -53,14 +53,13 @@ only review execution. The shared platform therefore includes:
 
 - product analytics for signup-to-install conversion, time to first review, weekly active
   repositories, finding outcomes, retention, cost-to-serve, and plan expansion signals;
-- plans, trials, entitlements, quotas, usage warnings, invoices, and predictable overage behavior;
 - tenant-aware support diagnostics, redacted bundles, time-bound audited support access, service
   status, and incident communication;
 - privacy, retention, export, deletion, data residency, and enterprise procurement evidence;
 - one release train and compatibility policy for hosted and self-hosted customers.
 
 Customer value and business health are reviewed together: review precision, accepted remediation,
-coverage and latency sit beside activation, retention, gross margin, support burden, and expansion.
+coverage and latency sit beside activation, retention, operating cost, support burden, and expansion.
 Shipping more findings or scanners is not success when it increases noise or cost without retention.
 
 ## Common customer journey
@@ -140,11 +139,10 @@ Codasaurus authorizes every request locally against organization membership and 
 | Repositories | install/select repositories, edit review policy, run deep scans |
 | Reviews | triage, assign, suppress, reopen, publish approved remediation |
 | Integrations | manage GitHub, models, scanner packs, MCP and ticket connections |
-| Finance | view usage, manage hosted billing, edit organization budgets |
 | Platform | self-hosted maintenance only; never granted through tenant roles |
 
-`Owner`, `Administrator`, `Maintainer`, `Reviewer`, `Developer`, `Security Analyst`, `Billing`, and
-`Viewer` are preset collections of capabilities. Custom roles wait until this matrix and audit model
+`Owner`, `Administrator`, `Maintainer`, `Reviewer`, `Developer`, `Security Analyst`, and `Viewer` are
+preset collections of capabilities. Custom roles wait until this matrix and audit model
 are stable.
 
 ## End-to-end review system
@@ -262,14 +260,14 @@ non-bypass deployment role are verified. Cross-tenant negative tests remain the 
 
 OpenTelemetry correlates webhook ingress through queue, scanners, LiteLLM, validation, and GitHub
 publication. Tenant-safe metrics expose queue age, review latency, scanner/model cost, failure and
-quality signals so capacity and unit economics can be managed from the same evidence.
+quality signals so capacity and operating cost can be managed from the same evidence.
 
 ## Hosted SaaS control plane
 
-Hosted-only work remains at a narrow boundary: plans, payment/tax/invoices, trials and overages,
-metering, customer-approved support access, abuse prevention, SRE, and entitlements. Self-hosted
-instances show usage/capacity but disable commercial payment flow; they retain full review, security,
-and governance behavior.
+Hosted-only work currently remains limited to customer-approved support access, abuse prevention and
+SRE. Pricing, plans, trials, customer metering, entitlements, payment, tax and invoices are deferred to
+a separate final proposal after the core product is proven. Self-hosted instances retain full review,
+security and governance behavior.
 
 ## Delivery plan
 
@@ -311,18 +309,16 @@ Exit: the model cannot bypass authorization or gate policy; each AI finding is r
 
 ### Release E — team product and commercial operations
 
-- Deliver invitations, capabilities, audit, retention, export, analytics, usage, and entitlement UI.
+- Deliver invitations, capabilities, audit, retention, export, analytics and operational-capacity UI.
 - Establish SLOs, runbooks, disaster recovery tests, security review, privacy/deletion workflow, and
   redacted support bundles.
 
 Exit: hosted and self-hosted organizations complete the full review/governance journey without a code fork.
 
-### Release F — staged commercial launch
+### Release F — staged product launch
 
 - Pass internal alpha, design-partner alpha, closed beta, public beta, and general-availability gates
   defined in [ADR 0001](adr/0001-rust-product-platform.md).
-- Validate plan packaging and willingness to pay with measured usage and support cost before locking
-  long-term pricing.
 - Publish security, privacy, data handling, support, status, upgrade and compatibility commitments.
 - Exercise incident response, backup restore, release rollback, tenant export/deletion, abuse handling,
   and customer-approved support access.
@@ -341,10 +337,10 @@ or leave safely, while Codasaurus can operate the service within measured reliab
 - Backup/restore and migrations are tested from the prior supported release.
 - Rust, frontend, API-contract, Compose, and isolated full end-to-end gates are green.
 - Release artifacts are pinned and carry upgrade notes, compatibility matrix, and provenance where available.
-- Activation, retention, cost per completed review, model/scanner spend, support burden, and plan
-  entitlement behavior are observable per tenant without exposing customer source or secrets.
-- Commercial launch gates include billing sandbox/production checks, privacy/export/deletion,
-  incident communication, support access, and restore/rollback exercises—not only CI success.
+- Activation, retention, cost per completed review, model/scanner spend and support burden are
+  observable per tenant without exposing customer source or secrets.
+- Product launch gates include privacy/export/deletion, incident communication, support access, and
+  restore/rollback exercises—not only CI success.
 
 ## Immediate decisions
 
@@ -355,5 +351,5 @@ or leave safely, while Codasaurus can operate the service within measured reliab
 5. Keep the Rust control plane authoritative for tenancy, policy, review state, evidence, and audit;
    external tools remain replaceable analyzers.
 6. Use [ADR 0001](adr/0001-rust-product-platform.md) as the architecture and commercial-launch
-   decision record; revisit it only with measured delivery, reliability, scale, or unit-economics data.
+   decision record; revisit it only with measured delivery, reliability, scale, or operating-cost data.
 

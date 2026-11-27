@@ -55,7 +55,7 @@ scenarios that become implementation and end-to-end tests.
 
 ### Acceptance scenarios
 
-1. A Billing member can read billing but cannot change repository policy.
+1. A Viewer cannot change repository policy or integrations.
 2. A Reviewer can triage findings only for assigned repositories.
 3. An organization Owner cannot access `/ops` without an independent platform grant.
 4. Changing a role updates effective capabilities and produces an audit event.
@@ -200,7 +200,7 @@ scenarios that become implementation and end-to-end tests.
 - Progress MUST be durable, resumable and explain blockers with direct remediation.
 - The main navigation MUST separate daily review work from owner configuration.
 - Advanced settings MUST use progressive disclosure and safe defaults, not a raw key/value editor.
-- Owners MUST manage members, repositories, integrations, audit, usage, data and billing/capacity.
+- Owners MUST manage members, repositories, integrations, audit, operational capacity and data.
 - Accessibility MUST meet WCAG 2.2 AA for the supported journey.
 
 ### Acceptance scenarios
@@ -210,25 +210,25 @@ scenarios that become implementation and end-to-end tests.
 3. A keyboard-only user completes onboarding and repository configuration.
 4. An unauthorized member never sees enabled destructive controls.
 
-## CAP-12: Plans, entitlements, usage and billing
+## CAP-12: Deferred monetization boundary
 
 ### Requirements
 
-- Product entitlements MUST be provider-neutral, organization-scoped, versioned and auditable.
-- Usage events MUST be idempotent and record the metric, quantity, tenant, source and time window.
-- Cloud billing adapters MUST process purchase, trial, upgrade, downgrade, cancellation and payment
-  events idempotently.
-- Billing-provider outages MUST NOT corrupt review state; documented grace policy applies.
-- Users MUST see current plan, included usage, consumption, limits and expected consequences before
-  enforcement.
-- Self-hosted mode MUST expose capacity/license/support state without requiring Cloud billing.
+- Pricing, payment, subscriptions, invoices, customer usage metering and billing enforcement MUST NOT
+  be implemented as part of the active core-product program.
+- Operational resource and cost telemetry MAY be collected for capacity and reliability when it is
+  privacy-safe and is not presented as a customer billing ledger.
+- Future monetization MUST begin with a separate proposal based on measured product usage, operating
+  cost and customer evidence.
+- The core design MUST keep review correctness, tenant authorization and self-hosted operation
+  independent from any future payment provider or commercial plan.
 
 ### Acceptance scenarios
 
-1. Replayed billing webhooks do not double-apply entitlement or usage.
-2. A downgrade schedules the documented change and preserves audit history.
-3. A quota warning appears before hard enforcement and links to remediation.
-4. A self-hosted install performs reviews with payment integration disabled.
+1. Core Cloud and self-hosted journeys contain no payment-provider dependency.
+2. Operational telemetry can report resource consumption without customer charges or plan decisions.
+3. A future monetization proposal cannot change historical review correctness or tenant ownership.
+4. Self-hosted operation remains complete before and after future monetization is considered.
 
 ## CAP-13: Product and platform operations
 
@@ -291,7 +291,7 @@ scenarios that become implementation and end-to-end tests.
 ### Requirements
 
 - The program MUST maintain threat models for webhooks, tenancy, auth, SSRF, repositories, scanners,
-  models, MCP, secrets, billing and support access.
+  models, MCP, secrets and support access.
 - CI MUST enforce formatting, linting, tests, dependency/license/source policy and release builds.
 - Release artifacts MUST be vulnerability scanned, signed/attested and reproducible where practical.
 - Critical vulnerabilities MUST have triage and release-response procedures.

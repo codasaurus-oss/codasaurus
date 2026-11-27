@@ -12,11 +12,11 @@ kept or strengthened.
 | Layer | Purpose | Examples |
 | --- | --- | --- |
 | Pure/domain | invariants and deterministic algorithms | fingerprints, policy inheritance, state transitions |
-| Contract | stable adapter/API behavior | scanner protocol, LiteLLM schemas, GitHub/billing/MCP payloads |
+| Contract | stable adapter/API behavior | scanner protocol, LiteLLM schemas, GitHub/MCP payloads |
 | Database | SQL, transactions and migrations | claims/leases, tenant queries, RLS, upgrade paths |
 | Component | one service role with real dependencies | API+PostgreSQL, worker+queue, runner sandbox |
 | Security negative | prove fail-closed boundaries | auth, tenant escape, SSRF, webhook, prompt/tool injection |
-| Browser journey | customer-visible workflows | signup, install, first review, settings, billing, offboarding |
+| Browser journey | customer-visible workflows | signup, install, first review, settings, offboarding |
 | System E2E | full stack and external fakes/sandboxes | webhook to GitHub result, restore/upgrade, outage recovery |
 | Benchmark/load | quality, latency, resource and cost | detector corpus, scanner workloads, queue bursts |
 
@@ -36,8 +36,7 @@ sandbox suite against real provider test environments.
 6. Deliver signed pull-request webhook twice.
 7. Observe deterministic result, optional AI result and GitHub publication once.
 8. Triage/suppress a finding and verify audit/usage.
-9. Upgrade plan in billing sandbox and verify entitlement.
-10. Export then delete tenant and verify teardown across stores.
+9. Export then delete tenant and verify teardown across stores.
 
 ### E2E-02 — Self-hosted activation and upgrade
 
@@ -94,7 +93,6 @@ Maintain data-flow and abuse-case models for:
 - prompts, repository injection, model output and tool loops;
 - MCP OAuth, tokens, tool arguments/responses and mutations;
 - secrets, encryption keys, logs, artifacts and support bundles;
-- billing webhooks, entitlements, usage and fraud/abuse;
 - operator console, break-glass and customer support access;
 - installation, upgrades, release artifacts and supply chain.
 
@@ -129,7 +127,7 @@ OpenTelemetry is the common instrumentation model for traces, metrics and logs.
 - each scanner and artifact operation;
 - LiteLLM and MCP calls with safe alias/tool metadata;
 - validation and GitHub publication;
-- billing event, entitlement update, export/deletion and support action.
+- export/deletion and support action.
 
 ### Required metrics
 
@@ -142,7 +140,7 @@ OpenTelemetry is the common instrumentation model for traces, metrics and logs.
 - database pool/query latency, locks, storage and migration status;
 - artifact volume/retention/deletion;
 - activation funnel, finding actions and quality proxies;
-- usage/entitlement/billing reconciliation;
+- operational capacity and cost telemetry;
 - support access and privileged operation counts.
 
 Tenant labels use non-secret stable IDs with cardinality limits. Repository names, source paths,
@@ -224,7 +222,7 @@ Every release:
 - change-specific security, tenant, failure and rollback evidence;
 - release notes, compatibility matrix and known limitations.
 
-Beta/GA additionally require the stage gates in the commercial launch plan, recovery/security drills
+Beta/core-readiness additionally require the stage gates in the product launch plan, recovery/security drills
 and named acceptance of residual risks.
 
 ## Risk register
@@ -235,11 +233,10 @@ and named acceptance of residual risks.
 | scanner escape/resource abuse | runner limit/egress violations | isolation, non-root, limits, digest policy | reproducible boundary bypass |
 | false clean review | required stage missing but green | explicit completeness/state model | any production occurrence |
 | AI noise/loss of trust | dismissal/invalid-location rise | evidence validation and benchmark promotion | sustained target breach |
-| model/scanner margin loss | high P95 cost per useful review | quotas, routing, profiles, pricing | structurally negative plan margin |
+| model/scanner cost explosion | high P95 cost per useful review | budgets, routing, profiles and limits | unbounded operating cost |
 | migration/data loss | long locks, failed upgrades | expand/contract, restore rehearsals | cannot restore within objective |
 | Cloud/on-prem product fork | conditional domain paths | capabilities and shared E2E | incompatible semantics/release |
 | identity/provider outage | login/setup failures | existing-session policy, diagnostics, runbooks | unsafe fallback proposed |
-| billing entitlement drift | reconciliation mismatch | provider-neutral ledger, idempotency | incorrect charge/block at scale |
 | support privacy exposure | ad hoc DB/source access | support grants and redacted bundles | unaudited customer-data access |
 | dependency/supply-chain compromise | unpinned artifact/advisory | SBOM, provenance, pinning, response | unverified release dependency |
 | overbuilding before validation | low activation/retention | stage gates and outcome metrics | expansion before core gate |

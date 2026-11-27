@@ -7,8 +7,8 @@ detectors, an LLM gateway, MCP support, repository indexing, authentication, set
 dashboard. It is not yet a launchable multi-tenant business platform.
 
 The current schema begins with global `users`, `repos`, `reviews`, configuration and audit records.
-Capabilities were added to users, but organizations, memberships, teams, plans, entitlements, usage
-ledger, artifacts, scanner runs, support access and tenant-owned secrets do not yet form a coherent
+Capabilities were added to users, but organizations, memberships, teams, artifacts, scanner runs,
+support access and tenant-owned secrets do not yet form a coherent
 domain. The current API also exposes instance-oriented setup and settings flows. Building billing or
 adding more scanners on top of that foundation would multiply migration and authorization risk.
 
@@ -67,7 +67,6 @@ or failed model as a clean result. The same promise applies in Cloud and on-prem
 - LiteLLM-only model routing, budgets, structured outputs and evidence-bounded agent tools;
 - safe MCP connections with OAuth, allowlists, audit and human approval for mutations;
 - customer owner console and a separate Codasaurus operator console;
-- plans, entitlements, trials, usage, billing integration and self-hosted capacity presentation;
 - product analytics, observability, SLOs, security, privacy, backup/restore and release operations;
 - one tested Compose path and one production Kubernetes/Helm path;
 - public product, operator and developer documentation.
@@ -81,6 +80,8 @@ or failed model as a clean result. The same promise applies in Cloud and on-prem
 - per-customer forks, bespoke scanner protocols or private release trains;
 - active-active multi-region writes and dedicated-region topology before contractual demand;
 - a Django rewrite or premature domain microservices.
+- pricing, payment providers, checkout, invoices, subscriptions, metered customer usage and billing
+  enforcement until the core product and customer value are proven.
 
 ## Current-state gap
 
@@ -92,7 +93,7 @@ or failed model as a clean result. The same promise applies in Cloud and on-prem
 | Reviews | durable jobs and findings exist | explicit review plan, stages, provenance, partial status and artifacts |
 | Scanners | built-in detectors and direct integrations | versioned adapter contract and isolated runners |
 | AI | LiteLLM paths, prompts, budgets and MCP exist | structured evidence/tool policy and complete usage provenance |
-| Commercial | no plan/entitlement/usage domain | provider-neutral ledger plus Cloud billing adapter |
+| Monetization | not implemented | deliberately deferred until after core product validation |
 | Operations | health/metrics and audit exist | tenant-aware OTel, SLOs, operator console and support workflow |
 | Deployment | Compose image builds full stack | reproducible dev/small install and production deployment profiles |
 | Assurance | Rust/frontend tests and CI exist | risk-based suite, dual-mode E2E, recovery and security evidence |
@@ -111,9 +112,8 @@ or failed model as a clean result. The same promise applies in Cloud and on-prem
 
 ### Business
 
-- trial-to-paid and open-source-to-commercial conversion;
 - active contributing developers and repository expansion;
-- gross margin contribution by scanner/model/storage workload;
+- operational cost by scanner/model/storage workload;
 - support time per active organization;
 - annual versus monthly retention and expansion;
 - Cloud versus self-hosted sales cycle and operating cost;
@@ -130,6 +130,8 @@ can be improved by generating more comments or hiding incomplete reviews.
 - GitHub is the only launch source-control provider.
 - Rust remains authoritative for shared product behavior.
 - The React frontend remains the customer and operator interface.
+- Operational usage/cost telemetry is required now; customer metering, plans, payments and billing are
+  a separate final planning phase.
 - AGPL and any future commercial licensing model require specialist legal review before packaging
   claims or enterprise contracts are published.
 

@@ -1,146 +1,95 @@
-# Commercial and Launch Plan
+# Product and Launch Plan
 
-## Commercial objective
+## Current scope
 
-Build a durable business around trusted pull-request review while preserving a complete self-hosted
-product. Commercial success is recurring customer value with sustainable cost-to-serve—not closing
-off the open-source deployment or maximizing model consumption.
+This plan launches a useful, reliable Cloud and self-hosted product. It deliberately does not design
+pricing, plans, trials, customer usage metering, entitlements, payment providers, checkout,
+subscriptions, invoicing, tax, marketplace billing or commercial license enforcement.
 
-## Positioning
+Those decisions will be planned at the end of the core-product program, using measured customer
+value, resource cost and operating experience. No active product milestone depends on payment or
+billing implementation.
+
+Operational telemetry remains in scope because Codasaurus must understand reliability, capacity and
+cost. It is not a customer billing ledger and MUST NOT silently gate product behavior.
+
+## Product objective
+
+Establish Codasaurus as a credible pull-request review product that combines deterministic security
+evidence with optional, evidence-bounded AI assistance and gives customers a real choice between a
+Codasaurus-operated service and customer-operated on-premises deployment.
+
+Success means customers repeatedly receive trustworthy review value and can install, operate,
+upgrade, support and leave the product safely. It does not mean maximizing comments, scanners, model
+calls or feature count.
+
+## Positioning to validate
 
 ### Category
 
 Evidence-backed pull-request review and code-risk governance for GitHub teams.
 
-### Differentiation to prove
+### Differentiation hypotheses
 
 1. Deterministic security and supply-chain evidence integrated with contextual AI review.
 2. Transparent provenance, completeness and failure state instead of opaque “AI reviewed” claims.
-3. One credible Cloud and on-premises product for regulated or security-conscious teams.
-4. Fine-grained organization/repository policy with measurable review quality and cost.
+3. One credible Cloud and on-premises product for security-conscious teams.
+4. Fine-grained organization/repository policy with measurable review quality and operating cost.
 5. Open, replaceable scanner/model/MCP boundaries rather than provider lock-in.
 
 These are hypotheses until benchmark results and customer retention validate them. Marketing MUST NOT
-publish accuracy, defect-reduction or time-saved claims without reproducible methodology.
+publish accuracy, defect-reduction or time-saved claims without reproducible evidence.
 
-## Packaging hypothesis
+## Initial customer focus
 
-Exact names, prices and limits are not frozen before design-partner evidence. The technical model
-must support the following value ladder without plan-specific code branches:
+- GitHub teams whose pull requests are the primary merge control point;
+- teams large enough to experience review delay or inconsistency;
+- platform and security owners who need repository-wide policy and evidence;
+- organizations that value Cloud convenience but may require on-premises control;
+- open-source maintainers as product-quality partners and a distribution channel.
 
-| Offer | Intended customer | Value boundary | Commercial model to test |
-| --- | --- | --- | --- |
-| Open source self-hosted | maintainers/evaluators | complete core review, customer-operated | AGPL; optional paid support |
-| Cloud evaluation/open source | evaluation and public projects | fast setup, bounded usage | free public repos and time-limited private trial |
-| Cloud Team | growing engineering teams | PR review, policy, integrations, team analytics | active-contributor base plus included fair usage |
-| Cloud Business | platform/security teams | advanced security, governance, retention, SSO/support | higher base/seat plus usage |
-| Enterprise/on-premises | regulated/large organizations | deployment control, advanced support, procurement terms | annual contract and support; licensing requires counsel |
+GitLab, Bitbucket, Azure DevOps, IDE and general coding-agent expansion wait until GitHub pull-request
+review demonstrates reliable activation and retention.
 
-Usage-sensitive work—deep scans, model-heavy agents, long retention and isolated capacity—SHOULD be
-metered or quota-controlled so flat pricing does not hide unbounded cost. Core PR review SHOULD remain
-predictable enough for teams to budget. Users see estimates and limits before expensive actions.
-
-Pricing research uses willingness-to-pay interviews, usage/cost data and competitive context. A
-competitor's current price is a reference, never the basis for Codasaurus economics.
-
-## Unit-economics model
-
-For every organization and plan, measure:
-
-- recognized/contracted recurring revenue;
-- active contributing developers and active repositories;
-- review count and changed lines/files distribution;
-- scanner CPU/memory minutes and runner infrastructure;
-- LiteLLM tokens/provider cost by feature and model alias;
-- artifact/database/egress cost and retention;
-- support and sales-engineering time;
-- payment, marketplace and observability fees;
-- gross-margin contribution and high-percentile cost outliers.
-
-Entitlement design must permit included allowance, soft warning, hard limit, paid overage and negotiated
-exception. Margin protection must not silently skip required review stages; the system explains and
-applies policy before work begins.
-
-## Acquisition and conversion journey
+## Acquisition and activation journey
 
 ```text
-Trustworthy content / open source / GitHub discovery
-  -> product page with clear deployment and data choices
-  -> Cloud signup or self-hosted quick start
-  -> GitHub organization installation
-  -> first useful deterministic review
-  -> optional AI/integrations
-  -> team invitation and repository expansion
-  -> trial value report
-  -> paid conversion or supported on-premises discussion
+Documentation / open source / recommendation
+  -> understand Cloud versus self-hosted and data handling
+  -> sign up or deploy
+  -> create organization
+  -> install GitHub App and select repository
+  -> choose safe review defaults
+  -> receive first complete deterministic review
+  -> optionally enable AI, MCP and deeper scanners
+  -> invite team and expand repository coverage
+  -> become a recurring active organization
 ```
 
 Activation is the first completed review containing either an actionable finding or an explicit,
 complete clean result with all required stages run. Installation alone is not activation.
 
-The product records funnel events without repository source: visit attribution where consent permits,
-signup, organization creation, installation, repository enabled, webhook received, review completed,
-finding actioned, teammate invited, second repository enabled, billing started and conversion.
+The product records privacy-safe funnel events: signup, organization creation, installation,
+repository enabled, webhook received, review completed, finding actioned, teammate invited and second
+repository enabled. Repository source, prompts, secrets and finding bodies are excluded.
 
 ## Customer discovery program
 
 Before public beta:
 
-1. Recruit design partners across small SaaS, security-conscious mid-market and self-hosted needs.
-2. Record current review workflow, incident cost, noise tolerance, procurement and deployment needs.
-3. Observe—not merely ask—installation, first review, triage and policy configuration.
-4. Review findings with developers to label useful, duplicate, invalid, trivial and missed issues.
-5. Test packaging language and willingness to pay without promising unbuilt features.
-6. Track why an organization does not activate, stops reviewing or declines purchase.
+1. Recruit design partners across small software teams, security-conscious organizations and
+   self-hosted/on-premises needs.
+2. Record current review workflow, incident cost, noise tolerance, deployment and procurement needs.
+3. Observe installation, first review, triage and policy configuration rather than relying only on
+   interviews.
+4. Label findings with developers as useful, duplicate, invalid, trivial, missed or unactionable.
+5. Track why organizations fail to activate, stop reviewing or decline broader rollout.
+6. Convert feedback into requirements only when it represents the target segment or reveals a
+   material trust/reliability defect.
 
-Feedback is converted into program requirements only when it represents the target segment or a
-material trust/reliability defect. One customer's bespoke workflow does not create a fork.
+No design partner receives a private product fork or private release train.
 
-## Sales and channel strategy
-
-### Product-led path
-
-- public documentation, transparent deployment/security model and quick Cloud trial;
-- free open-source repositories as distribution and quality evidence;
-- in-product value report, usage transparency and upgrade path;
-- team invites and repository expansion as collaboration loops;
-- no credit card before value is demonstrated during early launch.
-
-### Sales-assisted path
-
-Business and enterprise evaluation adds security review, architecture/deployment session, success
-criteria, data-flow documentation, pilot repositories, executive value report and commercial terms.
-Sales cannot bypass product security, entitlement or support-access controls.
-
-### GitHub Marketplace
-
-Marketplace is a later acquisition/billing channel, not the initial source of entitlement truth.
-GitHub currently requires a valid privacy policy, support contact, pricing, plan-change webhooks and,
-for paid GitHub Apps, verified-publisher and installation prerequisites. Codasaurus first proves direct
-Cloud billing and product retention, then evaluates Marketplace conversion, fees and operational
-burden. [GitHub Marketplace requirements](https://docs.github.com/en/apps/github-marketplace/creating-apps-for-github-marketplace/requirements-for-listing-an-app)
-
-## Billing strategy
-
-Stripe is the initial Cloud billing adapter because it provides subscription, invoicing, customer
-portal, entitlements and usage/metering primitives. Codasaurus remains the provider-neutral entitlement
-and usage authority so another billing channel or self-hosted contract can coexist.
-[Stripe Billing capabilities](https://stripe.com/billing/features)
-
-Required commercial flows:
-
-- trial start/end and conversion;
-- monthly and annual subscription;
-- upgrade with transparent proration;
-- downgrade at defined boundary;
-- cancellation and data-retention consequences;
-- failed payment, dunning, grace and recovery;
-- invoice/receipt/tax identity;
-- coupons/credits for design partners without hidden permanent state;
-- contract entitlements for invoiced enterprise/on-premises customers;
-- billing data export/reconciliation.
-
-## Trust and procurement package
+## Trust and procurement readiness
 
 Before public beta publish or prepare:
 
@@ -149,34 +98,28 @@ Before public beta publish or prepare:
 - subprocessor/model-provider list and change process;
 - source/data retention, model training and deletion statements;
 - encryption, access control, vulnerability disclosure and incident response summaries;
-- deployment/egress matrix for Cloud and on-premises;
+- deployment and egress matrix for Cloud and on-premises;
 - status page, support contact and service description;
 - SBOM/provenance and secure-development evidence suitable for customer review;
-- roadmap to SOC 2 or other certifications based on target-customer demand, without premature claims.
+- certification roadmap based on target-customer evidence, without premature claims.
 
-All legal, tax, licensing, privacy and compliance documents require qualified professional review.
+Legal, privacy, licensing, tax and compliance documents require qualified professional review.
 
 ## Customer success and support
 
-### Support levels
-
-- community: public documentation/discussions/issues with no private SLA;
-- Cloud Team/Business: authenticated support with published severity and response targets;
-- enterprise/on-premises: contracted response, upgrade guidance and optional architecture support.
-
-Support boundaries must be commercially sustainable. Source-code inspection is not default support;
-customers share a redacted support bundle and grant time-bound access when needed.
-
-### Success milestones
+Success milestones:
 
 - first repository activated;
-- first useful finding actioned;
+- first useful finding actioned or complete clean review accepted;
 - teammate invited;
 - review policy enabled across target repositories;
 - false-positive/noise review completed;
-- value and usage report reviewed before trial end;
 - production rollout and owner/operator handoff;
-- quarterly outcome/expansion review for contracted customers.
+- recurring outcome and adoption review for supported customers.
+
+Support uses authenticated intake, severity, ownership and published response expectations. Source
+inspection is not the default support path; customers provide redacted support bundles and grant
+time-bound access only when necessary.
 
 ## Launch stages and gates
 
@@ -189,8 +132,8 @@ Must pass:
 - fresh install, upgrade, review, backup/restore and teardown automation;
 - tenant/auth negative suite and hostile scanner tests;
 - correct partial/failure semantics;
-- baseline review quality/cost/latency dashboards;
-- operator can diagnose without direct data mutation.
+- baseline review quality, resource, cost and latency dashboards;
+- operator diagnosis without direct data mutation.
 
 ### Stage 1 — Design-partner alpha
 
@@ -201,23 +144,20 @@ Must pass:
 - customers complete onboarding with only documented help;
 - first-review and recurring-review journeys are reliable;
 - weekly finding-quality review and no unresolved critical isolation/security issue;
-- support workflow, diagnostics and feedback loop operate;
+- support diagnostics and feedback loop operate;
 - Cloud and one self-hosted design partner use the same release artifacts.
-
-No paid-plan promise is required; expectations and data handling are written.
 
 ### Stage 2 — Closed beta
 
-Audience: invited customers under beta terms.
+Audience: invited customers under explicit beta terms.
 
 Must pass:
 
-- trial, entitlement, quota, billing sandbox and usage reconciliation;
 - export, deletion, retention and support-access workflows;
 - provisional SLOs met over a representative multi-week window;
-- unit-economics model identifies high-percentile loss cases;
+- operational cost profile identifies high-percentile workloads;
 - incident response, restore and rollback drills;
-- pricing/packaging evidence from real usage and purchase conversations.
+- evidence that the product is repeatedly useful without bespoke intervention.
 
 ### Stage 3 — Public beta
 
@@ -225,64 +165,76 @@ Audience: self-service Cloud and documented self-hosted users.
 
 Must pass:
 
-- production payments, invoicing and customer portal;
-- public trust/legal/support/status material;
+- public trust, legal, support and status material;
 - capacity, abuse and cost controls under load;
-- versioned install/upgrade documentation and compatibility policy;
+- versioned installation/upgrade documentation and compatibility policy;
 - external security assessment with launch blockers resolved;
 - defined beta support and change expectations.
 
-### Stage 4 — General availability
+### Stage 4 — Core product readiness
 
 Must pass:
 
-- SLOs/error budgets met and on-call ownership proven;
-- paid conversion and retention indicate repeated customer value;
-- gross-margin envelope and support burden are acceptable for chosen plans;
-- release provenance, rollback, recovery and prior-version upgrades are routine;
-- no open critical/high security, isolation, billing-integrity or data-lifecycle blocker;
-- sales, support, incident, privacy and finance responsibilities have named owners;
-- GA scope, pricing, contracts and service commitments are approved.
+- SLOs/error budgets met and operational ownership proven;
+- activation and retention show repeated customer value;
+- operating cost and support burden are understood;
+- release provenance, rollback, recovery and supported-version upgrades are routine;
+- no open critical/high security, isolation or data-lifecycle blocker;
+- Cloud and on-premises journeys remain behaviorally aligned;
+- product scope, deferrals and service commitments are approved.
 
-GA is a business readiness decision supported by engineering evidence. CI green alone is insufficient.
+After this gate, begin a separate monetization proposal. Do not retrofit payments during an earlier
+milestone.
 
-## Launch metrics
+## Product launch metrics
 
-### North-star candidate
+North-star candidate: weekly active repositories receiving complete reviews with at least one finding
+actioned or a verified complete clean result.
 
-Weekly active repositories receiving complete reviews with at least one finding actioned or a verified
-complete clean result. This balances adoption, completion and value better than review count.
-
-### Guardrail metrics
+Guardrails:
 
 - invalid-location, duplicate, dismissal and suppression rates;
 - partial/failed reviews and queue age;
-- P50/P95 time to first result and completion by profile/repository size;
-- model/scanner cost per completed useful review;
+- time to first result and completion by profile/repository size;
+- model/scanner resource and cost per completed useful review;
 - cross-tenant/security incidents and secret-redaction failures;
 - onboarding abandonment by step;
-- support cases per active organization and time to resolution;
+- support cases per active organization and resolution time;
 - export/deletion/restore success;
-- trial-to-paid, logo retention, repository expansion and gross-margin contribution.
+- organization and repository retention/expansion.
 
-Metrics are segmented by deployment model, plan, profile and repository size without exposing source.
+Metrics are segmented by deployment model, profile and repository size without exposing source.
 
 ## Launch stop conditions
 
-Pause or roll back expansion when any of the following occurs:
+Pause or roll back expansion for:
 
 - credible cross-tenant access, secret disclosure or unsigned webhook acceptance;
-- false clean result caused by an unreported required-stage failure;
+- a false clean result caused by an unreported required-stage failure;
 - inability to restore authoritative data within the stated recovery objective;
-- billing/entitlement behavior that charges or blocks incorrectly at material scale;
 - sustained SLO breach without a bounded recovery plan;
 - review noise or invalid findings that undermine design-partner retention;
-- model/scanner economics that make the offered plan structurally loss-making;
-- legal/security claims that cannot be supported by evidence.
+- model/scanner costs that cannot be bounded operationally;
+- legal or security claims unsupported by evidence.
 
-## External references
+## Deferred monetization planning gate
+
+Only after core product readiness, create a new proposal covering:
+
+- pricing and packaging research;
+- Cloud and on-premises commercial models;
+- trials and conversion;
+- customer usage metering and quota semantics;
+- plan entitlements and enforcement;
+- payment provider selection;
+- checkout, subscriptions, invoices, tax and failed-payment behavior;
+- marketplace channels;
+- license/support enforcement;
+- margin and commercial launch gates.
+
+That proposal must use actual activation, retention, workload, infrastructure and support data. Until
+then these topics are intentionally undecided.
+
+## Reference
 
 - [AWS SaaS Lens design principles](https://docs.aws.amazon.com/wellarchitected/latest/saas-lens/general-design-principles.html)
-- [GitHub Marketplace listing requirements](https://docs.github.com/en/apps/github-marketplace/creating-apps-for-github-marketplace/requirements-for-listing-an-app)
-- [Stripe Billing capabilities](https://stripe.com/billing/features)
-- [CodeRabbit product/pricing context](https://www.coderabbit.ai/FAQ) — competitive context only

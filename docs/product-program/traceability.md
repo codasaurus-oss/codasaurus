@@ -14,13 +14,13 @@ use the stable capability and work-package IDs below and link concrete evidence 
 | CAP-05 Policy/profiles | M2-03, M3-01, M3-05 | inheritance/version/completeness tests |
 | CAP-06 Review orchestration | M3-01, M6-02 | crash/lease/supersede/publish recovery |
 | CAP-07 Scanner isolation | M3-03, M3-04, M3-05 | conformance and adversarial runner suite |
-| CAP-08 Findings/evidence | M3-02, M5-05 | fingerprint/triage/redaction/artifact tests |
+| CAP-08 Findings/evidence | M3-02, M5-03 | fingerprint/triage/redaction/artifact tests |
 | CAP-09 LiteLLM review | M4-01, M4-02 | offline, schema, budget and benchmark evidence |
 | CAP-10 MCP/actions | M4-03, M4-04 | OAuth/tool/approval/injection negatives |
 | CAP-11 Customer journey | M2-04, M5-01 | accessible real-backend browser journey |
-| CAP-12 Commerce | M5-02, M5-03 | usage reconciliation and billing lifecycle |
-| CAP-13 Operations | M0-03, M5-04, M6-02 | trace, dashboard, support-grant and incident drill |
-| CAP-14 Data lifecycle | M3-02, M5-05, M6-03 | inventory, export/delete and restore E2E |
+| CAP-12 Deferred monetization | final planning gate after M6 | proof that core operation has no payment dependency |
+| CAP-13 Operations | M0-03, M5-02, M6-02 | trace, dashboard, support-grant and incident drill |
+| CAP-14 Data lifecycle | M3-02, M5-03, M6-03 | inventory, export/delete and restore E2E |
 | CAP-15 Packaging/on-prem | M6-01, M6-02, M6-04 | Compose/Helm fresh-upgrade-restore-offline |
 | CAP-16 Security/supply chain | all, M6-03 | threat models, scans, provenance, penetration test |
 | CAP-17 API/docs/support | M0-02, M6-04 | OpenAPI compatibility and clean-user doc validation |
@@ -33,8 +33,8 @@ use the stable capability and work-package IDs below and link concrete evidence 
 | trusted quality | actioned, dismissed, duplicate and invalid-location rates | benchmark plus customer-labelled sample |
 | reliable operation | availability, queue age, completion and recovery | SLO window and recovery drills |
 | safe tenancy | negative test coverage and access incidents | independent review, app checks and RLS tests |
-| sustainable economics | cost per useful review and support burden | plan-level unit-economics report |
-| commercial conversion | trial-to-paid and purchase objections | closed/public beta cohort report |
+| sustainable operation | cost per useful review and support burden | workload and operating-cost report |
+| customer adoption | active-organization and repository expansion | closed/public beta cohort report |
 | self-hosted credibility | install/upgrade/restore/offline completion | uninvolved operator acceptance run |
 | enterprise readiness | procurement time and control gaps | trust package and pilot review |
 | maintainable delivery | lead time, rollback and compatibility | release history and change-failure review |
@@ -59,7 +59,7 @@ M4 trustworthy AI/MCP   M5 administration/usage foundation
         |                  |
         +---------+--------+
                   v
-         M5 commerce + operations
+         M5 team product + operations
                   |
                   v
          M6 packaging + assurance
@@ -116,10 +116,10 @@ Owner and approval date:
 - [ ] Backup/restore and release rollback meet approved recovery objectives.
 - [ ] Operator/support actions are least-privileged and audited.
 
-### Commercial and data
+### Product and data
 
-- [ ] Plans, entitlements, usage and billing reconcile end to end.
-- [ ] Pricing has evidence from willingness-to-pay and unit economics.
+- [ ] Core Cloud and self-hosted operation has no payment or billing dependency.
+- [ ] Operational cost evidence is sufficient for a later monetization proposal.
 - [ ] Export, deletion, retention, privacy and subprocessor claims are verified.
 - [ ] Terms, support, status and security materials are approved.
 

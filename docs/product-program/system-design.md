@@ -53,8 +53,7 @@ never loaded as privileged in-process plugins.
 | Findings/evidence | Codasaurus | normalized provenance and immutable review association |
 | Model routing | LiteLLM | providers, retries and routing; no domain authorization authority |
 | Model/tool policy | Codasaurus | budgets, allowed tools, schemas and action approval |
-| Billing provider | external adapter | payment lifecycle; never the only entitlement truth |
-| Entitlements/usage | Codasaurus | provider-neutral and auditable |
+| Future monetization | deferred boundary | MUST NOT be embedded in review correctness or tenant policy |
 | Artifacts | object storage | encrypted, tenant-keyed, integrity checked and retained by policy |
 | Audit | Codasaurus/PostgreSQL | append-only product actions with actor and tenant context |
 
@@ -64,10 +63,10 @@ The current single crate is reorganized incrementally; no big-bang workspace spl
 
 ```text
 src/
-  domain/          organizations, repositories, reviews, findings, entitlements
+  domain/          organizations, repositories, reviews, findings
   application/     commands, queries, policies, orchestration, transactions
   api/             HTTP contracts, authentication extraction, error mapping
-  integrations/    github, zitadel, litellm, mcp, billing, ticket systems
+  integrations/    github, zitadel, litellm, mcp, ticket systems
   persistence/     SQLx repositories, migrations, outbox, object storage
   review/          planning, detector adapters, synthesis, validation, publishing
   worker/          queue claims, leases, retries, cancellation, supervision
@@ -96,8 +95,8 @@ resource ID and checking afterward is forbidden. Background jobs carry tenant co
 Cached keys include tenant identifiers. Logs never use source content as a tenant label.
 
 Authorization decisions use `(subject, organization, capability, resource)` and default deny.
-Presets are `Owner`, `Administrator`, `Maintainer`, `Reviewer`, `Developer`, `Security Analyst`,
-`Billing`, and `Viewer`. Platform operations are not tenant capabilities. Break-glass access is
+Presets are `Owner`, `Administrator`, `Maintainer`, `Reviewer`, `Developer`, `Security Analyst`, and
+`Viewer`. Platform operations are not tenant capabilities. Break-glass access is
 separate, time-bound, strongly authenticated and fully audited.
 
 PostgreSQL row-level security is a second layer introduced after all tenant ownership columns and
@@ -129,12 +128,11 @@ upgraded in CI against a real PostgreSQL instance.
 - `repository_policies` with version and inheritance source;
 - `integration_connections` and encrypted credential references;
 - `model_policies`, `tool_policies` and `model_usage_events`;
-- `plans`, `subscriptions`, `entitlements`, `usage_events`, `usage_aggregates`;
 - `audit_events`, `support_access_grants`, `exports`, `deletion_requests`;
-- transactional `outbox_events` for external publication and billing synchronization.
+- transactional `outbox_events` for reliable external publication.
 
 JSON is reserved for versioned provider payloads or truly variable evidence, not core relational
-ownership, status, capability or billing fields.
+ownership, status or capability fields.
 
 ## Review execution
 
@@ -249,16 +247,16 @@ has an image/artifact manifest, offline scanner databases and no hidden Cloud de
 
 Tenant silos are a deployment policy for regulatory or noisy-neighbor needs, not a different product.
 
-## Commercial boundary
+## Deferred monetization boundary
 
-Codasaurus stores provider-neutral plans, entitlements and usage. Stripe or GitHub Marketplace events
-are translated through adapters and applied idempotently through the outbox/inbox pattern. Review
-correctness never depends synchronously on a billing provider. A cached signed entitlement snapshot
-permits bounded operation during provider outages; changes and grace periods are visible.
+Pricing, plans, payment providers, checkout, subscriptions, invoicing, customer usage metering and
+commercial licensing enforcement are intentionally not designed in the active architecture. The core
+product still records privacy-safe operational resource and cost telemetry needed for reliability and
+capacity planning. Monetization receives its own proposal only after the product journey, review
+quality and operating costs are proven.
 
-Cloud exposes checkout, invoices and customer portal. Self-hosted exposes license/support status and
-capacity usage but can disable payment UI. The exact open-source/commercial licensing boundary is a
-business and legal decision, not encoded accidentally in technical feature checks.
+The architecture MUST keep this future boundary outside review correctness, tenant authorization and
+historical evidence so adding it later does not fork Cloud and self-hosted behavior.
 
 ## Operator and support design
 
@@ -275,7 +273,7 @@ actions require confirmation, reason, authorization and often dual control.
 A change is rejected when it:
 
 - creates different review semantics for Cloud and self-hosted without an explicit capability;
-- makes Redis, LiteLLM, Stripe, GitHub Marketplace or an MCP server the sole durable truth;
+- makes Redis, LiteLLM or an MCP server the sole durable truth;
 - permits global object lookup before tenant authorization;
 - adds an in-process untrusted scanner or arbitrary model-executed command;
 - creates a network service without a measured isolation/scale/ownership reason;
