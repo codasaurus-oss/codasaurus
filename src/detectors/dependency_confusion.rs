@@ -7,6 +7,15 @@ use crate::registry;
 /// an attacker publishes a public package under your private scope name and it
 /// gets pulled instead of your internal one.
 pub fn detect(parsed_files: &[ParsedFile]) -> Vec<Finding> {
+    detect_with_lookup(parsed_files, |dep| {
+        matches!(registry::check_package("npm", dep), Ok(Some(true)))
+    })
+}
+
+fn detect_with_lookup(
+    parsed_files: &[ParsedFile],
+    mut resolves_publicly: impl FnMut(&str) -> bool,
+) -> Vec<Finding> {
     let mut findings = Vec::new();
 
     for file in parsed_files {
@@ -21,7 +30,7 @@ pub fn detect(parsed_files: &[ParsedFile]) -> Vec<Finding> {
             if !dep.starts_with('@') {
                 continue;
             }
-            if let Ok(Some(true)) = registry::check_package("npm", &dep) {
+            if resolves_publicly(&dep) {
                 findings.push(Finding {
                     detector: "dependency-confusion".to_string(),
                     severity: "warning",
@@ -59,7 +68,7 @@ mod tests {
             r#"{"dependencies": {"@types/node": "^20.0.0"}}"#,
         )
         .unwrap();
-        let findings = detect(&[file]);
+        let findings = detect_with_lookup(&[file], |dep| dep == "@types/node");
         assert!(
             findings.iter().any(|f| f.message.contains("@types/node")),
             "expected a dependency-confusion finding for a publicly-resolving scoped package"
@@ -69,6 +78,8 @@ mod tests {
     #[test]
     fn ignores_unscoped_deps() {
         let file = parse_file("package.json", r#"{"dependencies": {"lodash": "^4.0.0"}}"#).unwrap();
-        assert!(detect(&[file]).is_empty());
+        assert!(
+            detect_with_lookup(&[file], |_| panic!("unscoped package reached registry")).is_empty()
+        );
     }
 }
