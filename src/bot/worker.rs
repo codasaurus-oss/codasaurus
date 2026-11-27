@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::time::timeout;
+use tracing::Instrument;
 
 use super::auth::get_installation_token;
 use super::queue;
@@ -103,8 +104,15 @@ pub fn start_review_worker(pool: crate::db::DbPool) {
                         let mut set = tokio::task::JoinSet::new();
                         for job in jobs {
                             let pool = pool.clone();
+                            let span = tracing::info_span!(
+                                target: crate::telemetry::OTEL_TARGET,
+                                "review.job",
+                                review.job_id = job.id,
+                                review.attempt = job.attempts,
+                            );
                             set.spawn(
-                                async move { process_claimed_job(pool, job, timeout_secs).await },
+                                async move { process_claimed_job(pool, job, timeout_secs).await }
+                                    .instrument(span),
                             );
                         }
                         while set.join_next().await.is_some() {}

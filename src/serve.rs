@@ -19,23 +19,13 @@ use tower_http::{
     compression::CompressionLayer,
     limit::RequestBodyLimitLayer,
     services::{ServeDir, ServeFile},
-    trace::TraceLayer,
 };
+use tracing::Instrument;
 
 use crate::api::{self, AppState};
 use crate::bot;
 use crate::db;
 use crate::redis::StateStore;
-
-fn init_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .try_init();
-}
 
 const SYNC_KEYS: &[(&str, &str)] = &[
     ("GITHUB_APP_ID", "github_app_id"),
@@ -55,7 +45,7 @@ pub async fn serve(
     database_url: &str,
     env_bot_config: Option<bot::BotConfig>,
 ) -> Result<()> {
-    init_tracing();
+    let telemetry = crate::telemetry::init()?;
 
     let pool = crate::db::create_pool(database_url).await?;
 
@@ -162,6 +152,7 @@ pub async fn serve(
     // Drain the pool so Postgres sees clean disconnects on deploy/restart.
     pool.close().await;
     tracing::info!("database pool closed");
+    telemetry.shutdown();
     Ok(())
 }
 
@@ -284,7 +275,7 @@ pub fn build_router(
     app = app
         .layer(middleware::from_fn(security_headers_middleware))
         .layer(CompressionLayer::new())
-        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(request_tracing_middleware))
         .layer(
             ServiceBuilder::new()
                 .layer(HandleErrorLayer::new(|err: BoxError| async move {
@@ -306,6 +297,47 @@ pub fn build_router(
         )));
 
     app
+}
+
+const REQUEST_ID_HEADER: &str = "x-request-id";
+
+async fn request_tracing_middleware(mut req: Request, next: Next) -> Response {
+    let request_id = req
+        .headers()
+        .get(REQUEST_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| uuid::Uuid::parse_str(value).ok())
+        .unwrap_or_else(uuid::Uuid::new_v4);
+    req.extensions_mut().insert(request_id);
+
+    let method = req.method().clone();
+    let route = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(axum::extract::MatchedPath::as_str)
+        .unwrap_or("unmatched")
+        .to_owned();
+    let span = tracing::info_span!(
+        target: crate::telemetry::OTEL_TARGET,
+        "http.server.request",
+        request_id = %request_id,
+        http.request.method = %method,
+        http.route = %route,
+        http.response.status_code = tracing::field::Empty,
+        otel.kind = "server",
+    );
+    crate::telemetry::set_remote_parent(req.headers(), &span);
+
+    async move {
+        let mut response = next.run(req).await;
+        tracing::Span::current().record("http.response.status_code", response.status().as_u16());
+        if let Ok(value) = HeaderValue::from_str(&request_id.to_string()) {
+            response.headers_mut().insert(REQUEST_ID_HEADER, value);
+        }
+        response
+    }
+    .instrument(span)
+    .await
 }
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
@@ -616,6 +648,7 @@ fn missing_env_sync_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{body::Body, http::Request as HttpRequest};
     use std::collections::HashMap;
 
     #[test]
@@ -646,5 +679,56 @@ mod tests {
         assert_eq!(missing[0].0, "CODASAURUS_API_KEY");
         assert_eq!(missing[0].1, "llm_api_key");
         assert_eq!(missing[0].2, "key");
+    }
+
+    #[tokio::test]
+    async fn request_correlation_preserves_valid_uuid() {
+        let request_id = uuid::Uuid::new_v4();
+        let app = Router::new()
+            .route("/test", get(|| async { StatusCode::NO_CONTENT }))
+            .layer(middleware::from_fn(request_tracing_middleware));
+
+        let response = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/test")
+                    .header(REQUEST_ID_HEADER, request_id.to_string())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            response.headers().get(REQUEST_ID_HEADER).unwrap(),
+            request_id.to_string().as_str()
+        );
+    }
+
+    #[tokio::test]
+    async fn request_correlation_replaces_untrusted_value() {
+        let app = Router::new()
+            .route("/test", get(|| async { StatusCode::NO_CONTENT }))
+            .layer(middleware::from_fn(request_tracing_middleware));
+
+        let response = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/test")
+                    .header(REQUEST_ID_HEADER, "attacker-controlled-value")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let value = response
+            .headers()
+            .get(REQUEST_ID_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_ne!(value, "attacker-controlled-value");
+        assert!(uuid::Uuid::parse_str(value).is_ok());
     }
 }

@@ -1,0 +1,65 @@
+{
+  "annotations": { "list": [] },
+  "editable": false,
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 0 },
+      "id": 1,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        { "expr": "codasaurus_queue_depth{status=\"pending\"}", "legendFormat": "pending", "refId": "A" },
+        { "expr": "codasaurus_queue_depth{status=\"running\"}", "legendFormat": "running", "refId": "B" },
+        { "expr": "codasaurus_queue_depth{status=\"failed\"}", "legendFormat": "failed", "refId": "C" },
+        { "expr": "codasaurus_queue_depth{status=\"dead\"}", "legendFormat": "dead", "refId": "D" }
+      ],
+      "title": "Review queue depth",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 0 },
+      "id": 2,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        { "expr": "codasaurus_review_latency_ms{quantile=\"0.5\"}", "legendFormat": "p50", "refId": "A" },
+        { "expr": "codasaurus_review_latency_ms{quantile=\"0.95\"}", "legendFormat": "p95", "refId": "B" }
+      ],
+      "title": "Review latency",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 0 },
+      "id": 3,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        { "expr": "rate(codasaurus_reviews_total[5m])", "legendFormat": "completed", "refId": "A" },
+        { "expr": "rate(codasaurus_reviews_failed_total[5m])", "legendFormat": "failed", "refId": "B" },
+        { "expr": "rate(codasaurus_reviews_timed_out_total[5m])", "legendFormat": "timed out", "refId": "C" }
+      ],
+      "title": "Review outcomes",
+      "type": "timeseries"
+    }
+  ],
+  "schemaVersion": 41,
+  "tags": ["codasaurus"],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "label": "Prometheus",
+        "name": "DS_PROMETHEUS",
+        "query": "prometheus",
+        "type": "datasource"
+      }
+    ]
+  },
+  "time": { "from": "now-6h", "to": "now" },
+  "title": "Codasaurus overview",
+  "uid": "codasaurus-overview",
+  "version": 1
+}

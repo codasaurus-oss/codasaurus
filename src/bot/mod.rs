@@ -9,6 +9,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use tracing::Instrument;
 
 pub(crate) mod agent_mode;
 mod auth;
@@ -558,79 +559,81 @@ pub(crate) async fn handle_webhook(
                 .and_then(|p| p["head"]["sha"].as_str())
                 .unwrap_or("")
                 .to_string();
-            tokio::spawn(async move {
-                let span = tracing::info_span!(
-                    "review_pr_webhook",
-                    delivery_id = %delivery,
-                    repo = %repo_full_name,
-                    pr = pr_number
-                );
-                let _enter = span.enter();
+            let span = tracing::info_span!(
+                target: crate::telemetry::OTEL_TARGET,
+                "webhook.pull_request",
+                github.delivery_id = %delivery,
+                review.job_id = tracing::field::Empty,
+            );
+            tokio::spawn(
+                async move {
+                    if repo_full_name != "unknown" {
+                        ensure_repo_exists(&repo_full_name, inst_id, &repo_val).await;
+                    }
 
-                if repo_full_name != "unknown" {
-                    ensure_repo_exists(&repo_full_name, inst_id, &repo_val).await;
-                }
-
-                // Opt-in: do not enqueue for inactive repos (avoids silent mark_done no-ops).
-                if let Some(pool) = bot_db_pool() {
-                    if let Ok(Some(repo)) =
-                        db::repos::get_repo_by_full_name(pool, &repo_full_name).await
-                    {
-                        if !repo.active {
-                            tracing::info!(
-                                repo = %repo_full_name,
-                                "repo inactive; skipping enqueue (enable in dashboard)"
-                            );
-                            return;
+                    // Opt-in: do not enqueue for inactive repos (avoids silent mark_done no-ops).
+                    if let Some(pool) = bot_db_pool() {
+                        if let Ok(Some(repo)) =
+                            db::repos::get_repo_by_full_name(pool, &repo_full_name).await
+                        {
+                            if !repo.active {
+                                tracing::info!(
+                                    repo = %repo_full_name,
+                                    "repo inactive; skipping enqueue (enable in dashboard)"
+                                );
+                                return;
+                            }
                         }
                     }
-                }
 
-                // Durable queue: persist job; background worker runs the review.
-                if let Some(pool) = bot_db_pool() {
-                    match queue::enqueue(
-                        pool,
-                        &repo_full_name,
-                        pr_number,
-                        &head_sha,
-                        inst_id,
-                        &action,
-                    )
-                    .await
-                    {
-                        Ok(job_id) => {
-                            tracing::info!(job_id, "enqueued review job");
-                            worker::QUEUE_NOTIFY.notify_waiters();
+                    // Durable queue: persist job; background worker runs the review.
+                    if let Some(pool) = bot_db_pool() {
+                        match queue::enqueue(
+                            pool,
+                            &repo_full_name,
+                            pr_number,
+                            &head_sha,
+                            inst_id,
+                            &action,
+                        )
+                        .await
+                        {
+                            Ok(job_id) => {
+                                tracing::Span::current().record("review.job_id", job_id);
+                                tracing::info!(job_id, "enqueued review job");
+                                worker::QUEUE_NOTIFY.notify_waiters();
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "queue enqueue failed; running inline");
+                                worker::run_webhook_review_inline(
+                                    cfg,
+                                    repo_full_name,
+                                    pr_number,
+                                    pr,
+                                    inst_id,
+                                    action,
+                                    head_sha,
+                                    timeout_secs,
+                                )
+                                .await;
+                            }
                         }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "queue enqueue failed; running inline");
-                            worker::run_webhook_review_inline(
-                                cfg,
-                                repo_full_name,
-                                pr_number,
-                                pr,
-                                inst_id,
-                                action,
-                                head_sha,
-                                timeout_secs,
-                            )
-                            .await;
-                        }
+                    } else {
+                        worker::run_webhook_review_inline(
+                            cfg,
+                            repo_full_name,
+                            pr_number,
+                            pr,
+                            inst_id,
+                            action,
+                            head_sha,
+                            timeout_secs,
+                        )
+                        .await;
                     }
-                } else {
-                    worker::run_webhook_review_inline(
-                        cfg,
-                        repo_full_name,
-                        pr_number,
-                        pr,
-                        inst_id,
-                        action,
-                        head_sha,
-                        timeout_secs,
-                    )
-                    .await;
                 }
-            });
+                .instrument(span),
+            );
         }
     } else if event == "push" {
         // Incremental symbol-index: re-parse files touched by the push.
@@ -660,51 +663,53 @@ pub(crate) async fn handle_webhook(
             })
             .collect();
         if repo_full_name != "unknown" && !deleted_branch && !changed.is_empty() {
-            tokio::spawn(async move {
-                let span = tracing::info_span!(
-                    "index_push_webhook",
-                    delivery_id = %delivery,
-                    repo = %repo_full_name
-                );
-                let _enter = span.enter();
-                let Some(pool) = bot_db_pool() else {
-                    return;
-                };
-                let full_cfg = crate::config::Config::load_for_bot(Some(pool)).await;
-                let index_cfg = full_cfg.index;
-                if !index_cfg.enabled {
-                    return;
+            let span = tracing::info_span!(
+                target: crate::telemetry::OTEL_TARGET,
+                "webhook.push_index",
+                github.delivery_id = %delivery,
+            );
+            tokio::spawn(
+                async move {
+                    let Some(pool) = bot_db_pool() else {
+                        return;
+                    };
+                    let full_cfg = crate::config::Config::load_for_bot(Some(pool)).await;
+                    let index_cfg = full_cfg.index;
+                    if !index_cfg.enabled {
+                        return;
+                    }
+                    let llm_cfg = if full_cfg.checks.semantic_index {
+                        crate::llm::LlmConfig::from_db_or_env(Some(pool)).await
+                    } else {
+                        None
+                    };
+                    let Some(client) = crate::bot::review::github::GITHUB_CLIENT.as_ref() else {
+                        return;
+                    };
+                    let Ok(token) = crate::bot::auth::get_installation_token(&cfg, inst_id).await
+                    else {
+                        tracing::warn!("index: no installation token");
+                        return;
+                    };
+                    let auth_header = format!("Bearer {token}");
+                    let Ok(headers) = crate::bot::review::github::github_api_headers(&auth_header)
+                    else {
+                        return;
+                    };
+                    crate::index::reindex_files(
+                        pool,
+                        client,
+                        &headers,
+                        &repo_full_name,
+                        &after_sha,
+                        &changed,
+                        &index_cfg,
+                        llm_cfg.as_ref(),
+                    )
+                    .await;
                 }
-                let llm_cfg = if full_cfg.checks.semantic_index {
-                    crate::llm::LlmConfig::from_db_or_env(Some(pool)).await
-                } else {
-                    None
-                };
-                let Some(client) = crate::bot::review::github::GITHUB_CLIENT.as_ref() else {
-                    return;
-                };
-                let Ok(token) = crate::bot::auth::get_installation_token(&cfg, inst_id).await
-                else {
-                    tracing::warn!("index: no installation token");
-                    return;
-                };
-                let auth_header = format!("Bearer {token}");
-                let Ok(headers) = crate::bot::review::github::github_api_headers(&auth_header)
-                else {
-                    return;
-                };
-                crate::index::reindex_files(
-                    pool,
-                    client,
-                    &headers,
-                    &repo_full_name,
-                    &after_sha,
-                    &changed,
-                    &index_cfg,
-                    llm_cfg.as_ref(),
-                )
-                .await;
-            });
+                .instrument(span),
+            );
         }
     } else if event == "issue_comment" && payload.action == "created" {
         // Ignore our own (and other bots') comments — review footers mention

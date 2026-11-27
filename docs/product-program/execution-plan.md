@@ -54,6 +54,9 @@ Exit evidence: ADR set accepted; OpenAPI baseline captured; capability-to-test o
 
 ### M0-03 — Observability and correlation foundation (P0)
 
+Status: complete (2026-11-27). Evidence: [observability contract](../operations/observability.md)
+and [baseline dashboard](../../deploy/observability/grafana/dashboards/codasaurus-overview.json).
+
 Dependencies: M0-01
 
 - Add OpenTelemetry trace/metric/log abstraction and OTLP export configuration.

@@ -4,6 +4,7 @@ use anyhow::Result;
 use reqwest::Method;
 use std::sync::LazyLock;
 use std::time::Duration;
+use tracing::Instrument;
 
 const PER_PAGE: usize = crate::util::github::PR_FILES_PER_PAGE;
 /// GitHub exposes at most 3,000 PR files (30 pages of 100).
@@ -104,18 +105,27 @@ async fn github_request<T: serde::de::DeserializeOwned>(
     op: &'static str,
     retry: &RetryConfig,
 ) -> Result<T> {
+    let span = tracing::info_span!(
+        target: crate::telemetry::OTEL_TARGET,
+        "github.api.request",
+        github.operation = op,
+        http.request.method = %method,
+        http.response.status_code = tracing::field::Empty,
+    );
     retry_async(retry, op, &is_reqwest_error_retryable, || async {
         let mut req = client.request(method.clone(), url).headers(headers.clone());
         if let Some(body) = body {
             req = req.json(body);
         }
-        req.send()
-            .await?
+        let response = req.send().await?;
+        tracing::Span::current().record("http.response.status_code", response.status().as_u16());
+        response
             .error_for_status()?
             .json()
             .await
             .map_err(Into::into)
     })
+    .instrument(span)
     .await
 }
 
