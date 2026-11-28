@@ -64,11 +64,18 @@ pub async fn review_pr_with_options(
 
     // Honor dashboard active toggle (single fetch; reused for config overlay below).
     let db_repo = if let Some(pool) = pool {
-        crate::db::repos::get_repo_by_full_name(pool, repo_name).await?
+        Some(
+            crate::db::repos::get_repo_by_full_name(pool, repo_name)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Repository is no longer connected"))?,
+        )
     } else {
         None
     };
     if let Some(ref repo) = db_repo {
+        if repo.github_id.is_none() || repo.github_id != pr["base"]["repo"]["id"].as_i64() {
+            anyhow::bail!("GitHub repository identity does not match the connected repository");
+        }
         if !repo.active {
             tracing::info!(repo = repo_name, "repo inactive, skipping review");
             return Ok(());

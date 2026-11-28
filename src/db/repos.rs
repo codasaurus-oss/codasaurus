@@ -61,12 +61,14 @@ async fn create_repo_with_active(
         "INSERT INTO repos (github_id, full_name, owner, name, default_branch, installation_id, private, active)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(full_name) DO UPDATE SET
-           github_id = excluded.github_id,
+           github_id = COALESCE(repos.github_id, excluded.github_id),
            installation_id = excluded.installation_id,
            private = excluded.private,
            -- Reactivate on reinstall; never deactivate an already-active repo via upsert.
            active = repos.active OR excluded.active,
            updated_at = CURRENT_TIMESTAMP
+         WHERE repos.organization_id = excluded.organization_id
+           AND (repos.github_id IS NULL OR repos.github_id = excluded.github_id)
          RETURNING *",
         repo.github_id,
         &repo.full_name,
@@ -116,11 +118,13 @@ async fn upsert_repos_with_active(
         });
         query.push(
             " ON CONFLICT(full_name) DO UPDATE SET
-               github_id = excluded.github_id,
+               github_id = COALESCE(repos.github_id, excluded.github_id),
                installation_id = excluded.installation_id,
                private = excluded.private,
-                   active = repos.active OR excluded.active,
-               updated_at = CURRENT_TIMESTAMP",
+               active = repos.active OR excluded.active,
+               updated_at = CURRENT_TIMESTAMP
+             WHERE repos.organization_id = excluded.organization_id
+               AND (repos.github_id IS NULL OR repos.github_id = excluded.github_id)",
         );
         match query.build().execute(pool.as_pg()).await {
             Ok(result) => total += result.rows_affected(),

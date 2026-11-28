@@ -277,7 +277,7 @@ async fn postgres_migrations_enqueue_and_claim() {
 }
 
 #[tokio::test]
-async fn bulk_repo_upsert_preserves_local_config_and_active_state() {
+async fn bulk_repo_upsert_preserves_repository_identity_and_local_config() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = db::create_pool(&pg_url()).await.expect("pool");
     let suffix = uuid::Uuid::new_v4().simple();
@@ -337,18 +337,38 @@ async fn bulk_repo_upsert_preserves_local_config_and_active_state() {
     )
     .await
     .expect("bulk upsert");
-    assert_eq!(affected, 2);
+    assert_eq!(affected, 1);
 
     let updated = db::repos::get_repo_by_full_name(&pool, &existing_name)
         .await
         .expect("lookup updated repo")
         .expect("updated repo");
-    assert_eq!(updated.github_id, Some(second_github_id));
-    assert_eq!(updated.installation_id, 3);
-    assert!(updated.private);
+    assert_eq!(updated.github_id, Some(first_github_id));
+    assert_eq!(updated.installation_id, 1);
+    assert!(!updated.private);
     assert!(updated.active);
     assert_eq!(updated.default_branch.as_deref(), Some("main"));
     assert_eq!(updated.config_json.as_deref(), Some(config));
+
+    let legitimate_sync = db::repos::create_repo(
+        &pool,
+        &db::models::RepoCreate {
+            github_id: Some(first_github_id),
+            full_name: existing_name.clone(),
+            owner: "acme".into(),
+            name: format!("bulk-existing-{suffix}"),
+            default_branch: None,
+            installation_id: 3,
+            private: true,
+        },
+    )
+    .await
+    .expect("sync the same repository from its new installation");
+    assert_eq!(legitimate_sync.id, existing.id);
+    assert_eq!(legitimate_sync.installation_id, 3);
+    assert!(legitimate_sync.private);
+    assert!(legitimate_sync.active);
+    assert_eq!(legitimate_sync.config_json.as_deref(), Some(config));
 
     let inserted = db::repos::get_repo_by_full_name(&pool, &new_name)
         .await

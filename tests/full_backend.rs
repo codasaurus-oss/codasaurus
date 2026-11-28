@@ -2362,10 +2362,10 @@ async fn webhook_acknowledges_review_only_after_atomic_enqueue() {
     .unwrap();
     let app = app(pool.clone()).await;
     let delivery = uuid::Uuid::new_v4().to_string();
-    let request = |sha: &str| {
+    let request = |sha: &str, github_id: i64| {
         let body = serde_json::json!({
             "action": "opened",
-            "repository": {"id": repo.github_id, "full_name": repo.full_name},
+            "repository": {"id": github_id, "full_name": repo.full_name},
             "installation": {"id": repo.installation_id},
             "pull_request": {"number": 91, "head": {"sha": sha}},
         })
@@ -2376,7 +2376,16 @@ async fn webhook_acknowledges_review_only_after_atomic_enqueue() {
             .insert("x-github-delivery", delivery.parse().unwrap());
         request
     };
-    let first = call(&app, request("first-head")).await;
+    let github_id = repo.github_id.unwrap();
+    let wrong_id = if github_id == 1 { 2 } else { 1 };
+    let mismatch = call(&app, request("wrong-repository", wrong_id)).await;
+    assert_eq!(mismatch.status, StatusCode::OK, "{}", mismatch.body);
+    assert!(
+        mismatch.body.contains("repository_identity_unverified"),
+        "{}",
+        mismatch.body
+    );
+    let first = call(&app, request("first-head", github_id)).await;
     assert_eq!(first.status, StatusCode::OK, "{}", first.body);
     let job_id = serde_json::from_str::<serde_json::Value>(&first.body).unwrap()["job_id"]
         .as_i64()
@@ -2392,7 +2401,7 @@ async fn webhook_acknowledges_review_only_after_atomic_enqueue() {
     .unwrap();
     assert!(recorded);
     assert_eq!(head, "first-head");
-    let repeat = call(&app, request("different-head")).await;
+    let repeat = call(&app, request("different-head", github_id)).await;
     assert_eq!(repeat.status, StatusCode::OK, "{}", repeat.body);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&repeat.body).unwrap()["duplicate"],

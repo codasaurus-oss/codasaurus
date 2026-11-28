@@ -53,6 +53,8 @@ Migration 0040 records whether each installation is active, suspended, or remove
 cannot be used to mint new review tokens. Removing an installation disables its connected
 repositories and makes that installation ID terminal locally. Reinstall the app to connect again.
 Repository-level detach events disable only the affected repositories.
+Sync preserves the original repository ID when a different GitHub repository reuses its name.
+Resync legacy entries that lack a GitHub repository ID before starting reviews.
 
 [GitHub App manifest registration](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)
 [GitHub App visibility](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private)

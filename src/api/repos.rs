@@ -78,6 +78,7 @@ pub(crate) async fn sync_repos(
     let mut total = 0usize;
     let mut reachable_installations = 0;
     let mut unavailable = incomplete;
+    let mut repository_conflict = false;
     for installation in &installations {
         if installation.suspended_at.is_some()
             || !db::installations::claim_default(&state.pool, installation.id).await?
@@ -89,7 +90,10 @@ pub(crate) async fn sync_repos(
             Ok(Some((repos, has_more))) => {
                 reachable_installations += 1;
                 unavailable |= has_more;
-                total += sync_installation_repos(&state, installation.id, &repos).await?;
+                let (synced, conflict) =
+                    sync_installation_repos(&state, installation.id, &repos).await?;
+                total += synced;
+                repository_conflict |= conflict;
             }
             Ok(None) => unavailable = true,
             Err(error) => {
@@ -103,7 +107,9 @@ pub(crate) async fn sync_repos(
         }
     }
 
-    let reason = if installations.is_empty() {
+    let reason = if repository_conflict {
+        Some("repository_conflict")
+    } else if installations.is_empty() {
         Some("no_installations")
     } else if unavailable {
         Some(if reachable_installations == 0 {
@@ -156,14 +162,15 @@ async fn sync_installation_repos(
     state: &AppState,
     inst_id: i64,
     repos: &[serde_json::Value],
-) -> Result<usize, ApiError> {
+) -> Result<(usize, bool), ApiError> {
     let creates: Vec<db::models::RepoCreate> = repos
         .iter()
         .filter_map(|repo| {
             let full_name = repo["full_name"].as_str()?;
             let (owner, name) = full_name.split_once('/')?;
+            let github_id = repo["id"].as_i64().filter(|id| *id > 0)?;
             Some(db::models::RepoCreate {
-                github_id: repo["id"].as_i64(),
+                github_id: Some(github_id),
                 full_name: full_name.to_string(),
                 owner: owner.to_string(),
                 name: name.to_string(),
@@ -173,10 +180,11 @@ async fn sync_installation_repos(
             })
         })
         .collect();
-    Ok(db::repos::upsert_repos(&state.pool, &creates)
+    let synced = db::repos::upsert_repos(&state.pool, &creates)
         .await?
         .try_into()
-        .unwrap_or(usize::MAX))
+        .unwrap_or(usize::MAX);
+    Ok((synced, synced < creates.len()))
 }
 
 /// Installation token + paged repo list. `None` when this installation

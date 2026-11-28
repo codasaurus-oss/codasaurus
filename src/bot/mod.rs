@@ -907,6 +907,10 @@ async fn ingest_review_delivery(
     delivery_id: &str,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let repo = payload.repo.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
+    let github_id = repo["id"]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .ok_or(StatusCode::BAD_REQUEST)?;
     let full_name = repo["full_name"].as_str().ok_or(StatusCode::BAD_REQUEST)?;
     let (owner, name) = full_name.split_once('/').ok_or(StatusCode::BAD_REQUEST)?;
     if owner.is_empty() || name.is_empty() {
@@ -940,18 +944,18 @@ async fn ingest_review_delivery(
         async {
             let existing = crate::db::db_fetch_optional!(
                 pool,
-                (bool, i64),
-                "SELECT active, installation_id FROM repos
+                (bool, i64, Option<i64>),
+                "SELECT active, installation_id, github_id FROM repos
                  WHERE organization_id = ?::text::uuid AND full_name = ?",
                 db::DEFAULT_ORGANIZATION_ID,
                 full_name
             )?;
-            let Some((active, stored_installation)) = existing else {
+            let Some((active, stored_installation, stored_github_id)) = existing else {
                 // Preserve opt-in: discovery alone never enables reviews.
                 db::repos::create_repo(
                     pool,
                     &RepoCreate {
-                        github_id: repo["id"].as_i64(),
+                        github_id: Some(github_id),
                         full_name: full_name.into(),
                         owner: owner.into(),
                         name: name.into(),
@@ -965,6 +969,9 @@ async fn ingest_review_delivery(
                     serde_json::json!({"status": "ok", "skipped": "repository_paused"}),
                 );
             };
+            if stored_github_id != Some(github_id) {
+                return Ok(serde_json::json!({"status": "ok", "skipped": "repository_identity_unverified"}));
+            }
             if !active {
                 return Ok(serde_json::json!({"status": "ok", "skipped": "repository_paused"}));
             }

@@ -162,6 +162,8 @@ onboarding remain open.
 
 Repository sync checks GitHub's installation pages and distinguishes empty, unavailable, and
 partially synced installations in the dashboard.
+Repository sync and review intake preserve the stored GitHub repository identity when GitHub
+reuses a name. The worker verifies the fetched pull request's base repository before reviewing.
 
 Dependencies: M1-02, M2-01
 
@@ -198,7 +200,8 @@ redundant authoritative configuration fields.
 
 Status: the first-run wizard is available until an owner exists. When configuration is
 incomplete after bootstrap, an owner can sign in and recover from Settings. The organization-first
-flow, first-review handoff, and live Compose and Cloud-like journeys remain open.
+flow, first-review handoff, and live Compose and Cloud-like journeys remain open. The recovery
+path passed in Chromium against a running Codasaurus instance with fresh PostgreSQL and Redis.
 
 Dependencies: M2-01, M2-02, M2-03
 
