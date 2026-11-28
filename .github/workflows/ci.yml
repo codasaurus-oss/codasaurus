@@ -160,6 +160,27 @@ jobs:
         with:
           submodules: recursive
       - uses: docker/setup-buildx-action@v4
+      - name: Verify Docker build context exclusions
+        run: |
+          fixture=$(mktemp -d)
+          trap 'rm -rf -- "$fixture"' EXIT
+          mkdir -p "$fixture/input/src" \
+            "$fixture/input/codasaurus-frontend/public" \
+            "$fixture/input/codasaurus-frontend/node_modules"
+          cp .dockerignore "$fixture/input/"
+          touch "$fixture/input/src/lib.rs" "$fixture/input/src/private.pem" \
+            "$fixture/input/codasaurus-frontend/.env.production.local" \
+            "$fixture/input/codasaurus-frontend/public/logo.svg" \
+            "$fixture/input/codasaurus-frontend/public/private.key" \
+            "$fixture/input/codasaurus-frontend/node_modules/host-addon"
+          printf '%s\n' 'FROM scratch' 'COPY . /context/' | docker buildx build -f - \
+            --output "type=local,dest=$fixture/output" "$fixture/input"
+          test -f "$fixture/output/context/src/lib.rs"
+          test -f "$fixture/output/context/codasaurus-frontend/public/logo.svg"
+          test ! -e "$fixture/output/context/src/private.pem"
+          test ! -e "$fixture/output/context/codasaurus-frontend/.env.production.local"
+          test ! -e "$fixture/output/context/codasaurus-frontend/public/private.key"
+          test ! -e "$fixture/output/context/codasaurus-frontend/node_modules"
       - uses: docker/build-push-action@v7
         with:
           push: false

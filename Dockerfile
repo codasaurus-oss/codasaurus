@@ -22,10 +22,6 @@ RUN if [ "$SKIP_FRONTEND" = "1" ]; then \
 # Pin to rust-toolchain.toml: a mismatch makes rustup install a second
 # toolchain and recompile every dependency.
 FROM rust:1.90-slim-bookworm AS backend
-# utoipa-swagger-ui's build script downloads its UI bundle with curl.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl \
-    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
@@ -37,7 +33,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cargo build --release --locked \
     && rm -rf src
 
-COPY . .
+COPY build.rs ./
+COPY src/ ./src/
+COPY migrations/ ./migrations/
+COPY assets/ ./assets/
 COPY --from=frontend /app/codasaurus-frontend/dist/ codasaurus-frontend/dist/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/target \

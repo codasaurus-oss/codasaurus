@@ -1,44 +1,36 @@
-# Git (including the submodule's own .git)
-.git/
-**/.git
-.gitignore
-.gitattributes
-
-# Build artifacts
-target/
-**/node_modules/
-codasaurus-frontend/dist/
-*.rs.bk
-
-# Docker
-Dockerfile
-.dockerignore
-docker-compose.yml
-
-# Dev & CI
-.github/
-.omo/
-.superpowers/
-.serena/
-agent/
-graphify-out/
-skills-lock.json
-tests/
-Makefile
-
-# Docs (not needed at build time)
-*.md
-docs/
-# Keep bundled brand assets for include_bytes! (`/branding/*`); skip design sources.
-assets/sources/
-assets/ATTRIBUTION.md
-assets/*.svg
+# Only release build inputs belong in the Docker context.
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src/
+!src/**
+!migrations/
+migrations/*
+!migrations/*.sql
+!assets/
+assets/*
+!assets/logo.png
 !assets/review-banner.svg
+!codasaurus-frontend/
+codasaurus-frontend/*
+!codasaurus-frontend/package.json
+!codasaurus-frontend/package-lock.json
+!codasaurus-frontend/index.html
+!codasaurus-frontend/tsconfig.json
+!codasaurus-frontend/tsconfig.app.json
+!codasaurus-frontend/tsconfig.node.json
+!codasaurus-frontend/vite.config.ts
+!codasaurus-frontend/src/
+!codasaurus-frontend/src/**
+!codasaurus-frontend/public/
+!codasaurus-frontend/public/**
 
-# Secrets
-.env*
-.envsitter/
-
-# OS junk
-.DS_Store
-Thumbs.db
+# Exclude credentials and editor state even inside source and asset trees.
+**/.env*
+**/.git
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/.DS_Store

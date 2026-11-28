@@ -400,7 +400,10 @@ Goal: prove the product can be launched, operated, upgraded and supported.
 ### M6-01 — Reproducible packaging (P0)
 
 Status: Rust builds use the Swagger UI assets pinned in the Cargo lockfile. Release builds keep
-symbols on build-time libraries so macOS can load them. The image, air-gap, Helm, and restore
+symbols on build-time libraries so macOS can load them. The Docker context is restricted to
+build inputs. Exported-context tests verified that environment files, private-key fixtures,
+host dependencies and local build outputs are excluded. The release image ran as a non-root
+user and served the built dashboard and backend through Compose. Air-gap, Helm, and restore
 acceptance checks remain open.
 
 Dependencies: stable process roles and configuration contract
