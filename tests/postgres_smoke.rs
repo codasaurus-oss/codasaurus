@@ -51,6 +51,60 @@ async fn queue_recovers_null_leases_and_reports_lost_leases() {
 }
 
 #[tokio::test]
+async fn queue_dead_letters_an_expired_final_attempt() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = db::create_pool(&pg_url()).await.unwrap();
+    let repo = format!("acme/final-lease-{}", uuid::Uuid::new_v4().simple());
+    let id = queue::enqueue_with_priority(&pool, &repo, 1, "final-lease", None, "opened", -100)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE review_jobs SET max_attempts = 1 WHERE id = $1")
+        .bind(id)
+        .execute(pool.as_pg())
+        .await
+        .unwrap();
+    let claimed = queue::claim_next(&pool, 600).await.unwrap().unwrap();
+    assert_eq!(claimed.id, id);
+    assert_eq!(claimed.attempts, 1);
+
+    sqlx::query("UPDATE review_jobs SET leased_until = NOW() - INTERVAL '1 second' WHERE id = $1")
+        .bind(id)
+        .execute(pool.as_pg())
+        .await
+        .unwrap();
+    let jobs = queue::claim_batch(&pool, 600, 1).await.unwrap();
+    assert!(jobs.is_empty());
+
+    let (status, attempts, cleared_lease, error): (String, i32, bool, Option<String>) =
+        sqlx::query_as(
+            "SELECT status, attempts, lease_id IS NULL AND leased_until IS NULL, last_error
+             FROM review_jobs WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool.as_pg())
+        .await
+        .unwrap();
+    assert_eq!(status, "dead");
+    assert_eq!(attempts, 1);
+    assert!(cleared_lease);
+    assert_eq!(error.as_deref(), Some("lease expired on final attempt"));
+    assert!(!queue::mark_done(&pool, id, &claimed.lease_id)
+        .await
+        .unwrap());
+    assert!(queue::replay_dead_job(&pool, id).await.unwrap());
+    let retried = queue::claim_next(&pool, 600).await.unwrap().unwrap();
+    assert_eq!(retried.id, id);
+    assert_eq!(retried.attempts, 1);
+    assert_ne!(retried.lease_id, claimed.lease_id);
+
+    sqlx::query("DELETE FROM review_jobs WHERE id = $1")
+        .bind(id)
+        .execute(pool.as_pg())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_superseded_review_releases_its_lease_and_can_be_enqueued_if_the_sha_returns() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = db::create_pool(&pg_url()).await.expect("pool");

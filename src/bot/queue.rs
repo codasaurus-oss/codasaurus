@@ -219,7 +219,7 @@ async fn persist_job(
     Ok((id, eligible))
 }
 
-/// Atomically claim up to `limit` due jobs. Expired leases are reclaimed.
+/// Atomically process up to `limit` due jobs, dead-lettering exhausted attempts.
 pub async fn claim_batch(pool: &DbPool, stale_secs: i64, limit: i64) -> Result<Vec<ReviewJob>> {
     let lease_id = uuid::Uuid::new_v4();
     let rows = sqlx::query_as::<
@@ -235,12 +235,12 @@ pub async fn claim_batch(pool: &DbPool, stale_secs: i64, limit: i64) -> Result<V
             i32,
             i16,
             i32,
-            String,
+            Option<String>,
             bool,
         ),
     >(
         "WITH picked AS (
-           SELECT id, status = 'running' AS reclaimed
+           SELECT id, status = 'running' AS reclaimed, attempts >= max_attempts AS exhausted
              FROM review_jobs
             WHERE queue_name = $4
               AND ((status = 'pending' AND run_at <= NOW())
@@ -252,10 +252,16 @@ pub async fn claim_batch(pool: &DbPool, stale_secs: i64, limit: i64) -> Result<V
             LIMIT $3
          )
          UPDATE review_jobs SET
-           status = 'running',
-           attempts = attempts + 1,
-           lease_id = $1::uuid,
-           leased_until = NOW() + ($2::bigint * INTERVAL '1 second'),
+           status = CASE WHEN picked.exhausted THEN 'dead' ELSE 'running' END,
+           attempts = review_jobs.attempts + CASE WHEN picked.exhausted THEN 0 ELSE 1 END,
+           lease_id = CASE WHEN picked.exhausted THEN NULL ELSE $1::uuid END,
+           leased_until = CASE WHEN picked.exhausted THEN NULL
+                               ELSE NOW() + ($2::bigint * INTERVAL '1 second') END,
+           last_error = CASE
+               WHEN picked.exhausted AND picked.reclaimed THEN 'lease expired on final attempt'
+               WHEN picked.exhausted THEN COALESCE(review_jobs.last_error, 'attempt limit reached')
+               ELSE review_jobs.last_error
+           END,
            updated_at = NOW()
          FROM picked
          WHERE review_jobs.id = picked.id
@@ -271,7 +277,7 @@ pub async fn claim_batch(pool: &DbPool, stale_secs: i64, limit: i64) -> Result<V
 
     Ok(rows
         .into_iter()
-        .map(
+        .filter_map(
             |(
                 id,
                 repo,
@@ -286,10 +292,14 @@ pub async fn claim_batch(pool: &DbPool, stale_secs: i64, limit: i64) -> Result<V
                 lease,
                 reclaimed,
             )| {
+                let Some(lease_id) = lease else {
+                    crate::metrics::record_queue_dead();
+                    return None;
+                };
                 if reclaimed {
                     crate::metrics::record_queue_reclaim();
                 }
-                ReviewJob {
+                Some(ReviewJob {
                     id,
                     repo,
                     repository_id,
@@ -299,10 +309,10 @@ pub async fn claim_batch(pool: &DbPool, stale_secs: i64, limit: i64) -> Result<V
                     action,
                     attempts: i64::from(attempts),
                     max_attempts: i64::from(max_attempts),
-                    lease_id: lease,
+                    lease_id,
                     priority,
                     queue_name: QUEUE_NAME.to_string(),
-                }
+                })
             },
         )
         .collect())

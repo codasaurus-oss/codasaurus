@@ -235,6 +235,8 @@ the current name and installation from that ID. Older name-keyed jobs remain rea
 The version-aware dependency scan follows OSV pagination. If it cannot complete, the review
 uses the queue's retry and dead-letter path before reporting a clean result or approving the PR.
 Publishing available findings with an explicit partial-scan result remains open.
+Expired queue leases consume their attempt budget. A job that expires on its last attempt
+is dead-lettered and can be replayed by an operator.
 
 Dependencies: M0-02, M1-01, M2-03
 
