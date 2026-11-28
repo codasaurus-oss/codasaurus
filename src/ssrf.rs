@@ -137,14 +137,20 @@ async fn resolve_and_check_host(raw: &str, allow_loopback: bool) -> Result<(), S
     let addrs = tokio::net::lookup_host((host, port))
         .await
         .map_err(|e| format!("DNS lookup failed for '{host}': {e}"))?;
+    check_resolved_addresses(host, addrs.map(|addr| addr.ip()), allow_loopback)
+}
 
+fn check_resolved_addresses(
+    host: &str,
+    addresses: impl IntoIterator<Item = IpAddr>,
+    allow_loopback: bool,
+) -> Result<(), String> {
     let mut saw_any = false;
-    for addr in addrs {
+    for address in addresses {
         saw_any = true;
-        if is_blocked_ip(addr.ip(), allow_loopback) {
+        if is_blocked_ip(address, allow_loopback) {
             return Err(format!(
-                "Host '{host}' resolves to blocked address {} (SSRF protection)",
-                addr.ip()
+                "Host '{host}' resolves to blocked address {address} (SSRF protection)"
             ));
         }
     }
@@ -229,10 +235,13 @@ mod tests {
         assert!(validate_llm_base_url("ftp://example.com", false).is_err());
     }
 
-    #[tokio::test]
-    async fn resolve_allows_public_host() {
-        let r = validate_llm_base_url_resolved("https://example.com/v1", false).await;
-        assert!(r.is_ok(), "{r:?}");
+    #[test]
+    fn dns_answer_requires_only_allowed_addresses() {
+        let public = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+        let private = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        assert!(check_resolved_addresses("fixture.test", [public], false).is_ok());
+        assert!(check_resolved_addresses("fixture.test", [public, private], false).is_err());
+        assert!(check_resolved_addresses("fixture.test", [], false).is_err());
     }
 
     #[test]
