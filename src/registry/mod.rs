@@ -19,6 +19,7 @@ const CACHE_MAX_SIZE: usize = 10_000;
 const PREFETCH_CONCURRENCY: usize = 12;
 const MAX_PREFETCH_PACKAGES: usize = 200;
 const OSV_DETAIL_CONCURRENCY: usize = 8;
+const OSV_MAX_BATCH_PAGES: usize = 16;
 const OSV_API_URL: &str = "https://api.osv.dev";
 /// Short TTL for transient failures so we don't stampede npm/OSV on outages.
 const SOFT_FAIL_TTL_SECS: u64 = 120;
@@ -337,8 +338,7 @@ pub async fn check_vulnerabilities_async(
 }
 
 /// Batch-query OSV for (ecosystem, package, version) triples via `querybatch`.
-/// No caching here — callers supply all queries for a review in one call and
-/// fail open on error. Version is optional; omit to get all known advisories.
+/// Results preserve query order. Version is optional; omit to get all known advisories.
 pub async fn query_osv_batch(
     queries: &[(String, String, Option<String>)],
 ) -> Result<Vec<Vec<OsvVulnerability>>> {
@@ -353,37 +353,83 @@ async fn query_osv_batch_at(
     queries: &[(String, String, Option<String>)],
 ) -> Result<Vec<Vec<OsvVulnerability>>> {
     let client = async_client()?;
-    let body = serde_json::json!({
-        "queries": queries.iter().map(|(ecosystem, name, version)| {
-            let mut query = serde_json::json!({
-                "package": { "name": name, "ecosystem": ecosystem }
-            });
-            if let Some(version) = version {
-                query["version"] = serde_json::Value::String(version.clone());
-            }
-            query
-        }).collect::<Vec<_>>()
-    });
     let endpoint = format!("{}/v1/querybatch", base_url.trim_end_matches('/'));
-    let data: serde_json::Value = retry_async(
-        &RetryConfig::api_default(),
-        "osv_querybatch",
-        &is_reqwest_error_retryable,
-        || async {
-            client
-                .post(&endpoint)
-                .json(&body)
-                .send()
-                .await?
-                .error_for_status()?
-                .json::<serde_json::Value>()
-                .await
-                .map_err(Into::into)
-        },
-    )
-    .await?;
+    let mut ids_by_query = vec![Vec::new(); queries.len()];
+    let mut pending: Vec<(usize, Option<String>)> =
+        (0..queries.len()).map(|index| (index, None)).collect();
 
-    let ids_by_query = parse_osv_batch(&data, queries.len())?;
+    for _ in 0..OSV_MAX_BATCH_PAGES {
+        if pending.is_empty() {
+            break;
+        }
+        let batch: Vec<_> = pending
+            .iter()
+            .map(|(index, token)| {
+                let (ecosystem, name, version) = &queries[*index];
+                let mut query = serde_json::json!({
+                    "package": { "name": name, "ecosystem": ecosystem }
+                });
+                if let Some(version) = version {
+                    query["version"] = serde_json::json!(version);
+                }
+                if let Some(token) = token {
+                    query["page_token"] = serde_json::json!(token);
+                }
+                query
+            })
+            .collect();
+        let body = serde_json::json!({ "queries": batch });
+        let data = retry_async(
+            &RetryConfig::api_default(),
+            "osv_querybatch",
+            &is_reqwest_error_retryable,
+            || async {
+                client
+                    .post(&endpoint)
+                    .json(&body)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<OsvBatchResponse>()
+                    .await
+                    .map_err(Into::into)
+            },
+        )
+        .await?;
+        if data.results.len() != pending.len() {
+            anyhow::bail!(
+                "OSV querybatch result count {} did not match {} queries",
+                data.results.len(),
+                pending.len()
+            );
+        }
+
+        let mut next = Vec::new();
+        for ((index, previous_token), result) in pending.into_iter().zip(data.results) {
+            for vulnerability in result.vulns {
+                let id = vulnerability.id;
+                anyhow::ensure!(!id.trim().is_empty(), "OSV advisory ID is empty");
+                ids_by_query[index].push(id);
+            }
+            if let Some(token) = result.next_page_token.filter(|token| !token.is_empty()) {
+                anyhow::ensure!(
+                    previous_token.as_ref() != Some(&token),
+                    "OSV querybatch repeated a page token"
+                );
+                next.push((index, Some(token)));
+            }
+        }
+        pending = next;
+    }
+    anyhow::ensure!(
+        pending.is_empty(),
+        "OSV querybatch pagination limit exceeded"
+    );
+
+    for ids in &mut ids_by_query {
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(id.clone()));
+    }
     let unique_ids = ids_by_query
         .iter()
         .flatten()
@@ -406,28 +452,21 @@ async fn query_osv_batch_at(
         .collect())
 }
 
-fn parse_osv_batch(data: &serde_json::Value, expected: usize) -> Result<Vec<Vec<String>>> {
-    let results = data
-        .get("results")
-        .and_then(serde_json::Value::as_array)
-        .context("OSV querybatch response is missing results")?;
-    if results.len() != expected {
-        anyhow::bail!(
-            "OSV querybatch result count {} did not match {expected} queries",
-            results.len()
-        );
-    }
-    Ok(results
-        .iter()
-        .map(|result| {
-            result["vulns"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|vuln| vuln["id"].as_str().map(str::to_string))
-                .collect()
-        })
-        .collect())
+#[derive(serde::Deserialize)]
+struct OsvBatchResponse {
+    results: Vec<OsvBatchResult>,
+}
+
+#[derive(serde::Deserialize)]
+struct OsvBatchResult {
+    #[serde(default)]
+    vulns: Vec<OsvAdvisoryRef>,
+    next_page_token: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct OsvAdvisoryRef {
+    id: String,
 }
 
 async fn fetch_osv_details(
@@ -766,11 +805,20 @@ mod tests {
         let app = Router::new()
             .route(
                 "/v1/querybatch",
-                post(|State(state): State<OsvMockState>, Json(_): Json<serde_json::Value>| async move {
+                post(|State(state): State<OsvMockState>, Json(body): Json<serde_json::Value>| async move {
                     state.batch_calls.fetch_add(1, Ordering::SeqCst);
+                    if let Some(token) = body["queries"][0]["page_token"].as_str() {
+                        assert_eq!(token, "one-next");
+                        assert_eq!(body["queries"].as_array().unwrap().len(), 1);
+                        assert_eq!(body["queries"][0]["package"]["name"], "one");
+                        assert_eq!(body["queries"][0]["version"], "1.0.0");
+                        return Json(json!({
+                            "results": [{ "vulns": [{ "id": "GHSA-1" }, { "id": "GHSA-2" }] }]
+                        }));
+                    }
                     Json(json!({
                         "results": [
-                            { "vulns": [{ "id": "GHSA-1" }, { "id": "GHSA-2" }] },
+                            { "vulns": [{ "id": "GHSA-1" }], "next_page_token": "one-next" },
                             { "vulns": [{ "id": "GHSA-1" }] },
                             { "vulns": [{ "id": "GHSA-missing" }] }
                         ]
@@ -853,7 +901,7 @@ mod tests {
         let results = query_osv_batch_at(&base_url, &queries).await.unwrap();
         server.abort();
 
-        assert_eq!(state.batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.batch_calls.load(Ordering::SeqCst), 2);
         assert_eq!(results.len(), 3);
         assert_eq!(results[0].len(), 2);
         assert_eq!(results[0][0].id, "GHSA-1");
@@ -872,12 +920,24 @@ mod tests {
         assert_eq!(calls.get("GHSA-missing"), Some(&1));
     }
 
-    #[test]
-    fn malformed_osv_batch_result_count_is_an_error() {
-        let data = json!({ "results": [{ "vulns": [] }] });
-        let error = parse_osv_batch(&data, 2).unwrap_err();
+    #[tokio::test]
+    async fn malformed_osv_batch_result_count_is_an_error() {
+        let (base_url, _, server) = start_osv_mock().await;
+        let queries = [("npm".to_owned(), "one".to_owned(), Some("1.0.0".to_owned()))];
+        let error = query_osv_batch_at(&base_url, &queries).await.unwrap_err();
+        server.abort();
 
         assert!(error.to_string().contains("result count"), "{error}");
+    }
+
+    #[test]
+    fn osv_batch_distinguishes_no_advisories_from_invalid_advisories() {
+        let empty: OsvBatchResponse = serde_json::from_value(json!({ "results": [{}] })).unwrap();
+        assert!(empty.results[0].vulns.is_empty());
+
+        let malformed =
+            json!({ "results": [{ "vulns": [{ "modified": "2026-11-28T00:00:00Z" }] }] });
+        assert!(serde_json::from_value::<OsvBatchResponse>(malformed).is_err());
     }
 
     #[test]

@@ -2,7 +2,7 @@ use crate::bot::WebhookPayload;
 use crate::detectors::{self, Finding, Findings};
 use crate::retry::{is_reqwest_error_retryable, retry_async, RetryConfig};
 use crate::state::ReviewState;
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use super::findings::{
     collect_registry_pairs, is_critical_full_file_path, merge_vulnerability_findings,
@@ -501,7 +501,9 @@ pub(crate) async fn review_pr_with_options(
     // Version-aware CVE check needs network (OSV querybatch); runs as its own
     // async step since detectors::run_all is sync-only.
     if config.checks.dependency_vulns && !offline_mode {
-        let dep_vuln_findings = detectors::dependency_vulns::detect(&parsed_files_collected).await;
+        let dep_vuln_findings = detectors::dependency_vulns::detect(&parsed_files_collected)
+            .await
+            .context("dependency vulnerability scan incomplete")?;
         findings.findings.extend(dep_vuln_findings);
     }
 

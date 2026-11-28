@@ -232,6 +232,9 @@ releases its claim if the head changed before publication began. The persisted r
 fairness, and reconciliation of changes during or after publication remain open.
 New queue entries bind to the connected repository ID and deduplicate by it. The worker resolves
 the current name and installation from that ID. Older name-keyed jobs remain readable.
+The version-aware dependency scan follows OSV pagination. If it cannot complete, the review
+uses the queue's retry and dead-letter path before reporting a clean result or approving the PR.
+Publishing available findings with an explicit partial-scan result remains open.
 
 Dependencies: M0-02, M1-01, M2-03
 
@@ -247,8 +250,7 @@ a false clean result.
 
 Status: persisted model judge rationales use the finding redactor, and the review API applies
 it to historical rationales on read. Persisted line numbers are range-checked. The evidence schema,
-historical storage cleanup, and
-artifact lifecycle remain open.
+historical storage cleanup, and artifact lifecycle remain open.
 
 Dependencies: M3-01
 

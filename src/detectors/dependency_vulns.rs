@@ -16,7 +16,7 @@ use crate::dep_parser::{
 
 type ManifestDep = crate::dep_parser::VersionedDep;
 
-pub async fn detect(parsed_files: &[ParsedFile]) -> Vec<Finding> {
+pub async fn detect(parsed_files: &[ParsedFile]) -> anyhow::Result<Vec<Finding>> {
     let mut manifests = Vec::new();
 
     for file in parsed_files {
@@ -49,28 +49,21 @@ pub async fn detect(parsed_files: &[ParsedFile]) -> Vec<Finding> {
             })
         })
         .collect();
-    if queries.is_empty() {
-        return Vec::new();
-    }
-
-    let results = match crate::registry::query_osv_batch(&queries).await {
-        Ok(results) => results,
-        Err(error) => {
-            tracing::warn!(error = %error, "OSV querybatch failed, skipping (fail-open)");
-            return Vec::new();
-        }
-    };
+    let results = crate::registry::query_osv_batch(&queries).await?;
 
     let mut results = results.into_iter();
     let mut findings = Vec::new();
     for (file, _, deps) in manifests {
         for dep in deps {
-            for vuln in results.next().unwrap_or_default() {
+            let advisories = results
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("missing OSV result for a dependency"))?;
+            for vuln in advisories {
                 findings.push(finding_for(&file.path, &dep, &vuln));
             }
         }
     }
-    findings
+    Ok(findings)
 }
 
 fn finding_for(file_path: &str, dep: &ManifestDep, vuln: &OsvVulnerability) -> Finding {
