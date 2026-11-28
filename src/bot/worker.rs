@@ -257,17 +257,36 @@ async fn process_queued_review(
         };
         let token = get_installation_token(cfg, inst_id).await?;
         let pr_data = fetch_pull_request(&token, repo, pr_number).await?;
+        if !is_queued_head_current(&pr_data, head_sha)? {
+            return Ok(QueuedReviewOutcome::Superseded);
+        }
         let wrapped = WebhookPayload::for_pull_request(Some(pr_data));
-        review_pr_with_options(&token, repo, &wrapped, opts).await
+        review_pr_with_options(&token, repo, &wrapped, opts).await?;
+        Ok::<_, anyhow::Error>(QueuedReviewOutcome::Handled)
     })
     .await;
 
     match result {
-        Ok(Ok(())) => {
+        Ok(Ok(QueuedReviewOutcome::Handled)) => {
             crate::metrics::record_review_ok(started);
             tracing::info!(job_id, repo, pr = pr_number, "queued review completed");
             if let Some(pool) = pool {
                 let _ = queue::mark_done(pool, job_id, lease_id).await;
+            }
+        }
+        Ok(Ok(QueuedReviewOutcome::Superseded)) => {
+            if let Some(pool) = pool {
+                match queue::mark_superseded(pool, job_id, lease_id).await {
+                    Ok(true) => {
+                        tracing::info!(job_id, repo, pr = pr_number, "queued review superseded")
+                    }
+                    Ok(false) => {
+                        tracing::warn!(job_id, "lease lost while recording superseded review")
+                    }
+                    Err(error) => {
+                        tracing::error!(job_id, %error, "could not record superseded review")
+                    }
+                }
             }
         }
         Ok(Err(e)) => {
@@ -325,6 +344,19 @@ async fn process_queued_review(
     prune_pr_lock(repo, pr_number, lock).await;
 }
 
+enum QueuedReviewOutcome {
+    Handled,
+    Superseded,
+}
+
+fn is_queued_head_current(pr: &serde_json::Value, queued_sha: &str) -> anyhow::Result<bool> {
+    let current_sha = pr["head"]["sha"]
+        .as_str()
+        .filter(|sha| !sha.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("GitHub pull request response is missing its head SHA"))?;
+    Ok(current_sha.eq_ignore_ascii_case(queued_sha))
+}
+
 pub(crate) async fn release_claim_best_effort(repo: &str, pr_number: i64, head_sha: &str) {
     if head_sha.is_empty() {
         return;
@@ -340,6 +372,14 @@ pub(crate) async fn release_claim_best_effort(repo: &str, pr_number: i64, head_s
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_force_push_or_incomplete_response_cannot_run_as_the_queued_head() {
+        let pull_request = serde_json::json!({"head": {"sha": "new-head"}});
+        assert!(super::is_queued_head_current(&pull_request, "new-head").unwrap());
+        assert!(!super::is_queued_head_current(&pull_request, "old-head").unwrap());
+        assert!(super::is_queued_head_current(&serde_json::json!({}), "old-head").is_err());
+    }
+
     #[tokio::test]
     async fn enqueue_notifies_ready_listeners() {
         let _guard = crate::db::TEST_POOL_LOCK.lock().await;

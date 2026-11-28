@@ -58,7 +58,10 @@ pub async fn review_pr_with_options(
     let pr_number = pr["number"].as_i64().unwrap_or(0);
     let mut pr_title = pr["title"].as_str().unwrap_or("").to_string();
     let pr_body = pr["body"].as_str().unwrap_or("").to_string();
-    let head_sha = pr["head"]["sha"].as_str().unwrap_or("");
+    let head_sha = pr["head"]["sha"]
+        .as_str()
+        .filter(|sha| !sha.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("GitHub pull request response is missing its head SHA"))?;
 
     let pool = crate::bot::CONFIG_POOL.get();
 
@@ -91,46 +94,44 @@ pub async fn review_pr_with_options(
     let state = pool.map(ReviewState::from_pool);
 
     // Claim SHA at start to close TOCTOU race between concurrent workers
-    if !head_sha.is_empty() {
-        if let Some(ref s) = state {
-            let claimed = if options.force_rereview {
-                s.force_claim_sha(repo_name, pr_number, head_sha).await
-            } else {
-                s.try_claim_sha(repo_name, pr_number, head_sha).await
-            };
-            match claimed {
-                Ok(false) => {
-                    tracing::info!(
-                        repo = repo_name,
-                        pr = pr_number,
-                        sha = head_sha,
-                        "skipping already-claimed SHA"
-                    );
-                    let sha_short = head_sha.get(..7).unwrap_or(head_sha);
-                    let notice = format!(
-                        "### Codasaurus\n\n\
-                         Already reviewed `{sha_short}` — skipping duplicate work.\n\n\
-                         Push a new commit, or comment `@codasaurus review` to force a re-run."
-                    );
-                    let auth_header = format!("Bearer {token}");
-                    let client = GITHUB_CLIENT.as_ref().ok_or_else(|| {
-                        anyhow::anyhow!("GitHub API client not available (failed to initialize)")
-                    })?;
-                    let _ = post_or_update_comment(
-                        client,
-                        &auth_header,
-                        repo_name,
-                        pr_number,
-                        &notice,
-                        &state,
-                        "status",
-                    )
-                    .await;
-                    return Ok(());
-                }
-                Ok(true) => {}
-                Err(e) => tracing::warn!(error = %e, "SHA claim failed; continuing"),
+    if let Some(ref s) = state {
+        let claimed = if options.force_rereview {
+            s.force_claim_sha(repo_name, pr_number, head_sha).await
+        } else {
+            s.try_claim_sha(repo_name, pr_number, head_sha).await
+        };
+        match claimed {
+            Ok(false) => {
+                tracing::info!(
+                    repo = repo_name,
+                    pr = pr_number,
+                    sha = head_sha,
+                    "skipping already-claimed SHA"
+                );
+                let sha_short = head_sha.get(..7).unwrap_or(head_sha);
+                let notice = format!(
+                    "### Codasaurus\n\n\
+                     Already reviewed `{sha_short}` — skipping duplicate work.\n\n\
+                     Push a new commit, or comment `@codasaurus review` to force a re-run."
+                );
+                let auth_header = format!("Bearer {token}");
+                let client = GITHUB_CLIENT.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("GitHub API client not available (failed to initialize)")
+                })?;
+                let _ = post_or_update_comment(
+                    client,
+                    &auth_header,
+                    repo_name,
+                    pr_number,
+                    &notice,
+                    &state,
+                    "status",
+                )
+                .await;
+                return Ok(());
             }
+            Ok(true) => {}
+            Err(e) => tracing::warn!(error = %e, "SHA claim failed; continuing"),
         }
     }
 
@@ -262,11 +263,6 @@ pub async fn review_pr_with_options(
 
     // Full-file fetch for critical paths (auth/crypto/IaC/Docker) when under size budget.
     // Overlap with commits fetch — commits do not depend on critical file contents.
-    let head_for_files = if head_sha.is_empty() {
-        head_ref
-    } else {
-        head_sha
-    };
     let critical_paths: Vec<String> = if !low_signal_only {
         let rich_paths: std::collections::HashSet<&str> = parsed_files_collected
             .iter()
@@ -295,7 +291,7 @@ pub async fn review_pr_with_options(
                     &headers,
                     repo_name,
                     &critical_paths,
-                    head_for_files,
+                    head_sha,
                     5,
                 )
                 .await
@@ -347,11 +343,6 @@ pub async fn review_pr_with_options(
             head_manifests.insert(p.path.clone(), p.raw_content.clone());
         }
     }
-    let head_for_manifest = if head_sha.is_empty() {
-        head_ref
-    } else {
-        head_sha
-    };
     if !low_signal_only {
         // Always fetch the full head file: a parsed manifest from the diff is a
         // patch slice, so detectors would miss dependencies added outside the
@@ -366,7 +357,7 @@ pub async fn review_pr_with_options(
             &headers,
             repo_name,
             &manifest_paths,
-            head_for_manifest,
+            head_sha,
             5,
         )
         .await
@@ -884,6 +875,7 @@ pub async fn review_pr_with_options(
             } else {
                 let sha_short = head_sha.get(..7).unwrap_or(head_sha);
                 let review_body = serde_json::json!({
+                    "commit_id": head_sha,
                     "body": format!(
                         "### Codasaurus\n\nCommit `{sha_short}` looks clear on Tier-1 checks. \
                          A maintainer still needs to merge."
@@ -1013,6 +1005,7 @@ pub async fn review_pr_with_options(
             )
         };
         let review_body = serde_json::json!({
+            "commit_id": head_sha,
             "body": format!("### Codasaurus\n\n{summary}"),
             "event": review_event,
             "comments": review_comments,
@@ -1109,7 +1102,7 @@ pub async fn review_pr_with_options(
         }
     }
 
-    let readiness_md = if config.readiness.enabled && !head_sha.is_empty() {
+    let readiness_md = if config.readiness.enabled {
         let mut report = crate::bot::readiness::evaluate(
             client,
             &headers,
@@ -1307,9 +1300,6 @@ async fn remember_reviewed_sha(
     pr_number: i64,
     head_sha: &str,
 ) {
-    if head_sha.is_empty() {
-        return;
-    }
     let Some(state) = state else {
         return;
     };
@@ -1645,9 +1635,6 @@ async fn complete_sha_claim(
     pr_number: i64,
     head_sha: &str,
 ) {
-    if head_sha.is_empty() {
-        return;
-    }
     if let Some(ref s) = state {
         if let Err(e) = s
             .set_reviewed_sha_async(repo_name, pr_number, head_sha)

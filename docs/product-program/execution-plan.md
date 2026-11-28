@@ -220,9 +220,11 @@ Goal: produce complete, explainable and failure-isolated review results.
 
 ### M3-01 — Review plan and state machine (P0)
 
-Status: accepted pull-request webhooks record delivery and enqueue in one PostgreSQL statement
-before acknowledgment. The persisted review plan, supersession, fairness, and publication
-reconciliation remain open.
+Status: PostgreSQL verifies the connected repository and installation while recording a signed
+delivery and enqueuing its review. The worker records a job as superseded when the pull request
+head has already moved by the time it fetches the pull request. GitHub review and approval
+requests name the reviewed commit explicitly. The persisted review plan, publication-time
+supersession for the remaining writes, fairness, and publication reconciliation remain open.
 
 Dependencies: M0-02, M1-01, M2-03
 

@@ -51,6 +51,54 @@ async fn queue_recovers_null_leases_and_reports_lost_leases() {
 }
 
 #[tokio::test]
+async fn a_superseded_review_releases_its_lease_and_can_be_enqueued_if_the_sha_returns() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = db::create_pool(&pg_url()).await.expect("pool");
+    let repo = format!("acme/superseded-{}", uuid::Uuid::new_v4().simple());
+    let id = queue::enqueue_with_priority(&pool, &repo, 1, "old-head", None, "opened", -100)
+        .await
+        .unwrap();
+    let lease = uuid::Uuid::new_v4().to_string();
+    sqlx::query("UPDATE review_jobs SET status = 'running', lease_id = $2::text::uuid, attempts = 2 WHERE id = $1")
+        .bind(id)
+        .bind(&lease)
+        .execute(pool.as_pg())
+        .await
+        .unwrap();
+
+    assert!(!queue::mark_superseded(&pool, id, "stale-worker")
+        .await
+        .unwrap());
+    assert!(queue::mark_superseded(&pool, id, &lease).await.unwrap());
+    let row: (String, Option<String>) =
+        sqlx::query_as("SELECT status, lease_id::text FROM review_jobs WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool.as_pg())
+            .await
+            .unwrap();
+    assert_eq!(row, ("superseded".to_owned(), None));
+
+    assert_eq!(
+        queue::enqueue(&pool, &repo, 1, "old-head", None, "synchronize")
+            .await
+            .unwrap(),
+        id
+    );
+    let queued: (String, i32, String) =
+        sqlx::query_as("SELECT status, attempts, action FROM review_jobs WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool.as_pg())
+            .await
+            .unwrap();
+    assert_eq!(queued, ("pending".to_owned(), 0, "synchronize".to_owned()));
+    sqlx::query("DELETE FROM review_jobs WHERE id = $1")
+        .bind(id)
+        .execute(pool.as_pg())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn schedule_review_repends_finished_job() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = db::create_pool(&pg_url()).await.expect("pool");

@@ -31,6 +31,18 @@ pub enum Outcome {
     LeaseLost,
 }
 
+pub(crate) struct VerifiedDelivery<'a> {
+    pub id: &'a str,
+    pub github_id: i64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DeliveryOutcome {
+    Enqueued(i64),
+    Duplicate,
+    ConnectionChanged,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct QueueStats {
     pub pending: i64,
@@ -87,7 +99,7 @@ pub async fn enqueue_with_priority(
     action: &str,
     priority: i16,
 ) -> Result<i64> {
-    persist_job(
+    let (id, _) = persist_job(
         pool,
         NewReviewJob {
             repo,
@@ -99,21 +111,21 @@ pub async fn enqueue_with_priority(
         priority,
         None,
     )
-    .await?
-    .ok_or_else(|| anyhow::anyhow!("Unconditional enqueue returned no job"))
+    .await?;
+    id.ok_or_else(|| anyhow::anyhow!("Unconditional enqueue returned no job"))
 }
 
-/// Record the delivery and enqueue its work in the same PostgreSQL statement.
+/// Verify the connection, record the delivery and enqueue its work atomically.
 pub(crate) async fn enqueue_delivery(
     pool: &DbPool,
-    delivery_id: &str,
+    delivery: VerifiedDelivery<'_>,
     repo: &str,
     pr_number: i64,
     head_sha: &str,
     installation_id: Option<i64>,
     action: &str,
-) -> Result<Option<i64>> {
-    persist_job(
+) -> Result<DeliveryOutcome> {
+    let (job_id, eligible) = persist_job(
         pool,
         NewReviewJob {
             repo,
@@ -123,32 +135,57 @@ pub(crate) async fn enqueue_delivery(
             action,
         },
         default_priority(),
-        Some(delivery_id),
+        Some(delivery),
     )
-    .await
+    .await?;
+    Ok(match (job_id, eligible) {
+        (Some(id), _) => DeliveryOutcome::Enqueued(id),
+        (None, true) => DeliveryOutcome::Duplicate,
+        (None, false) => DeliveryOutcome::ConnectionChanged,
+    })
 }
 
 async fn persist_job(
     pool: &DbPool,
     job: NewReviewJob<'_>,
     priority: i16,
-    delivery_id: Option<&str>,
-) -> Result<Option<i64>> {
-    let id = sqlx::query_scalar(
-        "WITH receipt AS (
-            INSERT INTO webhook_deliveries (delivery_id)
-            SELECT $7::text WHERE $7::text IS NOT NULL
-            ON CONFLICT(delivery_id) DO NOTHING RETURNING 1
+    delivery: Option<VerifiedDelivery<'_>>,
+) -> Result<(Option<i64>, bool)> {
+    let (id, eligible): (Option<i64>, bool) = sqlx::query_as(
+        "WITH active_installation AS MATERIALIZED (
+            SELECT id, organization_id FROM github_installations
+            WHERE organization_id = $9::text::uuid AND id = $4
+                AND status = 'active' AND $7::text IS NOT NULL
+            FOR SHARE
+         ), eligible AS MATERIALIZED (
+            SELECT r.organization_id
+            FROM repos r
+            JOIN active_installation i ON i.id = r.installation_id
+                AND i.organization_id = r.organization_id
+            WHERE r.full_name = $1 AND r.github_id = $8 AND r.active
+            FOR SHARE OF r
+         ), receipt AS (
+            INSERT INTO webhook_deliveries (delivery_id, organization_id)
+            SELECT $7::text, organization_id FROM eligible WHERE $7::text IS NOT NULL
+            ON CONFLICT(delivery_id) DO NOTHING RETURNING organization_id
+         ), queued AS (
+            INSERT INTO review_jobs (
+                repo, pr_number, head_sha, installation_id, action, status, attempts, priority, organization_id
+            )
+            SELECT $1, $2, $3, $4, $5, 'pending', 0, $6, $9::text::uuid
+            WHERE $7::text IS NULL OR EXISTS (SELECT FROM receipt)
+            ON CONFLICT(repo, pr_number, head_sha) DO UPDATE SET
+                status = CASE WHEN review_jobs.status IN ('failed', 'superseded') THEN 'pending'
+                              ELSE review_jobs.status END,
+                attempts = CASE WHEN review_jobs.status = 'superseded' THEN 0 ELSE review_jobs.attempts END,
+                run_at = CASE WHEN review_jobs.status = 'superseded' THEN NOW() ELSE review_jobs.run_at END,
+                installation_id = COALESCE(excluded.installation_id, review_jobs.installation_id),
+                action = CASE WHEN review_jobs.status IN ('failed', 'superseded') THEN excluded.action
+                              ELSE review_jobs.action END,
+                updated_at = NOW()
+            RETURNING id
          )
-         INSERT INTO review_jobs (repo, pr_number, head_sha, installation_id, action, status, attempts, priority)
-         SELECT $1, $2, $3, $4, $5, 'pending', 0, $6
-         WHERE $7::text IS NULL OR EXISTS (SELECT FROM receipt)
-         ON CONFLICT(repo, pr_number, head_sha) DO UPDATE SET
-           status = CASE WHEN review_jobs.status = 'failed' THEN 'pending' ELSE review_jobs.status END,
-           installation_id = COALESCE(excluded.installation_id, review_jobs.installation_id),
-           action = CASE WHEN review_jobs.status = 'failed' THEN excluded.action ELSE review_jobs.action END,
-           updated_at = NOW()
-         RETURNING id",
+         SELECT (SELECT id FROM queued), EXISTS (SELECT FROM eligible)",
     )
     .bind(job.repo)
     .bind(job.pr_number)
@@ -156,8 +193,10 @@ async fn persist_job(
     .bind(job.installation_id)
     .bind(job.action)
     .bind(priority)
-    .bind(delivery_id)
-    .fetch_optional(pool.as_pg())
+    .bind(delivery.as_ref().map(|delivery| delivery.id))
+    .bind(delivery.as_ref().map(|delivery| delivery.github_id))
+    .bind(crate::db::DEFAULT_ORGANIZATION_ID)
+    .fetch_one(pool.as_pg())
     .await?;
     if id.is_some() {
         // Wake-up hint only. Polling remains the correctness path.
@@ -166,7 +205,7 @@ async fn persist_job(
             .await;
         crate::metrics::record_queue_enqueued();
     }
-    Ok(id)
+    Ok((id, eligible))
 }
 
 /// Atomically claim up to `limit` due jobs. Expired leases are reclaimed.
@@ -276,19 +315,29 @@ pub async fn heartbeat(pool: &DbPool, id: i64, lease_id: &str) -> Result<bool> {
 /// Mark success only if this worker still owns the lease. False means a stale
 /// worker tried to overwrite a reclaimed run.
 pub async fn mark_done(pool: &DbPool, id: i64, lease_id: &str) -> Result<bool> {
+    let recorded = finish_job(pool, id, lease_id, "done").await?;
+    if recorded {
+        crate::metrics::record_queue_completed();
+    }
+    Ok(recorded)
+}
+
+pub async fn mark_superseded(pool: &DbPool, id: i64, lease_id: &str) -> Result<bool> {
+    finish_job(pool, id, lease_id, "superseded").await
+}
+
+async fn finish_job(pool: &DbPool, id: i64, lease_id: &str, status: &str) -> Result<bool> {
     let n = sqlx::query(
-        "UPDATE review_jobs SET status = 'done', updated_at = NOW(), last_error = NULL,
+        "UPDATE review_jobs SET status = $3, updated_at = NOW(), last_error = NULL,
            lease_id = NULL, leased_until = NULL
           WHERE id = $1 AND lease_id::text = $2 AND status = 'running'",
     )
     .bind(id)
     .bind(lease_id)
+    .bind(status)
     .execute(pool.as_pg())
     .await?
     .rows_affected();
-    if n > 0 {
-        crate::metrics::record_queue_completed();
-    }
     Ok(n > 0)
 }
 
@@ -412,4 +461,100 @@ pub async fn queue_depth(pool: &DbPool) -> Result<QueueStats, sqlx::Error> {
         dead: row.3,
         oldest_ready_age_secs: row.4.unwrap_or(0).max(0),
     })
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pause_during_delivery_does_not_consume_receipt_or_enqueue() {
+        let _guard = crate::db::TEST_POOL_LOCK.lock().await;
+        let pool = crate::db::create_pool(&crate::db::test_database_url())
+            .await
+            .unwrap();
+        let unique = uuid::Uuid::new_v4();
+        let github_id = (unique.as_u128() & i64::MAX as u128) as i64;
+        let installation_id = github_id;
+        assert!(
+            crate::db::installations::claim_default(&pool, installation_id)
+                .await
+                .unwrap()
+        );
+        let repo = crate::db::repos::create_repo(
+            &pool,
+            &crate::db::RepoCreate {
+                github_id: Some(github_id),
+                full_name: format!("fixture/{unique}"),
+                owner: "fixture".into(),
+                name: unique.to_string(),
+                default_branch: None,
+                installation_id,
+                private: true,
+            },
+        )
+        .await
+        .unwrap();
+        let org = crate::db::DEFAULT_ORGANIZATION_ID;
+        let enable = || crate::db::repos::update_repo(&pool, org, repo.id, None, Some(true), None);
+        assert!(enable().await.unwrap());
+
+        let mut pause = pool.as_pg().begin().await.unwrap();
+        sqlx::query("UPDATE repos SET active = FALSE WHERE id = $1")
+            .bind(repo.id)
+            .execute(&mut *pause)
+            .await
+            .unwrap();
+        let delivery_id = unique.to_string();
+        let deliver = || {
+            enqueue_delivery(
+                &pool,
+                VerifiedDelivery {
+                    id: &delivery_id,
+                    github_id,
+                },
+                &repo.full_name,
+                1,
+                "test-sha",
+                Some(installation_id),
+                "opened",
+            )
+        };
+        let delivery = deliver();
+        tokio::pin!(delivery);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut delivery)
+                .await
+                .is_err()
+        );
+        pause.commit().await.unwrap();
+        assert_eq!(delivery.await.unwrap(), DeliveryOutcome::ConnectionChanged);
+        let queued: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT FROM review_jobs WHERE repo = $1)")
+                .bind(&repo.full_name)
+                .fetch_one(pool.as_pg())
+                .await
+                .unwrap();
+        assert!(!queued);
+
+        assert!(enable().await.unwrap());
+        assert!(matches!(
+            deliver().await.unwrap(),
+            DeliveryOutcome::Enqueued(_)
+        ));
+        assert_eq!(deliver().await.unwrap(), DeliveryOutcome::Duplicate);
+        assert!(crate::db::repos::delete_repo(&pool, org, repo.id)
+            .await
+            .unwrap());
+        sqlx::query("DELETE FROM webhook_deliveries WHERE delivery_id = $1")
+            .bind(&delivery_id)
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM github_installations WHERE id = $1")
+            .bind(installation_id)
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+    }
 }

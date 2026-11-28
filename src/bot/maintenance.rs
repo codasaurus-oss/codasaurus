@@ -16,7 +16,7 @@ pub async fn run_periodic_cleanup(pool: &DbPool) {
             db_execute!(
                 pool,
                 "DELETE FROM review_jobs
-                 WHERE status IN ('done', 'failed')
+                 WHERE status IN ('done', 'failed', 'superseded')
                    AND updated_at < NOW() - INTERVAL '30 days'"
             )
         },

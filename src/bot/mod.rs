@@ -983,9 +983,9 @@ async fn ingest_review_delivery(
                     serde_json::json!({"status": "ok", "skipped": "installation_unavailable"}),
                 );
             }
-            if let Some(id) = queue::enqueue_delivery(
+            match queue::enqueue_delivery(
                 pool,
-                delivery_id,
+                queue::VerifiedDelivery { id: delivery_id, github_id },
                 full_name,
                 pr_number,
                 sha,
@@ -994,11 +994,17 @@ async fn ingest_review_delivery(
             )
             .await?
             {
-                tracing::Span::current().record("review.job_id", id);
-                worker::QUEUE_NOTIFY.notify_waiters();
-                Ok(serde_json::json!({"status": "ok", "job_id": id}))
-            } else {
-                Ok(serde_json::json!({"status": "ok", "duplicate": true}))
+                queue::DeliveryOutcome::Enqueued(id) => {
+                    tracing::Span::current().record("review.job_id", id);
+                    worker::QUEUE_NOTIFY.notify_waiters();
+                    Ok(serde_json::json!({"status": "ok", "job_id": id}))
+                }
+                queue::DeliveryOutcome::Duplicate => {
+                    Ok(serde_json::json!({"status": "ok", "duplicate": true}))
+                }
+                queue::DeliveryOutcome::ConnectionChanged => {
+                    Ok(serde_json::json!({"status": "ok", "skipped": "connection_changed"}))
+                }
             }
         }
         .instrument(span),
