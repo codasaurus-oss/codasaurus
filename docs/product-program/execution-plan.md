@@ -193,6 +193,10 @@ redundant authoritative configuration fields.
 
 ### M2-04 — Resumable onboarding experience (P0)
 
+Status: the first-run wizard is available until an owner exists. When configuration is
+incomplete after bootstrap, an owner can sign in and recover from Settings. The organization-first
+flow, first-review handoff, and live Compose and Cloud-like journeys remain open.
+
 Dependencies: M2-01, M2-02, M2-03
 
 - Build organization-first wizard with readiness, identity, GitHub, repository, policy, optional AI
