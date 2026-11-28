@@ -182,7 +182,7 @@ pub async fn delete_repo(
     };
     let prefix = format!("{name}/");
     for (statement, value) in [
-        ("DELETE FROM review_jobs WHERE organization_id = $1::text::uuid AND repo = $2", name.as_str()),
+        ("DELETE FROM review_jobs WHERE organization_id = $1::text::uuid AND repo = $2 AND repository_id IS NULL", name.as_str()),
         ("DELETE FROM review_comments WHERE organization_id = $1::text::uuid AND starts_with(repo_pr, $2)", prefix.as_str()),
         ("DELETE FROM reviewed_commits WHERE organization_id = $1::text::uuid AND starts_with(repo_pr, $2)", prefix.as_str()),
         ("DELETE FROM dismissed_findings WHERE organization_id = $1::text::uuid AND repo_full_name = $2", name.as_str()),

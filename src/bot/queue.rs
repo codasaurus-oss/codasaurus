@@ -13,6 +13,7 @@ const QUEUE_NAME: &str = "reviews";
 pub struct ReviewJob {
     pub id: i64,
     pub repo: String,
+    pub repository_id: Option<i64>,
     pub pr_number: i64,
     pub head_sha: String,
     pub installation_id: Option<i64>,
@@ -158,7 +159,7 @@ async fn persist_job(
                 AND status = 'active' AND $7::text IS NOT NULL
             FOR SHARE
          ), eligible AS MATERIALIZED (
-            SELECT r.organization_id
+            SELECT r.id, r.organization_id
             FROM repos r
             JOIN active_installation i ON i.id = r.installation_id
                 AND i.organization_id = r.organization_id
@@ -170,11 +171,21 @@ async fn persist_job(
             ON CONFLICT(delivery_id) DO NOTHING RETURNING organization_id
          ), queued AS (
             INSERT INTO review_jobs (
-                repo, pr_number, head_sha, installation_id, action, status, attempts, priority, organization_id
+                repo, pr_number, head_sha, installation_id, action, status, attempts, priority,
+                organization_id, repository_id
             )
-            SELECT $1, $2, $3, $4, $5, 'pending', 0, $6, $9::text::uuid
+            SELECT $1, $2, $3, $4, $5, 'pending', 0, $6, $9::text::uuid,
+                CASE WHEN $7::text IS NOT NULL THEN (SELECT id FROM eligible)
+                     ELSE (
+                         SELECT id FROM repos
+                         WHERE organization_id = $9::text::uuid AND full_name = $1
+                         FOR SHARE
+                     )
+                END
             WHERE $7::text IS NULL OR EXISTS (SELECT FROM receipt)
-            ON CONFLICT(repo, pr_number, head_sha) DO UPDATE SET
+            ON CONFLICT (organization_id,
+                         (COALESCE('id:' || repository_id::text, 'name:' || repo)),
+                         pr_number, head_sha) DO UPDATE SET
                 status = CASE WHEN review_jobs.status IN ('failed', 'superseded') THEN 'pending'
                               ELSE review_jobs.status END,
                 attempts = CASE WHEN review_jobs.status = 'superseded' THEN 0 ELSE review_jobs.attempts END,
@@ -216,6 +227,7 @@ pub async fn claim_batch(pool: &DbPool, stale_secs: i64, limit: i64) -> Result<V
         (
             i64,
             String,
+            Option<i64>,
             i64,
             String,
             Option<i64>,
@@ -247,7 +259,7 @@ pub async fn claim_batch(pool: &DbPool, stale_secs: i64, limit: i64) -> Result<V
            updated_at = NOW()
          FROM picked
          WHERE review_jobs.id = picked.id
-         RETURNING review_jobs.id, repo, pr_number, head_sha, installation_id, action,
+         RETURNING review_jobs.id, repo, repository_id, pr_number, head_sha, installation_id, action,
                    attempts, priority, max_attempts, lease_id::text, picked.reclaimed",
     )
     .bind(lease_id.to_string())
@@ -263,6 +275,7 @@ pub async fn claim_batch(pool: &DbPool, stale_secs: i64, limit: i64) -> Result<V
             |(
                 id,
                 repo,
+                repository_id,
                 pr_number,
                 head_sha,
                 installation_id,
@@ -279,6 +292,7 @@ pub async fn claim_batch(pool: &DbPool, stale_secs: i64, limit: i64) -> Result<V
                 ReviewJob {
                     id,
                     repo,
+                    repository_id,
                     pr_number,
                     head_sha,
                     installation_id,
@@ -296,6 +310,30 @@ pub async fn claim_batch(pool: &DbPool, stale_secs: i64, limit: i64) -> Result<V
 
 pub async fn claim_next(pool: &DbPool, stale_secs: i64) -> Result<Option<ReviewJob>> {
     Ok(claim_batch(pool, stale_secs, 1).await?.into_iter().next())
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct ConnectedRepository {
+    pub full_name: String,
+    pub github_id: i64,
+    pub installation_id: i64,
+}
+
+pub(crate) async fn connected_repository(
+    pool: &DbPool,
+    repository_id: i64,
+) -> Result<Option<ConnectedRepository>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT r.full_name, r.github_id, r.installation_id
+         FROM repos r JOIN github_installations i
+           ON i.organization_id = r.organization_id AND i.id = r.installation_id
+         WHERE r.organization_id = $1::text::uuid AND r.id = $2
+           AND r.active AND r.github_id > 0 AND i.status = 'active'",
+    )
+    .bind(crate::db::DEFAULT_ORGANIZATION_ID)
+    .bind(repository_id)
+    .fetch_optional(pool.as_pg())
+    .await
 }
 
 /// Refresh the lease while a job is running. False means ownership was lost.
@@ -404,9 +442,16 @@ pub async fn schedule_review(
     let row: (i64,) = db_fetch_one!(
         pool,
         (i64,),
-        "INSERT INTO review_jobs (repo, pr_number, head_sha, action, status, attempts, priority, run_at, created_at, updated_at)
-         VALUES (?, ?, ?, 'scheduled', 'pending', 0, ?, ?, NOW(), NOW())
-         ON CONFLICT(repo, pr_number, head_sha) DO UPDATE SET
+        "INSERT INTO review_jobs (repo, pr_number, head_sha, action, status, attempts, priority, run_at, organization_id, repository_id)
+         SELECT incoming.repo, incoming.pr_number, incoming.sha, 'scheduled', 'pending', 0,
+                incoming.priority, incoming.run_at, incoming.organization_id,
+                (SELECT id FROM repos WHERE organization_id = incoming.organization_id
+                     AND full_name = incoming.repo FOR SHARE)
+         FROM (VALUES (?::text, ?::bigint, ?::text, ?::smallint, ?::timestamptz, ?::text::uuid))
+              AS incoming(repo, pr_number, sha, priority, run_at, organization_id)
+         ON CONFLICT (organization_id,
+                      (COALESCE('id:' || repository_id::text, 'name:' || repo)),
+                      pr_number, head_sha) DO UPDATE SET
            run_at = excluded.run_at,
            priority = excluded.priority,
            -- An explicit schedule must run even if this SHA was already reviewed;
@@ -422,7 +467,8 @@ pub async fn schedule_review(
         pr_number,
         head_sha,
         priority,
-        run_at
+        run_at,
+        crate::db::DEFAULT_ORGANIZATION_ID
     )?;
     Ok(row.0)
 }
@@ -466,6 +512,125 @@ pub async fn queue_depth(pool: &DbPool) -> Result<QueueStats, sqlx::Error> {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_queued_repository_keeps_its_identity_through_a_rename_and_name_reuse() {
+        let _guard = crate::db::TEST_POOL_LOCK.lock().await;
+        let pool = crate::db::create_pool(&crate::db::test_database_url())
+            .await
+            .unwrap();
+        let unique = uuid::Uuid::new_v4();
+        let github_id = (unique.as_u128() & (i64::MAX as u128 - 1)) as i64;
+        let original_name = format!("fixture/repository-{unique}");
+        let renamed = format!("fixture/renamed-{unique}");
+        let org = crate::db::DEFAULT_ORGANIZATION_ID;
+        let installation = github_id;
+        assert!(crate::db::installations::claim_default(&pool, installation)
+            .await
+            .unwrap());
+
+        let mut connection = crate::db::RepoCreate {
+            github_id: Some(github_id),
+            full_name: original_name.clone(),
+            owner: "fixture".into(),
+            name: format!("repository-{unique}"),
+            default_branch: None,
+            installation_id: installation,
+            private: true,
+        };
+        let original = crate::db::repos::create_repo(&pool, &connection)
+            .await
+            .unwrap();
+        assert!(
+            crate::db::repos::update_repo(&pool, org, original.id, None, Some(true), None)
+                .await
+                .unwrap()
+        );
+        let receipt = uuid::Uuid::new_v4().to_string();
+        let DeliveryOutcome::Enqueued(job) = enqueue_delivery(
+            &pool,
+            VerifiedDelivery {
+                id: &receipt,
+                github_id,
+            },
+            &original_name,
+            7,
+            "same-sha",
+            Some(installation),
+            "opened",
+        )
+        .await
+        .unwrap() else {
+            panic!("verified review was not enqueued")
+        };
+        sqlx::query("UPDATE repos SET full_name = $2 WHERE id = $1")
+            .bind(original.id)
+            .bind(&renamed)
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+
+        let target = connected_repository(&pool, original.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.full_name, renamed);
+        assert_eq!(target.github_id, github_id);
+        let same_job = enqueue(&pool, &renamed, 7, "same-sha", Some(installation), "opened")
+            .await
+            .unwrap();
+        assert_eq!(same_job, job);
+        let rescheduled = schedule_review(&pool, &renamed, 7, "same-sha", chrono::Utc::now(), 1)
+            .await
+            .unwrap();
+        assert_eq!(rescheduled, job);
+
+        connection.github_id = Some(github_id + 1);
+        let replacement = crate::db::repos::create_repo(&pool, &connection)
+            .await
+            .unwrap();
+        let replacement_job = enqueue(
+            &pool,
+            &original_name,
+            7,
+            "same-sha",
+            Some(installation),
+            "opened",
+        )
+        .await
+        .unwrap();
+        assert_ne!(replacement_job, job);
+        assert!(crate::db::repos::delete_repo(&pool, org, replacement.id)
+            .await
+            .unwrap());
+        let row: (i64, String) =
+            sqlx::query_as("SELECT repository_id, repo FROM review_jobs WHERE id = $1")
+                .bind(job)
+                .fetch_one(pool.as_pg())
+                .await
+                .unwrap();
+        assert_eq!(row, (original.id, original_name));
+        assert!(crate::db::repos::delete_repo(&pool, org, original.id)
+            .await
+            .unwrap());
+        let remains: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM review_jobs WHERE id = $1)")
+                .bind(job)
+                .fetch_one(pool.as_pg())
+                .await
+                .unwrap();
+        assert!(!remains);
+        sqlx::query("DELETE FROM webhook_deliveries WHERE delivery_id = $1")
+            .bind(&receipt)
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM github_installations WHERE id = $1")
+            .bind(installation)
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn pause_during_delivery_does_not_consume_receipt_or_enqueue() {

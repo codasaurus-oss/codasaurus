@@ -191,14 +191,53 @@ async fn process_claimed_job(pool: crate::db::DbPool, job: queue::ReviewJob, tim
         tokio::time::sleep(Duration::from_secs(10)).await;
         return;
     }
+    let connected = if let Some(repository_id) = job.repository_id {
+        match queue::connected_repository(&pool, repository_id).await {
+            Ok(Some(repository)) => Some(repository),
+            Ok(None) => {
+                if let Some(task) = heartbeat {
+                    task.abort();
+                }
+                if let Err(error) = queue::mark_superseded(&pool, job.id, &job.lease_id).await {
+                    tracing::error!(job_id = job.id, %error, "could not discard disconnected review");
+                }
+                return;
+            }
+            Err(error) => {
+                if let Some(task) = heartbeat {
+                    task.abort();
+                }
+                tracing::error!(job_id = job.id, %error, "could not resolve queued repository");
+                let _ = queue::mark_failed(
+                    &pool,
+                    job.id,
+                    &job.lease_id,
+                    "repository lookup failed",
+                    job.attempts,
+                    job.max_attempts,
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let repo = connected.as_ref().map_or(job.repo.as_str(), |repository| {
+        repository.full_name.as_str()
+    });
+    let inst_id = connected
+        .as_ref()
+        .map(|repository| repository.installation_id)
+        .or(job.installation_id);
     process_queued_review(
         &cfg,
         job.id,
-        &job.repo,
+        repo,
         job.pr_number,
         &job.head_sha,
-        job.installation_id,
-        &job.action,
+        inst_id,
+        connected.as_ref().map(|repository| repository.github_id),
         job.attempts,
         job.max_attempts,
         &job.lease_id,
@@ -216,7 +255,7 @@ async fn process_queued_review(
     pr_number: i64,
     head_sha: &str,
     inst_id: Option<i64>,
-    _action: &str,
+    expected_repository_id: Option<i64>,
     attempts: i64,
     max_attempts: i64,
     lease_id: &str,
@@ -257,6 +296,9 @@ async fn process_queued_review(
         };
         let token = get_installation_token(cfg, inst_id).await?;
         let pr_data = fetch_pull_request(&token, repo, pr_number).await?;
+        if expected_repository_id.is_some_and(|id| pr_data["base"]["repo"]["id"].as_i64() != Some(id)) {
+            anyhow::bail!("GitHub returned a different repository for the queued review");
+        }
         if !is_queued_head_current(&pr_data, head_sha)? {
             return Ok(ReviewRunOutcome::Superseded);
         }

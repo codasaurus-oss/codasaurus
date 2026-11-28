@@ -226,6 +226,8 @@ head has already moved by the time it fetches the pull request. GitHub review an
 requests name the reviewed commit explicitly. The pipeline checks GitHub again after scanning and
 releases its claim if the head changed before publication began. The persisted review plan,
 fairness, and reconciliation of changes during or after publication remain open.
+New queue entries bind to the connected repository ID and deduplicate by it. The worker resolves
+the current name and installation from that ID. Older name-keyed jobs remain readable.
 
 Dependencies: M0-02, M1-01, M2-03
 
