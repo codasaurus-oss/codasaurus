@@ -11,6 +11,9 @@ pub struct Repo {
     pub name: String,
     pub default_branch: Option<String>,
     pub installation_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub installation_status: Option<String>,
     pub private: bool,
     pub active: bool,
     pub config_json: Option<String>,

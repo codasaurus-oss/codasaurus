@@ -40,6 +40,22 @@ pub struct QueueStats {
     pub oldest_ready_age_secs: i64,
 }
 
+struct NewReviewJob<'a> {
+    repo: &'a str,
+    pr_number: i64,
+    head_sha: &'a str,
+    installation_id: Option<i64>,
+    action: &'a str,
+}
+
+fn default_priority() -> i16 {
+    std::env::var("CODASAURUS_QUEUE_DEFAULT_PRIORITY")
+        .ok()
+        .and_then(|value| value.parse::<i16>().ok())
+        .unwrap_or(100)
+        .clamp(-100, 100)
+}
+
 /// Enqueue (or refresh) a review job for this SHA. Idempotent per (repo, pr, sha).
 pub async fn enqueue(
     pool: &DbPool,
@@ -49,11 +65,6 @@ pub async fn enqueue(
     installation_id: Option<i64>,
     action: &str,
 ) -> Result<i64> {
-    let priority = std::env::var("CODASAURUS_QUEUE_DEFAULT_PRIORITY")
-        .ok()
-        .and_then(|v| v.parse::<i16>().ok())
-        .unwrap_or(100)
-        .clamp(-100, 100);
     enqueue_with_priority(
         pool,
         repo,
@@ -61,7 +72,7 @@ pub async fn enqueue(
         head_sha,
         installation_id,
         action,
-        priority,
+        default_priority(),
     )
     .await
 }
@@ -76,38 +87,86 @@ pub async fn enqueue_with_priority(
     action: &str,
     priority: i16,
 ) -> Result<i64> {
-    let row: (i64,) = db_fetch_one!(
+    persist_job(
         pool,
-        (i64,),
-        "INSERT INTO review_jobs (repo, pr_number, head_sha, installation_id, action, status, attempts, priority, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, NOW(), NOW())
+        NewReviewJob {
+            repo,
+            pr_number,
+            head_sha,
+            installation_id,
+            action,
+        },
+        priority,
+        None,
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("Unconditional enqueue returned no job"))
+}
+
+/// Record the delivery and enqueue its work in the same PostgreSQL statement.
+pub(crate) async fn enqueue_delivery(
+    pool: &DbPool,
+    delivery_id: &str,
+    repo: &str,
+    pr_number: i64,
+    head_sha: &str,
+    installation_id: Option<i64>,
+    action: &str,
+) -> Result<Option<i64>> {
+    persist_job(
+        pool,
+        NewReviewJob {
+            repo,
+            pr_number,
+            head_sha,
+            installation_id,
+            action,
+        },
+        default_priority(),
+        Some(delivery_id),
+    )
+    .await
+}
+
+async fn persist_job(
+    pool: &DbPool,
+    job: NewReviewJob<'_>,
+    priority: i16,
+    delivery_id: Option<&str>,
+) -> Result<Option<i64>> {
+    let id = sqlx::query_scalar(
+        "WITH receipt AS (
+            INSERT INTO webhook_deliveries (delivery_id)
+            SELECT $7::text WHERE $7::text IS NOT NULL
+            ON CONFLICT(delivery_id) DO NOTHING RETURNING 1
+         )
+         INSERT INTO review_jobs (repo, pr_number, head_sha, installation_id, action, status, attempts, priority)
+         SELECT $1, $2, $3, $4, $5, 'pending', 0, $6
+         WHERE $7::text IS NULL OR EXISTS (SELECT FROM receipt)
          ON CONFLICT(repo, pr_number, head_sha) DO UPDATE SET
-           status = CASE
-             -- Retry failures only. Do not re-pend a successful or dead job for
-             -- the same SHA (duplicate deliveries must not post twice).
-             WHEN review_jobs.status = 'failed' THEN 'pending'
-             ELSE review_jobs.status
-           END,
+           status = CASE WHEN review_jobs.status = 'failed' THEN 'pending' ELSE review_jobs.status END,
            installation_id = COALESCE(excluded.installation_id, review_jobs.installation_id),
-           action = CASE
-             WHEN review_jobs.status = 'failed' THEN excluded.action
-             ELSE review_jobs.action
-           END,
+           action = CASE WHEN review_jobs.status = 'failed' THEN excluded.action ELSE review_jobs.action END,
            updated_at = NOW()
          RETURNING id",
-        repo,
-        pr_number,
-        head_sha,
-        installation_id,
-        action,
-        priority
-    )?;
-    // Wake-up hint only; polling is the correctness path.
-    let _ = sqlx::query("SELECT pg_notify('review_jobs_ready', '')")
-        .execute(pool.as_pg())
-        .await;
-    crate::metrics::record_queue_enqueued();
-    Ok(row.0)
+    )
+    .bind(job.repo)
+    .bind(job.pr_number)
+    .bind(job.head_sha)
+    .bind(job.installation_id)
+    .bind(job.action)
+    .bind(priority)
+    .bind(delivery_id)
+    .fetch_optional(pool.as_pg())
+    .await?;
+    if id.is_some() {
+        // Wake-up hint only. Polling remains the correctness path.
+        let _ = sqlx::query("SELECT pg_notify('review_jobs_ready', '')")
+            .execute(pool.as_pg())
+            .await;
+        crate::metrics::record_queue_enqueued();
+    }
+    Ok(id)
 }
 
 /// Atomically claim up to `limit` due jobs. Expired leases are reclaimed.

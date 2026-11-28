@@ -9,6 +9,7 @@ pub mod config;
 pub mod dialect;
 pub mod events;
 pub mod identities;
+pub mod installations;
 pub mod invites;
 pub mod mcp_oauth;
 pub mod migrations;

@@ -46,7 +46,6 @@ mod verify;
 mod worker;
 pub use worker::start_review_worker;
 
-use crate::bot_runtime::BotRuntimeConfig;
 use crate::db::{self, models::RepoCreate};
 
 pub(crate) static USER_AGENT: &str = concat!("codasaurus/", env!("CARGO_PKG_VERSION"));
@@ -250,6 +249,8 @@ pub(crate) struct WebhookPayload {
     /// Sent in `installation_repositories.added` event
     #[serde(rename = "repositories_added")]
     repositories_added: Option<Vec<serde_json::Value>>,
+    /// Sent in `installation_repositories.removed` events.
+    repositories_removed: Option<Vec<serde_json::Value>>,
     /// Head commit SHA of a `push` event
     after: Option<String>,
     /// `push` event commits
@@ -271,6 +272,7 @@ impl WebhookPayload {
             sender: None,
             repositories: None,
             repositories_added: None,
+            repositories_removed: None,
             after: None,
             commits: None,
         }
@@ -514,10 +516,6 @@ pub(crate) async fn handle_webhook(
         tracing::warn!("rejecting webhook without X-GitHub-Delivery");
         return Err(StatusCode::BAD_REQUEST);
     }
-    if is_duplicate_delivery(delivery_id).await {
-        return Ok(Json(serde_json::json!({"status": "ok", "duplicate": true})));
-    }
-
     let event = headers
         .get("x-github-event")
         .and_then(|v| v.to_str().ok())
@@ -531,111 +529,18 @@ pub(crate) async fn handle_webhook(
     let payload: WebhookPayload =
         serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
 
-    let runtime = BotRuntimeConfig::default();
-
     if event == "pull_request"
         && matches!(
             payload.action.as_str(),
             "opened" | "reopened" | "synchronize" | "ready_for_review"
         )
     {
-        if payload.pull_request.is_some() {
-            let repo_val = payload.repo.clone();
-            let repo_full_name = payload
-                .repo
-                .as_ref()
-                .and_then(|r| r["full_name"].as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let inst_id = payload.installation.as_ref().map(|i| i.id);
-            let pr = payload.pull_request.as_ref().cloned();
-            let pr_number = pr.as_ref().and_then(|p| p["number"].as_i64()).unwrap_or(0);
-            let cfg = config.clone();
-            let delivery = delivery_id.to_string();
-            let timeout_secs = runtime.review_timeout_secs;
-            let action = payload.action.clone();
-            let head_sha = pr
-                .as_ref()
-                .and_then(|p| p["head"]["sha"].as_str())
-                .unwrap_or("")
-                .to_string();
-            let span = tracing::info_span!(
-                target: crate::telemetry::OTEL_TARGET,
-                "webhook.pull_request",
-                github.delivery_id = %delivery,
-                review.job_id = tracing::field::Empty,
-            );
-            tokio::spawn(
-                async move {
-                    if repo_full_name != "unknown" {
-                        ensure_repo_exists(&repo_full_name, inst_id, &repo_val).await;
-                    }
-
-                    // Opt-in: do not enqueue for inactive repos (avoids silent mark_done no-ops).
-                    if let Some(pool) = bot_db_pool() {
-                        if let Ok(Some(repo)) =
-                            db::repos::get_repo_by_full_name(pool, &repo_full_name).await
-                        {
-                            if !repo.active {
-                                tracing::info!(
-                                    repo = %repo_full_name,
-                                    "repo inactive; skipping enqueue (enable in dashboard)"
-                                );
-                                return;
-                            }
-                        }
-                    }
-
-                    // Durable queue: persist job; background worker runs the review.
-                    if let Some(pool) = bot_db_pool() {
-                        match queue::enqueue(
-                            pool,
-                            &repo_full_name,
-                            pr_number,
-                            &head_sha,
-                            inst_id,
-                            &action,
-                        )
-                        .await
-                        {
-                            Ok(job_id) => {
-                                tracing::Span::current().record("review.job_id", job_id);
-                                tracing::info!(job_id, "enqueued review job");
-                                worker::QUEUE_NOTIFY.notify_waiters();
-                            }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "queue enqueue failed; running inline");
-                                worker::run_webhook_review_inline(
-                                    cfg,
-                                    repo_full_name,
-                                    pr_number,
-                                    pr,
-                                    inst_id,
-                                    action,
-                                    head_sha,
-                                    timeout_secs,
-                                )
-                                .await;
-                            }
-                        }
-                    } else {
-                        worker::run_webhook_review_inline(
-                            cfg,
-                            repo_full_name,
-                            pr_number,
-                            pr,
-                            inst_id,
-                            action,
-                            head_sha,
-                            timeout_secs,
-                        )
-                        .await;
-                    }
-                }
-                .instrument(span),
-            );
-        }
-    } else if event == "push" {
+        return ingest_review_delivery(&payload, delivery_id).await;
+    }
+    if is_duplicate_delivery(delivery_id).await {
+        return Ok(Json(serde_json::json!({"status": "ok", "duplicate": true})));
+    }
+    if event == "push" {
         // Incremental symbol-index: re-parse files touched by the push.
         let repo_full_name = payload
             .repo
@@ -762,7 +667,8 @@ pub(crate) async fn handle_webhook(
                 }
             } else if is_pr && pr_number > 0 {
                 let ctx = WebhookContext::from_payload(config.clone(), &payload);
-                let timeout_secs = runtime.review_timeout_secs;
+                let timeout_secs =
+                    crate::bot_runtime::BotRuntimeConfig::default().review_timeout_secs;
                 tokio::spawn(async move {
                     commands::handle_bot_command(ctx, pr_number, cmd, timeout_secs).await;
                 });
@@ -843,13 +749,37 @@ pub(crate) async fn handle_webhook(
             payload.installation,
             payload.repositories.unwrap_or_default(),
         ));
-    } else if event == "installation" && payload.action == "deleted" {
-        tokio::spawn(handle_installation_deleted(payload.installation));
+    } else if event == "installation" {
+        use db::installations::InstallationStatus;
+        let status = match payload.action.as_str() {
+            "deleted" => Some(InstallationStatus::Removed),
+            "suspend" => Some(InstallationStatus::Suspended),
+            "unsuspend" => Some(InstallationStatus::Active),
+            _ => None,
+        };
+        if let (Some(inst), Some(status)) = (payload.installation, status) {
+            tokio::spawn(handle_installation_status(inst.id, status));
+        }
     } else if event == "installation_repositories" && payload.action == "added" {
         tokio::spawn(handle_repos_added(
             payload.installation,
             payload.repositories_added.unwrap_or_default(),
         ));
+    } else if event == "installation_repositories" && payload.action == "removed" {
+        if let (Some(inst), Some(repos)) = (payload.installation, payload.repositories_removed) {
+            tokio::spawn(async move {
+                let Some(pool) = bot_db_pool() else { return };
+                let ids: Vec<_> = repos
+                    .iter()
+                    .filter_map(|repo| repo["id"].as_i64())
+                    .collect();
+                if let Err(error) =
+                    db::installations::deactivate_default_repositories(pool, inst.id, &ids).await
+                {
+                    tracing::warn!(%error, "failed to deactivate removed repositories");
+                }
+            });
+        }
     }
     Ok(Json(serde_json::json!({"status": "ok"})))
 }
@@ -877,7 +807,10 @@ async fn sync_installation_repos(
     pool: &crate::db::DbPool,
     inst_id: i64,
     repos: &[serde_json::Value],
-) {
+) -> Result<Option<u64>, sqlx::Error> {
+    if !db::installations::claim_default(pool, inst_id).await? {
+        return Ok(None);
+    }
     let creates: Vec<RepoCreate> = repos
         .iter()
         .filter_map(|repo| {
@@ -894,9 +827,9 @@ async fn sync_installation_repos(
             })
         })
         .collect();
-    if let Err(error) = db::repos::upsert_repos_from_installation(pool, &creates).await {
-        tracing::error!(error = %error, repos = creates.len(), "failed to sync repos");
-    }
+    Ok(Some(
+        db::repos::upsert_repos_from_installation(pool, &creates).await?,
+    ))
 }
 
 async fn handle_installation_created(
@@ -914,51 +847,41 @@ async fn handle_installation_created(
             return;
         }
     };
-    sync_installation_repos(pool, inst_id, &repos).await;
-    let count = repos.len();
-    if let Some(p) = bot_db_pool() {
-        crate::db::audit::log_event(
-            p,
-            "installation.created",
-            None,
-            Some("installation"),
-            Some(inst_id),
-        )
-        .await;
-    }
-    tracing::info!(count, "synced repos from installation");
-}
-
-async fn handle_installation_deleted(installation: Option<InstallationInfo>) {
-    let inst_id = match installation {
-        Some(i) => i.id,
-        None => return,
-    };
-    let pool = match bot_db_pool() {
-        Some(p) => p,
-        None => {
-            tracing::warn!("Cannot deactivate repos: DB pool not available");
-            return;
-        }
-    };
-    match crate::db::db_execute!(
-        pool,
-        "UPDATE repos SET active = ? WHERE installation_id = ?",
-        false,
-        inst_id
-    ) {
-        Ok(r) => {
-            tracing::info!(deactivated = r, installation = inst_id, "deactivated repos");
+    match sync_installation_repos(pool, inst_id, &repos).await {
+        Ok(Some(count)) => {
             crate::db::audit::log_event(
                 pool,
-                "installation.deleted",
+                "installation.created",
                 None,
                 Some("installation"),
                 Some(inst_id),
             )
             .await;
+            tracing::info!(count, "synced repos from installation");
         }
-        Err(e) => tracing::error!(error = %e, "failed to deactivate repos"),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "installation sync failed"),
+    }
+}
+
+async fn handle_installation_status(inst_id: i64, status: db::installations::InstallationStatus) {
+    use db::installations::InstallationStatus;
+    let Some(pool) = bot_db_pool() else {
+        tracing::warn!("Cannot record installation lifecycle event without a database");
+        return;
+    };
+    match db::installations::record_default_status(pool, inst_id, status).await {
+        Ok(true) => {
+            let event = match status {
+                InstallationStatus::Active => "installation.unsuspended",
+                InstallationStatus::Suspended => "installation.suspended",
+                InstallationStatus::Removed => "installation.deleted",
+            };
+            crate::db::audit::log_event(pool, event, None, Some("installation"), Some(inst_id))
+                .await;
+        }
+        Ok(false) => {}
+        Err(e) => tracing::error!(error = %e, "failed to record installation lifecycle event"),
     }
 }
 
@@ -971,51 +894,115 @@ async fn handle_repos_added(installation: Option<InstallationInfo>, repos: Vec<s
         Some(p) => p,
         None => return,
     };
-    sync_installation_repos(pool, inst_id, &repos).await;
-    tracing::info!(count = repos.len(), "synced added repos");
+    match sync_installation_repos(pool, inst_id, &repos).await {
+        Ok(Some(count)) => tracing::info!(count, "synced added repos"),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "repository sync failed"),
+    }
 }
 
-/// Auto-register a repo when we receive a webhook event for it.
-async fn ensure_repo_exists(
-    full_name: &str,
-    inst_id: Option<i64>,
-    repo_val: &Option<serde_json::Value>,
-) {
-    let pool = match bot_db_pool() {
-        Some(p) => p,
-        None => return,
-    };
-    if let Ok(Some(_)) = db::repos::get_repo_by_full_name(pool, full_name).await {
-        return;
+async fn ingest_review_delivery(
+    payload: &WebhookPayload,
+    delivery_id: &str,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let repo = payload.repo.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
+    let full_name = repo["full_name"].as_str().ok_or(StatusCode::BAD_REQUEST)?;
+    let (owner, name) = full_name.split_once('/').ok_or(StatusCode::BAD_REQUEST)?;
+    if owner.is_empty() || name.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
     }
-    let inst = inst_id.unwrap_or(0);
-    let github_id = repo_val.as_ref().and_then(|r| r["id"].as_i64());
-    let default_branch = repo_val
+    let pr = payload
+        .pull_request
         .as_ref()
-        .and_then(|r| r["default_branch"].as_str().map(String::from));
-    let private = repo_val
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let pr_number = pr["number"]
+        .as_i64()
+        .filter(|number| *number > 0)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let sha = pr["head"]["sha"]
+        .as_str()
+        .filter(|sha| !sha.is_empty())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let pool = bot_db_pool().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let installation = payload
+        .installation
         .as_ref()
-        .and_then(|r| r["private"].as_bool())
-        .unwrap_or(false);
-    let parts: Vec<&str> = full_name.splitn(2, '/').collect();
-    if parts.len() < 2 {
-        return;
-    }
-    if let Err(e) = db::repos::create_repo(
-        pool,
-        &RepoCreate {
-            github_id,
-            full_name: full_name.to_string(),
-            owner: parts[0].to_string(),
-            name: parts[1].to_string(),
-            default_branch,
-            installation_id: inst,
-            private,
-        },
+        .map(|installation| installation.id);
+    let span = tracing::info_span!(
+        target: crate::telemetry::OTEL_TARGET,
+        "webhook.pull_request",
+        github.delivery_id = %delivery_id,
+        review.job_id = tracing::field::Empty,
+    );
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        async {
+            let existing = crate::db::db_fetch_optional!(
+                pool,
+                (bool, i64),
+                "SELECT active, installation_id FROM repos
+                 WHERE organization_id = ?::text::uuid AND full_name = ?",
+                db::DEFAULT_ORGANIZATION_ID,
+                full_name
+            )?;
+            let Some((active, stored_installation)) = existing else {
+                // Preserve opt-in: discovery alone never enables reviews.
+                db::repos::create_repo(
+                    pool,
+                    &RepoCreate {
+                        github_id: repo["id"].as_i64(),
+                        full_name: full_name.into(),
+                        owner: owner.into(),
+                        name: name.into(),
+                        default_branch: repo["default_branch"].as_str().map(String::from),
+                        installation_id: installation.unwrap_or(0),
+                        private: repo["private"].as_bool().unwrap_or(false),
+                    },
+                )
+                .await?;
+                return Ok::<_, anyhow::Error>(
+                    serde_json::json!({"status": "ok", "skipped": "repository_paused"}),
+                );
+            };
+            if !active {
+                return Ok(serde_json::json!({"status": "ok", "skipped": "repository_paused"}));
+            }
+            let installation = installation.unwrap_or(stored_installation);
+            if (stored_installation > 0 && stored_installation != installation)
+                || !db::installations::claim_default(pool, installation).await?
+            {
+                return Ok(
+                    serde_json::json!({"status": "ok", "skipped": "installation_unavailable"}),
+                );
+            }
+            if let Some(id) = queue::enqueue_delivery(
+                pool,
+                delivery_id,
+                full_name,
+                pr_number,
+                sha,
+                Some(installation),
+                &payload.action,
+            )
+            .await?
+            {
+                tracing::Span::current().record("review.job_id", id);
+                worker::QUEUE_NOTIFY.notify_waiters();
+                Ok(serde_json::json!({"status": "ok", "job_id": id}))
+            } else {
+                Ok(serde_json::json!({"status": "ok", "duplicate": true}))
+            }
+        }
+        .instrument(span),
     )
-    .await
-    {
-        tracing::error!(repo = full_name, error = %e, "failed to auto-register repo");
+    .await;
+    match result {
+        Ok(Ok(body)) => Ok(Json(body)),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "failed to persist pull request delivery");
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        }
+        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
     }
 }
 
@@ -1047,6 +1034,7 @@ mod author_acl_tests {
             sender: None,
             repositories: None,
             repositories_added: None,
+            repositories_removed: None,
             after: None,
             commits: None,
         }

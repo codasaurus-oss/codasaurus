@@ -40,6 +40,21 @@ can manage members through invitations. Only the operator can write, test, read,
 OIDC settings, use the setup admin route after bootstrap, or transfer the operator grant. Transfers
 validate the current grant and receiving owner in one transaction.
 
+## GitHub installation changes
+
+To register the private GitHub App for an organization, enter its GitHub login in the setup wizard
+and open the wizard from the public origin that receives the GitHub callback. If the organization
+blocks the app or requires approval, an organization owner must approve it in GitHub. The manifest
+callback uses a single-use state tied to that browser. Restart registration if it expires.
+
+Migration 0040 records whether each installation is active, suspended, or removed. A suspended app
+cannot be used to mint new review tokens. Removing an installation disables its connected
+repositories and makes that installation ID terminal locally. Reinstall the app to connect again.
+Repository-level detach events disable only the affected repositories.
+
+[GitHub App manifest registration](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)
+and [installation webhook events](https://docs.github.com/en/webhooks/webhook-events-and-payloads#installation).
+
 ## Deploy and verify
 
 Take a database snapshot before deploying. SQLx applies the migration in one transaction. The

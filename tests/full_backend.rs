@@ -556,9 +556,36 @@ async fn public_endpoints_setup_status_and_github_manifest() {
         missing_code.body
     );
 
-    let with_code = call(
+    let missing_state = call(
         &app,
         req("GET", "/api/setup/github/callback?code=abc123", None, None),
+    )
+    .await;
+    assert_eq!(missing_state.status, StatusCode::BAD_REQUEST);
+    let nonce = page
+        .body
+        .split("apps/new?state=")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let manifest_cookie = page
+        .headers
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(manifest_cookie.contains("HttpOnly"));
+    assert!(manifest_cookie.contains("SameSite=Lax"));
+    let with_code = call(
+        &app,
+        req(
+            "GET",
+            format!("/api/setup/github/callback?code=abc123&state={nonce}"),
+            None,
+            None,
+        ),
     )
     .await;
     assert_eq!(with_code.status, StatusCode::OK, "{}", with_code.body);
@@ -567,6 +594,7 @@ async fn public_endpoints_setup_status_and_github_manifest() {
         "{}",
         with_code.body
     );
+    assert!(with_code.body.contains(nonce));
 }
 
 #[tokio::test]
@@ -2199,6 +2227,63 @@ async fn webhook_endpoints_signature_validation() {
         "{}",
         bad_delivery.body
     );
+}
+
+#[tokio::test]
+async fn webhook_acknowledges_review_only_after_atomic_enqueue() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = test_pool().await;
+    let repo = seed_repo(&pool).await;
+    db::repos::update_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id, "", true, None)
+        .await
+        .unwrap();
+    let app = app(pool.clone()).await;
+    let delivery = uuid::Uuid::new_v4().to_string();
+    let request = |sha: &str| {
+        let body = serde_json::json!({
+            "action": "opened",
+            "repository": {"id": repo.github_id, "full_name": repo.full_name},
+            "installation": {"id": repo.installation_id},
+            "pull_request": {"number": 91, "head": {"sha": sha}},
+        })
+        .to_string();
+        let mut request = webhook_request(&body, "pull_request", &sign(&body));
+        request
+            .headers_mut()
+            .insert("x-github-delivery", delivery.parse().unwrap());
+        request
+    };
+    let first = call(&app, request("first-head")).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    let job_id = serde_json::from_str::<serde_json::Value>(&first.body).unwrap()["job_id"]
+        .as_i64()
+        .unwrap();
+    let (recorded, head): (bool, String) = sqlx::query_as(
+        "SELECT EXISTS (SELECT FROM webhook_deliveries WHERE delivery_id = $1), head_sha
+         FROM review_jobs WHERE id = $2",
+    )
+    .bind(&delivery)
+    .bind(job_id)
+    .fetch_one(pool.as_pg())
+    .await
+    .unwrap();
+    assert!(recorded);
+    assert_eq!(head, "first-head");
+    let repeat = call(&app, request("different-head")).await;
+    assert_eq!(repeat.status, StatusCode::OK, "{}", repeat.body);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&repeat.body).unwrap()["duplicate"],
+        true
+    );
+    let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_jobs WHERE repo = $1")
+        .bind(&repo.full_name)
+        .fetch_one(pool.as_pg())
+        .await
+        .unwrap();
+    assert_eq!(jobs, 1);
+    db::repos::delete_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
+        .await
+        .unwrap();
 }
 
 #[test]

@@ -153,6 +153,13 @@ Exit evidence: clean volume starts; restart resumes; invalid production configur
 
 ### M2-02 — GitHub installation ownership (P0)
 
+Status: installation ownership is enforced during sync and bot token issuance. Signed webhook
+events record suspension and removal and deactivate repositories detached from an installation.
+The repository dashboard distinguishes GitHub suspension or removal from a local pause.
+The manifest registration callback uses single-use browser-bound state, and the wizard accepts a
+GitHub organization. Post-install callback binding, complete rename/transfer handling, and live
+onboarding remain open.
+
 Dependencies: M1-02, M2-01
 
 - Model installation identity, permissions, organization ownership and lifecycle.
@@ -193,6 +200,10 @@ first deterministic review needs no environment edit or operator database action
 Goal: produce complete, explainable and failure-isolated review results.
 
 ### M3-01 — Review plan and state machine (P0)
+
+Status: accepted pull-request webhooks record delivery and enqueue in one PostgreSQL statement
+before acknowledgment. The persisted review plan, supersession, fairness, and publication
+reconciliation remain open.
 
 Dependencies: M0-02, M1-01, M2-03
 

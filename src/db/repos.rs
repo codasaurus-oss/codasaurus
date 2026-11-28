@@ -5,7 +5,10 @@ pub async fn list_repos(pool: &DbPool, organization_id: &str) -> Result<Vec<Repo
     db_fetch_all!(
         pool,
         Repo,
-        "SELECT * FROM repos WHERE organization_id = ?::text::uuid ORDER BY full_name",
+        "SELECT r.*, i.status AS installation_status FROM repos r
+         LEFT JOIN github_installations i ON i.id = r.installation_id
+             AND i.organization_id = r.organization_id
+         WHERE r.organization_id = ?::text::uuid ORDER BY r.full_name",
         organization_id
     )
 }
@@ -18,7 +21,10 @@ pub(crate) async fn get_organization_repo(
     db_fetch_optional!(
         pool,
         Repo,
-        "SELECT * FROM repos WHERE organization_id = ?::text::uuid AND id = ?",
+        "SELECT r.*, i.status AS installation_status FROM repos r
+         LEFT JOIN github_installations i ON i.id = r.installation_id
+             AND i.organization_id = r.organization_id
+         WHERE r.organization_id = ?::text::uuid AND r.id = ?",
         organization_id,
         id
     )

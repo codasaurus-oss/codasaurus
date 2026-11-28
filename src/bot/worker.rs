@@ -241,6 +241,20 @@ async fn process_queued_review(
     };
 
     let result = timeout(Duration::from_secs(timeout_secs), async {
+        let inst_id = match inst_id {
+            Some(id) if id > 0 => Some(id),
+            _ => match pool {
+                Some(pool) => crate::db::db_scalar_optional!(
+                    pool,
+                    i64,
+                    "SELECT installation_id FROM repos
+                     WHERE organization_id = ?::text::uuid AND full_name = ? AND installation_id > 0",
+                    crate::db::DEFAULT_ORGANIZATION_ID,
+                    repo
+                )?,
+                None => None,
+            },
+        };
         let token = get_installation_token(cfg, inst_id).await?;
         let pr_data = fetch_pull_request(&token, repo, pr_number).await?;
         let wrapped = WebhookPayload::for_pull_request(Some(pr_data));
@@ -309,58 +323,6 @@ async fn process_queued_review(
     }
     drop(_guard);
     prune_pr_lock(repo, pr_number, lock).await;
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_webhook_review_inline(
-    cfg: BotConfig,
-    repo_full_name: String,
-    pr_number: i64,
-    pr: Option<serde_json::Value>,
-    inst_id: Option<i64>,
-    _action: String,
-    head_sha: String,
-    timeout_secs: u64,
-) {
-    let Ok(_permit) = REVIEW_PERMITS.acquire().await else {
-        tracing::error!("review semaphore closed");
-        return;
-    };
-    let lock = pr_lock(&repo_full_name, pr_number).await;
-    let _guard = lock.lock().await;
-    let started = std::time::Instant::now();
-    let opts = ReviewOptions {
-        auto_describe: false,
-        auto_review_diff: true,
-        force_draft: false,
-        force_rereview: false,
-    };
-    let repo_for_claim = repo_full_name.clone();
-    let sha_for_claim = head_sha.clone();
-    match timeout(Duration::from_secs(timeout_secs), async move {
-        let token = get_installation_token(&cfg, inst_id).await?;
-        let wrapped = WebhookPayload::for_pull_request(pr);
-        review_pr_with_options(&token, &repo_full_name, &wrapped, opts).await
-    })
-    .await
-    {
-        Ok(Ok(())) => {
-            crate::metrics::record_review_ok(started);
-            tracing::info!("review completed");
-        }
-        Ok(Err(e)) => {
-            crate::metrics::record_review_failed();
-            tracing::error!(error = %e, "review failed");
-            release_claim_best_effort(&repo_for_claim, pr_number, &sha_for_claim).await;
-        }
-        Err(_) => {
-            crate::metrics::record_review_timeout();
-            tracing::error!("review timed out");
-            release_claim_best_effort(&repo_for_claim, pr_number, &sha_for_claim).await;
-        }
-    }
-    drop(_guard);
-    prune_pr_lock(&repo_for_claim, pr_number, lock).await;
 }
 
 pub(crate) async fn release_claim_best_effort(repo: &str, pr_number: i64, head_sha: &str) {

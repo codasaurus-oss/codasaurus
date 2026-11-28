@@ -48,7 +48,14 @@ pub(crate) async fn sync_repos(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    super::rbac::require_maintainer(&state, &headers).await?;
+    let access =
+        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Maintainer)
+            .await?;
+    if access.organization_id != db::DEFAULT_ORGANIZATION_ID {
+        return Err(ApiError::forbidden(
+            "Connect an installation for this organization first",
+        ));
+    }
     let (app_id, private_key) = super::github_app_credentials(&state.pool)
         .await
         .ok_or_else(|| ApiError::bad_request("No GitHub App configured"))?;
@@ -77,6 +84,9 @@ pub(crate) async fn sync_repos(
         let Some(inst_id) = inst["id"].as_i64() else {
             continue;
         };
+        if !db::installations::claim_default(&state.pool, inst_id).await? {
+            continue;
+        }
         total += sync_installation_repos(&state, client, &jwt_headers, inst_id).await?;
     }
 

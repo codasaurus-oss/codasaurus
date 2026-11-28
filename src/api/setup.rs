@@ -29,6 +29,16 @@ async fn require_setup_open_or_admin(
     Ok(())
 }
 
+async fn require_setup_open_or_operator(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), ApiError> {
+    if db::users::owner_exists(&state.pool).await? {
+        super::rbac::require_instance_operator(state, headers).await?;
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 pub struct DatabaseBody {
     pub provider: String, // "postgres"
@@ -270,16 +280,71 @@ pub struct GithubBody {
 #[derive(Deserialize)]
 pub struct GithubCallbackBody {
     pub code: String,
+    pub state: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct GithubCallbackQuery {
     pub code: Option<String>,
+    pub state: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct ManifestPageQuery {
     pub org: Option<String>,
+}
+
+const GITHUB_MANIFEST_COOKIE: &str = "codasaurus_github_manifest";
+const GITHUB_MANIFEST_TTL_SECS: u64 = 3600;
+
+fn github_manifest_cookie(headers: &axum::http::HeaderMap) -> Option<uuid::Uuid> {
+    headers
+        .get(axum::http::header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .find_map(|pair| {
+            let (name, value) = pair.trim().split_once('=')?;
+            (name == GITHUB_MANIFEST_COOKIE)
+                .then(|| uuid::Uuid::parse_str(value).ok())
+                .flatten()
+        })
+}
+
+fn github_manifest_state_key(state: uuid::Uuid, browser: uuid::Uuid) -> String {
+    format!("github:manifest:{}:{}", state.simple(), browser.simple())
+}
+
+async fn consume_github_manifest_state(
+    redis: &crate::redis::StateStore,
+    flow: Option<&str>,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), ApiError> {
+    let flow = flow.and_then(|value| uuid::Uuid::parse_str(value).ok());
+    let (Some(flow), Some(browser)) = (flow, github_manifest_cookie(headers)) else {
+        return Err(ApiError::bad_request(
+            "Invalid or expired GitHub setup state",
+        ));
+    };
+    if redis
+        .getdel(&github_manifest_state_key(flow, browser))
+        .await
+        .map_err(ApiError::internal_error)?
+        .is_none()
+    {
+        return Err(ApiError::bad_request(
+            "Invalid or expired GitHub setup state",
+        ));
+    }
+    Ok(())
+}
+
+fn valid_github_manifest_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 512
+        && code
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.~/=+".contains(&c))
 }
 
 /// GitHub org login: alphanumeric or hyphens, no leading/trailing hyphen, <= 39 chars.
@@ -1054,6 +1119,26 @@ pub(crate) async fn github_manifest_page(
 
     let public_url = resolve_public_url(&state, &headers).await;
     let manifest = build_manifest(&public_url);
+    let browser = github_manifest_cookie(&headers).unwrap_or_else(uuid::Uuid::new_v4);
+    let flow = uuid::Uuid::new_v4();
+    state
+        .redis
+        .set_ex(
+            &github_manifest_state_key(flow, browser),
+            "pending",
+            Duration::from_secs(GITHUB_MANIFEST_TTL_SECS),
+        )
+        .await
+        .map_err(ApiError::internal_error)?;
+    let secure = if super::auth::cookie_should_be_secure() {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "{GITHUB_MANIFEST_COOKIE}={}; HttpOnly; SameSite=Lax; Path=/api/setup/github; Max-Age={GITHUB_MANIFEST_TTL_SECS}{secure}",
+        browser.simple()
+    );
 
     // A private app can only be installed on the account that owns it, so an
     // org install needs the org-scoped creation endpoint.
@@ -1063,6 +1148,7 @@ pub(crate) async fn github_manifest_page(
         }
         _ => "https://github.com/settings/apps/new".to_string(),
     };
+    let action_url = format!("{action_url}?state={}", flow.simple());
 
     let manifest_json = serde_json::to_string(&manifest)
         .map_err(|e| ApiError::internal_error(format!("Failed to serialize manifest: {e}")))?;
@@ -1107,12 +1193,14 @@ pub(crate) async fn github_manifest_page(
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
             // The page auto-submits inline; the global `script-src 'self'` would block it.
             (
                 header::CONTENT_SECURITY_POLICY,
                 "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action https://github.com",
             ),
         ],
+        [(header::SET_COOKIE, cookie)],
         Html(html),
     ))
 }
@@ -1134,7 +1222,7 @@ pub(crate) async fn setup_github(
     headers: axum::http::HeaderMap,
     Json(body): Json<GithubBody>,
 ) -> Result<Json<SetupResponse>, ApiError> {
-    require_setup_open_or_admin(&state, &headers).await?;
+    require_setup_open_or_operator(&state, &headers).await?;
 
     // Validate credentials by generating an RS256 JWT and hitting the GitHub API
     let token = github_jwt::create_app_jwt(&body.app_id, &body.private_key)
@@ -1258,14 +1346,20 @@ pub(crate) async fn github_callback_page(
 
     // Reject anything that isn't a safe OAuth code charset to prevent XSS when
     // embedding into the HTML/JS bootstrap page.
-    if !code
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '/' | '=' | '+'))
-        || code.len() > 512
-    {
+    if !valid_github_manifest_code(&code) {
         return error_page("Invalid authorization code.");
     }
+    let Some(flow) = params
+        .state
+        .as_deref()
+        .and_then(|value| uuid::Uuid::parse_str(value).ok())
+    else {
+        return error_page(
+            "Missing or invalid GitHub setup state. Restart GitHub App registration.",
+        );
+    };
 
+    let flow = flow.simple();
     // Pass code via JSON serialization so it cannot break out of a JS string.
     let code_json = serde_json::to_string(&code).unwrap_or_else(|_| "\"\"".into());
 
@@ -1304,7 +1398,7 @@ pub(crate) async fn github_callback_page(
         const r = await fetch('/api/setup/github/callback', {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify({{"code": code}})
+          body: JSON.stringify({{"code": code, "state": "{flow}"}})
         }});
         const data = await r.json();
         if (!r.ok) throw new Error(data.error || 'Request failed');
@@ -1352,8 +1446,8 @@ pub(crate) async fn github_callback_page(
     )
 }
 
-fn github_conversion_error(status: reqwest::StatusCode, upstream_body: &str) -> ApiError {
-    tracing::error!("GitHub manifest conversion failed (HTTP {status}): {upstream_body}");
+fn github_conversion_error(status: reqwest::StatusCode) -> ApiError {
+    tracing::warn!(%status, "GitHub manifest conversion failed");
     ApiError::bad_request(format!("GitHub manifest conversion failed (HTTP {status})"))
 }
 
@@ -1371,24 +1465,30 @@ pub(crate) async fn github_callback(
     headers: axum::http::HeaderMap,
     Json(body): Json<GithubCallbackBody>,
 ) -> Result<Json<GithubCallbackResponse>, ApiError> {
-    require_setup_open_or_admin(&state, &headers).await?;
+    require_setup_open_or_operator(&state, &headers).await?;
 
+    if !valid_github_manifest_code(&body.code) {
+        return Err(ApiError::bad_request("Invalid GitHub authorization code"));
+    }
+    consume_github_manifest_state(&state.redis, body.state.as_deref(), &headers).await?;
     let client = http_client(30)?;
 
+    let mut endpoint = url::Url::parse("https://api.github.com/app-manifests")
+        .map_err(ApiError::internal_error)?;
+    endpoint
+        .path_segments_mut()
+        .map_err(|_| ApiError::internal("Invalid GitHub manifest API endpoint"))?
+        .push(&body.code)
+        .push("conversions");
     let resp = client
-        .post(format!(
-            "https://api.github.com/app-manifests/{}/conversions",
-            body.code
-        ))
+        .post(endpoint)
         .header("User-Agent", "codasaurus")
         .send()
         .await
         .map_err(|e| ApiError::bad_request(format!("GitHub API request failed: {e}")))?;
 
     if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_else(|_| "unknown error".into());
-        return Err(github_conversion_error(status, &text));
+        return Err(github_conversion_error(resp.status()));
     }
 
     let data: serde_json::Value = resp
@@ -1626,19 +1726,44 @@ mod tests {
         assert_eq!(llm_saved_message(None), None);
     }
 
-    #[test]
-    fn github_conversion_error_body_omits_upstream_text() {
-        let err =
-            github_conversion_error(reqwest::StatusCode::BAD_REQUEST, "upstream-secret-token");
-        let text = format!("{err:?}");
-        assert!(
-            !text.contains("upstream-secret-token"),
-            "error leaked upstream text: {text}"
+    #[tokio::test]
+    async fn github_manifest_state_is_bound_to_the_browser_and_consumed_once() {
+        let redis_url =
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
+        let redis = crate::redis::StateStore::connect(&redis_url).await.unwrap();
+        let flow = uuid::Uuid::new_v4();
+        let browser = uuid::Uuid::new_v4();
+        redis
+            .set_ex(
+                &github_manifest_state_key(flow, browser),
+                "pending",
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+        let flow = flow.simple().to_string();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            format!("{GITHUB_MANIFEST_COOKIE}={}", uuid::Uuid::new_v4())
+                .parse()
+                .unwrap(),
         );
-        assert!(
-            text.contains("GitHub manifest conversion failed"),
-            "unexpected error: {text}"
+        assert!(consume_github_manifest_state(&redis, Some(&flow), &headers)
+            .await
+            .is_err());
+        headers.insert(
+            axum::http::header::COOKIE,
+            format!("{GITHUB_MANIFEST_COOKIE}={browser}")
+                .parse()
+                .unwrap(),
         );
+        assert!(consume_github_manifest_state(&redis, Some(&flow), &headers)
+            .await
+            .is_ok());
+        assert!(consume_github_manifest_state(&redis, Some(&flow), &headers)
+            .await
+            .is_err());
     }
 
     #[test]

@@ -370,6 +370,13 @@ async fn bulk_installation_upsert_activates_new_repos() {
     let pool = db::create_pool(&pg_url()).await.expect("pool");
     let suffix = uuid::Uuid::new_v4().simple();
     let full_name = format!("acme/installed-{suffix}");
+    let installation_id = (uuid::Uuid::new_v4().as_u128() & i64::MAX as u128) as i64;
+    assert!(db::installations::claim_default(&pool, installation_id)
+        .await
+        .unwrap());
+    assert!(db::installations::claim_default(&pool, installation_id)
+        .await
+        .unwrap());
     let affected = db::repos::upsert_repos_from_installation(
         &pool,
         &[db::models::RepoCreate {
@@ -378,7 +385,7 @@ async fn bulk_installation_upsert_activates_new_repos() {
             owner: "acme".into(),
             name: format!("installed-{suffix}"),
             default_branch: Some("main".into()),
-            installation_id: 7,
+            installation_id,
             private: false,
         }],
     )
@@ -391,9 +398,70 @@ async fn bulk_installation_upsert_activates_new_repos() {
         .expect("lookup repo")
         .expect("repo");
     assert!(repo.active);
+    assert_eq!(
+        db::installations::deactivate_default_repositories(&pool, installation_id, &[])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db::installations::deactivate_default_repositories(
+            &pool,
+            installation_id,
+            &[repo.github_id.unwrap()],
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert!(
+        !db::repos::get_repo(&pool, repo.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .active
+    );
     db::repos::delete_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
         .await
         .expect("cleanup");
+}
+
+#[tokio::test]
+async fn installation_claim_cannot_replace_the_existing_organization() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = db::create_pool(&pg_url()).await.expect("pool");
+    let installation_id = (uuid::Uuid::new_v4().as_u128() & i64::MAX as u128) as i64;
+    let other: String = sqlx::query_scalar(
+        "INSERT INTO organizations (slug, name) VALUES ($1, 'Installation fixture') RETURNING id::text",
+    )
+    .bind(format!("installation-{installation_id}"))
+    .fetch_one(pool.as_pg())
+    .await.unwrap();
+    sqlx::query(
+        "INSERT INTO github_installations (id, organization_id) VALUES ($1, $2::text::uuid)",
+    )
+    .bind(installation_id)
+    .bind(&other)
+    .execute(pool.as_pg())
+    .await
+    .unwrap();
+
+    assert!(!db::installations::claim_default(&pool, installation_id)
+        .await
+        .unwrap());
+    let owner: String =
+        sqlx::query_scalar("SELECT organization_id::text FROM github_installations WHERE id = $1")
+            .bind(installation_id)
+            .fetch_one(pool.as_pg())
+            .await
+            .unwrap();
+    assert_eq!(owner, other);
+    assert_eq!(
+        db::installations::deactivate_default_repositories(&pool, installation_id, &[1])
+            .await
+            .unwrap(),
+        0
+    );
 }
 
 #[tokio::test]

@@ -28,40 +28,15 @@ pub async fn get_installation_token(
         .map_err(|e| anyhow::anyhow!("Failed to build GitHub API client: {e}"))?;
     let jwt_auth = format!("Bearer {jwt}");
 
-    let inst_id = if let Some(iid) = installation_id {
-        iid
-    } else {
-        let installations: Vec<serde_json::Value> = retry_async(
-            &RetryConfig::api_default(),
-            "get_github_installations",
-            &is_reqwest_error_retryable,
-            || async {
-                let c = &client;
-                let a = &jwt_auth;
-                c.get("https://api.github.com/app/installations")
-                    .header("Authorization", a)
-                    .header("Accept", "application/vnd.github+json")
-                    .header(
-                        "User-Agent",
-                        concat!("codasaurus/", env!("CARGO_PKG_VERSION")),
-                    )
-                    .send()
-                    .await
-                    .context("Failed to get installations")?
-                    .error_for_status()?
-                    .json()
-                    .await
-                    .map_err(Into::into)
-            },
-        )
-        .await?;
-        installations
-            .first()
-            .context("No installations found — install the app on a repo first")?
-            .get("id")
-            .and_then(|v| v.as_i64())
-            .context("Invalid installation ID")?
-    };
+    let inst_id = installation_id
+        .filter(|id| *id > 0)
+        .context("Repository has no GitHub App installation")?;
+
+    if let Some(pool) = super::bot_db_pool() {
+        if !crate::db::installations::claim_default(pool, inst_id).await? {
+            anyhow::bail!("GitHub installation is unavailable to this organization");
+        }
+    }
 
     let resp: serde_json::Value = retry_async(
         &RetryConfig::api_default(),

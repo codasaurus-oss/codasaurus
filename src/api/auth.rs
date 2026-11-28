@@ -102,7 +102,7 @@ pub(crate) fn extract_token(headers: &axum::http::HeaderMap) -> Option<String> {
 /// whenever `PUBLIC_URL` isn't `https://` (plain `http://` can't store a
 /// `Secure` cookie at all — the browser silently drops it, so anything short
 /// of explicitly opting into HTTPS would just log everyone out after login).
-fn cookie_should_be_secure() -> bool {
+pub(crate) fn cookie_should_be_secure() -> bool {
     if std::env::var("CODASAURUS_SECURE_COOKIES")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
