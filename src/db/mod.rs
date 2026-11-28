@@ -15,6 +15,7 @@ pub mod mcp_oauth;
 pub mod migrations;
 pub mod models;
 pub mod repos;
+pub(crate) mod review_defaults;
 pub mod reviews;
 pub mod sessions;
 pub mod users;

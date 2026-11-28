@@ -188,22 +188,28 @@ impl From<QualityGateConfig> for QualityGate {
     }
 }
 
+#[derive(Deserialize, Default)]
+pub(crate) struct GateOverrides {
+    name: Option<String>,
+    pub(crate) block_on_fail: Option<bool>,
+    pub(crate) conditions: Option<Vec<crate::config::QualityGateCondition>>,
+}
+
 pub(crate) fn resolve_repository_gate(
     defaults: &QualityGateConfig,
-    repo_config_json: Option<&str>,
+    overrides: &GateOverrides,
 ) -> QualityGateConfig {
-    let override_value = repo_config_json
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-        .and_then(|mut value| value.get_mut("quality_gate").map(serde_json::Value::take));
-    let Some(mut value) = override_value else {
-        return defaults.clone();
-    };
-    if let Some(fields) = value.as_object_mut() {
-        fields
-            .entry("block_on_fail")
-            .or_insert(serde_json::Value::Bool(defaults.block_on_fail));
+    QualityGateConfig {
+        name: overrides
+            .name
+            .clone()
+            .unwrap_or_else(|| defaults.name.clone()),
+        block_on_fail: overrides.block_on_fail.unwrap_or(defaults.block_on_fail),
+        conditions: overrides
+            .conditions
+            .clone()
+            .unwrap_or_else(|| defaults.conditions.clone()),
     }
-    serde_json::from_value(value).unwrap_or_else(|_| defaults.clone())
 }
 
 #[cfg(test)]
@@ -306,16 +312,25 @@ mod tests {
             block_on_fail: false,
             ..QualityGateConfig::default()
         };
-        let inherited =
-            resolve_repository_gate(&defaults, Some(r#"{"quality_gate":{"conditions":[]}}"#));
+        let inherited = resolve_repository_gate(
+            &defaults,
+            &GateOverrides {
+                conditions: Some(Vec::new()),
+                ..GateOverrides::default()
+            },
+        );
         assert!(!inherited.block_on_fail);
         assert!(inherited.conditions.is_empty());
 
         let enforced = resolve_repository_gate(
             &defaults,
-            Some(r#"{"quality_gate":{"block_on_fail":true}}"#),
+            &GateOverrides {
+                block_on_fail: Some(true),
+                ..GateOverrides::default()
+            },
         );
         assert!(enforced.block_on_fail);
+        assert_eq!(enforced.conditions.len(), defaults.conditions.len());
     }
 
     #[test]

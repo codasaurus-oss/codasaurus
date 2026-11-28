@@ -64,10 +64,7 @@ pub async fn review_pr_with_options(
 
     // Honor dashboard active toggle (single fetch; reused for config overlay below).
     let db_repo = if let Some(pool) = pool {
-        crate::db::repos::get_repo_by_full_name(pool, repo_name)
-            .await
-            .ok()
-            .flatten()
+        crate::db::repos::get_repo_by_full_name(pool, repo_name).await?
     } else {
         None
     };
@@ -77,6 +74,12 @@ pub async fn review_pr_with_options(
             return Ok(());
         }
     }
+
+    let effective =
+        super::effective_policy::EffectiveReviewPolicy::load(pool, db_repo.as_ref(), options)
+            .await?;
+    let policy_snapshot = effective.snapshot();
+    let options = &effective.options;
 
     let state = pool.map(ReviewState::from_pool);
 
@@ -124,145 +127,29 @@ pub async fn review_pr_with_options(
         }
     }
 
-    let mut config = crate::config::Config::load_for_bot(pool).await;
-    let mut repo_llm_enabled = true;
-    let mut repo_flags = crate::config::RepoBotFlags::default();
-    let mut repo_config_json: Option<String> = None;
-    if let Some(ref repo) = db_repo {
-        if let Some(ref cfg_json) = repo.config_json {
-            repo_config_json = Some(cfg_json.clone());
-            repo_flags = config.overlay_repo_config_json(cfg_json);
-            repo_llm_enabled = repo_flags.llm_enabled;
-        }
-    }
-    let settings = if let Some(pool) = pool {
-        crate::db::config::get_configs(
-            pool,
-            &[
-                "auto_labels_enabled",
-                "auto_approve",
-                "pr_title_fix",
-                "llm_provider",
-                "offline_mode",
-            ],
-        )
-        .await
-        .unwrap_or_default()
-    } else {
-        std::collections::HashMap::new()
-    };
-    if settings.get("auto_labels_enabled").is_some_and(|value| {
-        matches!(
-            value.to_ascii_lowercase().as_str(),
-            "false" | "0" | "no" | "off"
-        )
-    }) {
-        repo_flags.auto_labels = false;
-    }
-    // Global Settings toggle for auto-approve (repo config_json wins when true).
-    if !repo_flags.auto_approve
-        && settings
-            .get("auto_approve")
-            .is_some_and(|value| crate::util::flag_truthy(value))
-    {
-        repo_flags.auto_approve = true;
-    }
-    let repo_had_title_key = repo_config_json
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-        .is_some_and(|value| value.get("pr_title_fix").is_some());
-    repo_flags.pr_title_fix = crate::bot::title_fix::resolve_mode(
-        repo_flags.pr_title_fix,
-        settings.get("pr_title_fix").map(String::as_str),
-        repo_had_title_key,
-    );
-    let mut options = options;
-    if !repo_flags.auto_describe {
-        options.auto_describe = false;
-    }
-    if !repo_flags.auto_review_diff {
-        options.auto_review_diff = false;
-    }
+    let options = effective.options;
+    let repo_flags = effective.flags;
+    let repo_llm_enabled = effective.llm_enabled;
+    let offline_mode = effective.offline;
+    let strictness = effective.strictness;
+    let policy_pack = effective.pack;
+    let mut config = effective.config;
+    let gate = effective.gate;
+    let block_on_gate_failure = effective.block_on_gate_failure;
 
-    // Offline / air-gap: fail closed. Never call LLM; skip registry prefetch.
-    if settings
-        .get("llm_provider")
-        .is_some_and(|provider| provider.eq_ignore_ascii_case("disabled"))
-    {
-        repo_llm_enabled = false;
-    }
-    let offline_mode = crate::bot::offline::offline_mode_from_env_and_db(
-        settings.get("offline_mode").map(String::as_str),
-    );
+    crate::registry::init_cache_from_config(&config);
+    crate::registry::set_offline_mode(offline_mode);
     if offline_mode {
-        repo_llm_enabled = false;
-        options.auto_review_diff = false;
         tracing::info!(
             repo = repo_name,
             "offline_mode enabled: LLM disabled, registry cache-only"
         );
     }
-    crate::registry::set_offline_mode(offline_mode);
-
-    let mut policy_pack = crate::bot::policy::PolicyPack::load(
-        pool,
-        repo_config_json.as_deref(),
-        config.pre_merge.max_blocking,
-        config.pre_merge.max_warnings,
-    )
-    .await;
-    let strictness = {
-        let from_repo = policy_pack.review_strictness.as_deref();
-        if let Some(s) = from_repo {
-            crate::bot::strictness::ReviewStrictness::parse(s)
-        } else {
-            crate::bot::strictness::load(
-                pool,
-                config.behavior.strict,
-                config.behavior.review_strictness.as_deref(),
-            )
-            .await
-        }
-    };
-    strictness.apply_to_pack(&mut policy_pack);
     tracing::info!(strictness = %strictness.as_str(), "review strictness applied");
     let policy = crate::config::BotPolicy {
         min_severity: policy_pack.min_severity.clone(),
     };
     let runtime = crate::bot_runtime::BotRuntimeConfig::default();
-
-    let gate_config =
-        crate::gates::resolve_repository_gate(&config.quality_gate, repo_config_json.as_deref());
-    let block_on_gate_failure = gate_config.block_on_fail;
-    let gate = crate::gates::QualityGate::from(gate_config);
-    let checks = serde_json::json!(&config.checks);
-    let check_toggles: std::collections::BTreeMap<_, _> = checks
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(key, value)| value.as_bool().map(|enabled| (key, enabled)))
-        .collect();
-    let policy_snapshot = serde_json::json!({
-        "version": 1,
-        "checks": check_toggles,
-        "quality_gate": {
-            "conditions": gate.conditions,
-            "block_on_fail": block_on_gate_failure,
-        },
-        "strictness": strictness.as_str(),
-        "severity_floor": policy_pack.min_severity,
-        "max_blocking": policy_pack.max_blocking,
-        "max_warnings": policy_pack.max_warnings,
-        "create_check_run": policy_pack.create_check_run,
-        "request_reviewers": policy_pack.request_reviewers,
-        "auto_labels": repo_flags.auto_labels,
-        "auto_approve": repo_flags.auto_approve,
-        "pr_title_fix": repo_flags.pr_title_fix.as_str(),
-        "auto_describe": options.auto_describe,
-        "auto_review_diff": options.auto_review_diff,
-        "llm_enabled": repo_llm_enabled,
-        "offline": offline_mode,
-    });
 
     // Keep local FS guidelines off; remote guidelines applied after Contents API fetch.
     let want_guidelines = config.checks.guidelines;

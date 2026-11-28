@@ -595,23 +595,6 @@ fn apply_enabled_flag(checks: &mut CheckConfig, key: &str, value: &str) {
     }
 }
 
-fn apply_behavior_flag(behavior: &mut BehaviorConfig, key: &str, value: &str) {
-    match key {
-        "review_strictness" => {
-            let v = value.trim();
-            if !v.is_empty() {
-                behavior.review_strictness = Some(v.to_string());
-            }
-        }
-        "default_severity" => {
-            // Stored for bot policy / PolicyPack — not a BehaviorConfig field.
-            let _ = value;
-            let _ = behavior;
-        }
-        _ => {}
-    }
-}
-
 /// Bot policy knobs loaded from DB alongside checks.
 #[derive(Debug, Clone, Default)]
 pub struct BotPolicy {
@@ -679,30 +662,37 @@ impl Default for RepoBotFlags {
 impl Config {
     /// Load file/env config, then overlay dashboard DB detector toggles when a pool is available.
     pub async fn load_for_bot(pool: Option<&crate::db::DbPool>) -> Self {
-        let mut config = match load(None) {
+        let mut config = Self::load_deployment_defaults();
+        crate::registry::init_cache_from_config(&config);
+        if let Some(pool) = pool {
+            if let Ok(entries) = crate::db::config::get_all_config(pool).await {
+                config.apply_instance_settings(&entries);
+            }
+        }
+        config
+    }
+
+    pub(crate) fn load_deployment_defaults() -> Self {
+        match load_from_disk(None) {
             Ok(config) => config,
             Err(error) => {
                 tracing::warn!(error = %error, "failed to load config; using defaults");
                 Config::default()
             }
-        };
-        if let Some(pool) = pool {
-            if let Ok(entries) = crate::db::config::get_all_config(pool).await {
-                for entry in entries {
-                    apply_enabled_flag(&mut config.checks, &entry.key, &entry.value);
-                    apply_behavior_flag(&mut config.behavior, &entry.key, &entry.value);
-                    if entry.key == "exclude_patterns" && !entry.value.trim().is_empty() {
-                        for part in entry.value.split([',', '\n']) {
-                            let p = part.trim();
-                            if !p.is_empty() {
-                                config.checks.exclude_patterns.push(p.to_string());
-                            }
-                        }
+        }
+    }
+
+    pub(crate) fn apply_instance_settings(&mut self, entries: &[crate::db::models::AppConfig]) {
+        for entry in entries {
+            apply_enabled_flag(&mut self.checks, &entry.key, &entry.value);
+            if entry.key == "exclude_patterns" {
+                for pattern in entry.value.split([',', '\n']).map(str::trim) {
+                    if !pattern.is_empty() {
+                        self.checks.exclude_patterns.push(pattern.to_owned());
                     }
                 }
             }
         }
-        config
     }
 
     /// Overlay per-repo `config_json` from the dashboard.
@@ -711,10 +701,14 @@ impl Config {
     /// "allow_auto_fix": bool, "auto_approve": bool, "pr_title_fix": "off"|"suggest"|"auto",
     /// "exclude_patterns": ["vendor/"] }`.
     pub fn overlay_repo_config_json(&mut self, config_json: &str) -> RepoBotFlags {
-        let mut flags = RepoBotFlags::default();
         let Ok(value) = serde_json::from_str::<serde_json::Value>(config_json) else {
-            return flags;
+            return RepoBotFlags::default();
         };
+        self.overlay_repo_config(&value)
+    }
+
+    pub(crate) fn overlay_repo_config(&mut self, value: &serde_json::Value) -> RepoBotFlags {
+        let mut flags = RepoBotFlags::default();
         if let Some(detectors) = value.get("detectors").and_then(|d| d.as_object()) {
             for (key, raw) in detectors {
                 let enabled = match raw {
@@ -788,6 +782,12 @@ fn apply_detector_key(checks: &mut CheckConfig, key: &str, enabled: bool) {
 /// Pass `Some("/path/to/config.toml")` to load from an explicit path, or
 /// `None` to search for `.codasaurus.toml` in current/parent directories.
 pub fn load(path: Option<&str>) -> Result<Config> {
+    let config = load_from_disk(path)?;
+    crate::registry::init_cache_from_config(&config);
+    Ok(config)
+}
+
+fn load_from_disk(path: Option<&str>) -> Result<Config> {
     // Support CODASAURUS_CONFIG env var as override when no explicit path given
     let env_path = std::env::var("CODASAURUS_CONFIG").ok();
     let resolved = path.or(env_path.as_deref()).filter(|s| !s.is_empty());
@@ -811,8 +811,6 @@ pub fn load(path: Option<&str>) -> Result<Config> {
         }
         None => Config::default(),
     };
-
-    crate::registry::init_cache_from_config(&config);
 
     Ok(config)
 }

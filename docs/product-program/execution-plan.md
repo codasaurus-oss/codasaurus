@@ -176,7 +176,10 @@ Status: completed reviews record a versioned snapshot of review check toggles, g
 severity and limits, posting options, and inference enablement. Review details expose the revision
 and the snapshot through the API. The dashboard displays the revision. Older reviews have no
 revision. Re-reviewing the same commit updates its existing result and revision together.
-Organization defaults, inheritance metadata, and migration of the existing configuration are open.
+The repository detail API and dashboard preview use the worker's resolver and show the sources
+of review strictness, gate rules, and gate enforcement. Migration 0042 moves the existing
+review profile into versioned organization defaults. Policy for the remaining settings and
+migration of the raw repository configuration are open.
 
 Dependencies: M2-02
 

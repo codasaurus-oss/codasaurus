@@ -1122,6 +1122,87 @@ async fn auth_endpoints_invite_info_and_invalid_token() {
 }
 
 #[tokio::test]
+async fn organization_review_profile_round_trips_and_can_be_inherited() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = test_pool().await;
+    let (_, owner_token, _) = seed_user(&pool, "owner").await;
+    let (_, viewer_token, _) = seed_user(&pool, "viewer").await;
+    let repo = seed_repo(&pool).await;
+    let app = app(pool.clone()).await;
+
+    let get_settings = || req("GET", "/api/settings", Some(&owner_token), None);
+    let set_profile = |value: &str, token: &str| {
+        req(
+            "PUT",
+            "/api/settings/review_strictness",
+            Some(token),
+            Some(serde_json::json!({"value": value})),
+        )
+    };
+    let original = call(&app, get_settings()).await;
+    let original: serde_json::Value = serde_json::from_str(&original.body).unwrap();
+    let original = original["review_strictness"].as_str().unwrap_or("");
+    assert_eq!(
+        call(&app, set_profile("lenient", &viewer_token))
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&app, set_profile("lenient", &owner_token))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let stored = call(&app, get_settings()).await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    let stored: serde_json::Value = serde_json::from_str(&stored.body).unwrap();
+    assert_eq!(stored["review_strictness"], "lenient");
+    assert!(db::config::get_config(&pool, "review_strictness")
+        .await
+        .unwrap()
+        .is_none());
+
+    let preview = || {
+        req(
+            "GET",
+            format!("/api/repos/{}", repo.id),
+            Some(&viewer_token),
+            None,
+        )
+    };
+    let inherited = call(&app, preview()).await;
+    assert_eq!(inherited.status, StatusCode::OK, "{}", inherited.body);
+    let inherited: serde_json::Value = serde_json::from_str(&inherited.body).unwrap();
+    let policy = &inherited["effective_policy"];
+    assert_eq!(policy["policy"]["strictness"], "lenient");
+    assert_eq!(policy["sources"]["strictness"], "organization_defaults");
+    let revision = policy["organization_revision"].as_i64().unwrap();
+
+    assert_eq!(
+        call(&app, set_profile("", &owner_token)).await.status,
+        StatusCode::OK
+    );
+    let reset = call(&app, preview()).await;
+    let reset: serde_json::Value = serde_json::from_str(&reset.body).unwrap();
+    assert_eq!(
+        reset["effective_policy"]["sources"]["strictness"],
+        "deployment_defaults"
+    );
+    assert_eq!(
+        reset["effective_policy"]["organization_revision"],
+        revision + 1
+    );
+    assert_eq!(
+        call(&app, set_profile(original, &owner_token)).await.status,
+        StatusCode::OK
+    );
+    db::repos::delete_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn repo_endpoints_list_detail_update_sync_and_delete() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = test_pool().await;
@@ -1191,6 +1272,26 @@ async fn repo_endpoints_list_detail_update_sync_and_delete() {
     assert_eq!(
         updated.config_json.as_deref(),
         Some("{\"review_strictness\":\"strict\"}")
+    );
+    let preview = call(
+        &app,
+        req(
+            "GET",
+            format!("/api/repos/{}", repo.id),
+            Some(&viewer_token),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.body);
+    let preview: serde_json::Value = serde_json::from_str(&preview.body).unwrap();
+    let effective = &preview["effective_policy"];
+    assert_eq!(effective["policy"]["version"], 1);
+    assert_eq!(effective["policy"]["strictness"], "strict");
+    assert_eq!(effective["sources"]["strictness"], "repository");
+    assert_eq!(
+        effective["sources"]["quality_gate_conditions"],
+        "deployment_defaults"
     );
     let pause = call(
         &app,

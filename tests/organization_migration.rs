@@ -149,9 +149,12 @@ async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyho
         .await?;
     assert_eq!(roles, ["viewer"]);
 
+    sqlx::query("INSERT INTO app_config (key, value) VALUES ('review_strictness', 'quiet')")
+        .execute(&mut *tx)
+        .await?;
     for migration in FILE_MIGRATOR
         .iter()
-        .filter(|migration| (35..=41).contains(&migration.version))
+        .filter(|migration| (35..=42).contains(&migration.version))
     {
         sqlx::raw_sql(&migration.sql).execute(&mut *tx).await?;
     }
@@ -161,6 +164,17 @@ async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyho
     .fetch_one(&mut *tx)
     .await?;
     assert_eq!(history, (None, "preserve this finding".into()));
+    let defaults: (String, String, i64) = sqlx::query_as(
+        "SELECT organization_id::text, strictness, revision FROM organization_review_defaults",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(defaults, (BOOTSTRAP_ID.into(), "lenient".into(), 1));
+    let legacy_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM app_config WHERE key = 'review_strictness'")
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(legacy_count, 0);
 
     // Exercise the constraints that will remain after the legacy checks are lifted.
     sqlx::raw_sql(

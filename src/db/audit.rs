@@ -89,6 +89,26 @@ pub(crate) async fn log_review_result(pool: &DbPool, review_id: i64, event_type:
     }
 }
 
+pub(crate) async fn log_organization_setting(
+    pool: &DbPool,
+    organization_id: &str,
+    actor: &str,
+    key: &str,
+) {
+    if let Err(error) = sqlx::query(
+        "INSERT INTO audit_log (organization_id, event_type, actor, target_type)
+         VALUES ($1::text::uuid, 'settings.updated', $2, $3)",
+    )
+    .bind(organization_id)
+    .bind(actor)
+    .bind(key)
+    .execute(pool.as_pg())
+    .await
+    {
+        tracing::warn!(%error, "failed to write organization settings audit entry");
+    }
+}
+
 /// Drop audit rows older than the configured retention window.
 pub async fn prune_older_than_days(pool: &DbPool, days: i64) {
     let days = days.clamp(7, 730);

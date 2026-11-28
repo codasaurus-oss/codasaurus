@@ -66,6 +66,10 @@ A rerun of the same commit replaces its result and revision together.
 The repository update API applies only the fields included in a request. Pause and enable actions
 send only the new active state, so a settings edit made in another browser is preserved.
 
+Migration 0042 moves the saved review strictness to the default organization and removes the
+instance setting. Owners still use the Review strictness control in Settings. Clearing the
+organization default restores the deployment profile for repositories that inherit it.
+
 ## Deploy and verify
 
 Take a database snapshot before deploying. SQLx applies the migration in one transaction. The

@@ -106,26 +106,19 @@ impl ReviewStrictness {
     }
 }
 
-/// Load strictness from DB (`review_strictness`) with TOML `behavior.strict` fallback.
-pub async fn load(
-    pool: Option<&crate::db::DbPool>,
-    toml_strict: bool,
-    toml_strictness: Option<&str>,
-) -> ReviewStrictness {
-    if let Some(pool) = pool {
-        if let Ok(Some(v)) = crate::db::config::get_config(pool, "review_strictness").await {
-            return ReviewStrictness::parse(&v);
-        }
+/// Resolve deployment strictness when the instance and repository inherit it.
+pub(crate) fn deployment_default(config: &crate::config::BehaviorConfig) -> ReviewStrictness {
+    if let Some(value) = config
+        .review_strictness
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        ReviewStrictness::parse(value)
+    } else if config.strict {
+        ReviewStrictness::Strict
+    } else {
+        ReviewStrictness::Balanced
     }
-    if let Some(s) = toml_strictness {
-        if !s.trim().is_empty() {
-            return ReviewStrictness::parse(s);
-        }
-    }
-    if toml_strict {
-        return ReviewStrictness::Strict;
-    }
-    ReviewStrictness::Balanced
 }
 
 #[cfg(test)]

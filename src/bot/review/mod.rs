@@ -1,5 +1,6 @@
 //! PR review pipeline: GitHub fetch, detectors, comments, and persistence.
 
+pub(crate) mod effective_policy;
 mod findings;
 pub(crate) mod github;
 mod llm;

@@ -50,9 +50,9 @@ struct PolicyJson {
 
 impl PolicyPack {
     /// Load from dashboard DB keys + optional repo `config_json.policy`.
-    pub async fn load(
-        pool: Option<&crate::db::DbPool>,
-        repo_config_json: Option<&str>,
+    pub(crate) fn resolve(
+        settings: &std::collections::HashMap<&str, &str>,
+        repository: &serde_json::Value,
         pre_merge_max_blocking: usize,
         pre_merge_max_warnings: usize,
     ) -> Self {
@@ -62,80 +62,73 @@ impl PolicyPack {
             ..Self::default()
         };
 
-        if let Some(pool) = pool {
-            // One snapshot (cache-warmed) instead of six keyed round-trips.
-            if let Ok(entries) = crate::db::config::get_all_config(pool).await {
-                let map: std::collections::HashMap<&str, &str> = entries
-                    .iter()
-                    .map(|e| (e.key.as_str(), e.value.as_str()))
-                    .collect();
-                if let Some(v) = map.get("default_severity") {
-                    if matches!(*v, "blocking" | "warning" | "info") {
-                        pack.min_severity = (*v).to_string();
-                    }
-                }
-                if let Some(v) = map.get("max_warnings") {
-                    if let Ok(n) = v.parse() {
-                        pack.max_warnings = n;
-                    }
-                }
-                if let Some(v) = map.get("max_blocking") {
-                    if let Ok(n) = v.parse() {
-                        pack.max_blocking = n;
-                    }
-                }
-                if let Some(v) = map.get("forbidden_paths") {
-                    pack.forbidden_paths = parse_path_list(v);
-                }
-                if let Some(v) = map.get("request_reviewers") {
-                    pack.request_reviewers = parse_bool(v, true);
-                }
-                if let Some(v) = map.get("create_check_run") {
-                    pack.create_check_run = parse_bool(v, true);
-                }
+        if let Some(v) = settings.get("default_severity") {
+            if matches!(*v, "blocking" | "warning" | "info") {
+                pack.min_severity = (*v).to_string();
             }
-            // review_strictness is applied by the caller via strictness::apply_to_pack
+        }
+        if let Some(v) = settings.get("max_warnings") {
+            if let Ok(n) = v.parse() {
+                pack.max_warnings = n;
+            }
+        }
+        if let Some(v) = settings.get("max_blocking") {
+            if let Ok(n) = v.parse() {
+                pack.max_blocking = n;
+            }
+        }
+        if let Some(v) = settings.get("forbidden_paths") {
+            pack.forbidden_paths = parse_path_list(v);
+        }
+        if let Some(v) = settings.get("request_reviewers") {
+            pack.request_reviewers = parse_bool(v, true);
+        }
+        if let Some(v) = settings.get("create_check_run") {
+            pack.create_check_run = parse_bool(v, true);
         }
 
-        if let Some(raw) = repo_config_json {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
-                if let Some(p) = value.get("policy") {
-                    if let Ok(pj) = serde_json::from_value::<PolicyJson>(p.clone()) {
-                        if let Some(n) = pj.max_blocking {
-                            pack.max_blocking = n;
-                        }
-                        if let Some(n) = pj.max_warnings {
-                            pack.max_warnings = n;
-                        }
-                        if let Some(paths) = pj.forbidden_paths {
-                            pack.forbidden_paths = paths;
-                        }
-                        if let Some(b) = pj.request_reviewers {
-                            pack.request_reviewers = b;
-                        }
-                        if let Some(b) = pj.create_check_run {
-                            pack.create_check_run = b;
-                        }
-                        if let Some(s) = pj.min_severity {
-                            if matches!(s.as_str(), "blocking" | "warning" | "info") {
-                                pack.min_severity = s;
-                            }
-                        }
-                        if let Some(s) = pj.review_strictness {
-                            if !s.trim().is_empty() {
-                                pack.review_strictness = Some(s);
-                            }
-                        }
+        if let Some(p) = repository.get("policy") {
+            if let Ok(pj) = serde_json::from_value::<PolicyJson>(p.clone()) {
+                if let Some(n) = pj.max_blocking {
+                    pack.max_blocking = n;
+                }
+                if let Some(n) = pj.max_warnings {
+                    pack.max_warnings = n;
+                }
+                if let Some(paths) = pj.forbidden_paths {
+                    pack.forbidden_paths = paths;
+                }
+                if let Some(b) = pj.request_reviewers {
+                    pack.request_reviewers = b;
+                }
+                if let Some(b) = pj.create_check_run {
+                    pack.create_check_run = b;
+                }
+                if let Some(s) = pj.min_severity {
+                    if matches!(s.as_str(), "blocking" | "warning" | "info") {
+                        pack.min_severity = s;
                     }
                 }
-                // Flat keys also accepted on config_json for convenience.
-                if let Some(paths) = value.get("forbidden_paths").and_then(|v| v.as_array()) {
-                    pack.forbidden_paths = paths
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect();
+                if let Some(s) = pj.review_strictness {
+                    if !s.trim().is_empty() {
+                        pack.review_strictness = Some(s);
+                    }
                 }
             }
+        }
+        // Flat keys also accepted on config_json for convenience.
+        if let Some(paths) = repository.get("forbidden_paths").and_then(|v| v.as_array()) {
+            pack.forbidden_paths = paths
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+        }
+        if pack.review_strictness.is_none() {
+            pack.review_strictness = repository
+                .get("review_strictness")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned);
         }
 
         pack

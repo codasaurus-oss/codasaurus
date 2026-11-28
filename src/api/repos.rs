@@ -202,7 +202,15 @@ pub(crate) async fn get_repo(
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (_user, repo) = super::rbac::require_repo_read(&state, &headers, id).await?;
-    Ok(Json(json!(repo)))
+    let policy =
+        crate::bot::EffectiveReviewPolicy::load(Some(&state.pool), Some(&repo), Default::default())
+            .await?;
+    let mut payload = serde_json::to_value(repo).map_err(|error| {
+        tracing::error!(%error, "could not serialize repository");
+        ApiError::internal("Could not serialize repository")
+    })?;
+    payload["effective_policy"] = policy.preview();
+    Ok(Json(payload))
 }
 
 /// PUT /api/repos/:id

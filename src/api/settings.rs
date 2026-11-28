@@ -62,7 +62,6 @@ const ALLOWED_KEYS: &[&str] = &[
     "llm_daily_budget_usd",
     "public_url",
     "default_severity",
-    "review_strictness",
     "max_warnings",
     "max_blocking",
     "forbidden_paths",
@@ -147,7 +146,10 @@ pub(crate) async fn get_settings(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let actor = super::rbac::require_maintainer(&state, &headers).await?;
+    let access =
+        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Maintainer)
+            .await?;
+    let actor = access.user;
     let entries = db::config::get_all_config(&state.pool).await?;
 
     // Never expose connection strings or retired keys (still present on upgraded
@@ -158,6 +160,7 @@ pub(crate) async fn get_settings(
         "allow_local_llm",
         "openrouter_api_key",
         "oidc_allow_unverified_email",
+        "review_strictness",
     ];
 
     let mut map = serde_json::Map::new();
@@ -169,6 +172,12 @@ pub(crate) async fn get_settings(
         }
         let value = mask_if_sensitive(&entry.key, entry.value);
         map.insert(entry.key, json!(value));
+    }
+    if let Some(strictness) =
+        db::review_defaults::strictness_for_organization(&state.pool, &access.organization_id)
+            .await?
+    {
+        map.insert("review_strictness".into(), json!(strictness));
     }
 
     // Fill missing mirrors from process env so the form shows effective values.
@@ -322,6 +331,29 @@ pub(crate) async fn set_setting(
     Path(key): Path<String>,
     Json(body): Json<SetSettingBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if key == "review_strictness" {
+        let access =
+            super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Owner)
+                .await?;
+        validate_setting(&key, &body.value)?;
+        let value = body.value.trim().to_ascii_lowercase();
+        db::review_defaults::set_strictness(
+            &state.pool,
+            &access.organization_id,
+            (!value.is_empty()).then_some(value.as_str()),
+        )
+        .await?;
+        db::audit::log_organization_setting(
+            &state.pool,
+            &access.organization_id,
+            &access.user.email,
+            &key,
+        )
+        .await;
+        return Ok(Json(
+            json!({ "status": "ok", "key": key, "restart_required": false }),
+        ));
+    }
     if !ALLOWED_KEYS.contains(&key.as_str()) {
         super::rbac::require_owner(&state, &headers).await?;
         return Err(ApiError::bad_request(format!("Unknown setting: {key}")));
