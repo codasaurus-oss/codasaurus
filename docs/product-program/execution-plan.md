@@ -368,6 +368,10 @@ Goal: prove the product can be launched, operated, upgraded and supported.
 
 ### M6-01 — Reproducible packaging (P0)
 
+Status: Rust builds use the Swagger UI assets pinned in the Cargo lockfile. Release builds keep
+symbols on build-time libraries so macOS can load them. The image, air-gap, Helm, and restore
+acceptance checks remain open.
+
 Dependencies: stable process roles and configuration contract
 
 - Produce immutable minimal images, SBOMs, signatures/attestations and version metadata.
