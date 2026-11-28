@@ -141,6 +141,28 @@ fn annotation_level(severity: &str) -> &'static str {
     }
 }
 
+fn finding_annotations(findings: &[Finding]) -> Vec<serde_json::Value> {
+    findings
+        .iter()
+        .filter(|finding| finding.line > 0)
+        .take(MAX_ANNOTATIONS)
+        .map(|finding| {
+            let message: String = crate::bot::markdown::redact_secrets(&finding.message)
+                .chars()
+                .take(2000)
+                .collect();
+            serde_json::json!({
+                "path": finding.file,
+                "start_line": finding.line,
+                "end_line": finding.line,
+                "annotation_level": annotation_level(finding.severity),
+                "message": message,
+                "title": finding.detector,
+            })
+        })
+        .collect()
+}
+
 /// Create a completed Check Run with annotations mirroring findings.
 /// `summary_extra` is appended (e.g. dependency delta markdown); pass `""` if none.
 /// `gate` carries the quality-gate result and whether a failed gate blocks.
@@ -155,19 +177,6 @@ pub async fn create_findings_check_run(
 ) -> Result<()> {
     if head_sha.is_empty() {
         return Ok(());
-    }
-
-    let mut annotations = Vec::new();
-    for f in findings.iter().filter(|f| f.line > 0).take(MAX_ANNOTATIONS) {
-        let msg: String = f.message.chars().take(2000).collect();
-        annotations.push(serde_json::json!({
-            "path": f.file,
-            "start_line": f.line,
-            "end_line": f.line,
-            "annotation_level": annotation_level(f.severity),
-            "message": msg,
-            "title": f.detector,
-        }));
     }
 
     let blocking = findings.iter().filter(|f| f.severity == "blocking").count();
@@ -210,7 +219,7 @@ pub async fn create_findings_check_run(
     let output = serde_json::json!({
         "title": title,
         "summary": summary,
-        "annotations": annotations,
+        "annotations": finding_annotations(findings),
     });
 
     // Prefer updating an existing Codasaurus check on this SHA (force re-review /
@@ -260,13 +269,9 @@ pub async fn create_findings_check_run(
         "output": output,
     });
 
-    let resp = post_json(client, headers, &url, &body, "create_check_run").await?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        tracing::warn!(%status, body = %text.chars().take(240).collect::<String>(), "create_check_run failed (need Checks: write?)");
-    }
+    post_json(client, headers, &url, &body, "create_check_run")
+        .await?
+        .error_for_status()?;
     Ok(())
 }
 
@@ -426,6 +431,30 @@ pub fn suggest_labels(paths: &[String], detectors: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_annotations_redact_finding_messages_before_truncation() {
+        let token = "example0123456789abcdefghijklmnop";
+        let annotation = finding_annotations(&[Finding {
+            detector: "secrets".into(),
+            severity: "blocking",
+            file: "example.rs".into(),
+            line: 8,
+            column: 0,
+            message: format!("{} {token}", "note ".repeat(397)),
+            suggestion: None,
+            evidence: None,
+            codemod: None,
+            confidence: None,
+            judge_rationale: None,
+            reachability: None,
+        }]);
+        let message = annotation[0]["message"].as_str().unwrap();
+        assert!(message.contains("[redacted]"));
+        assert!(!message.contains("example0123456789"));
+        assert_eq!(annotation[0]["start_line"], 8);
+        assert_eq!(annotation[0]["annotation_level"], "failure");
+    }
 
     #[test]
     fn splits_users_and_teams() {
