@@ -4,7 +4,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::bot::{github_api_headers, github_get, github_post, next_github_link, GITHUB_CLIENT};
+use crate::bot::{github_api_headers, github_post, next_github_link, GITHUB_CLIENT};
 use crate::db;
 use crate::retry::RetryConfig;
 
@@ -69,41 +69,94 @@ pub(crate) async fn sync_repos(
     let jwt_auth = format!("Bearer {jwt}");
     let jwt_headers = github_api_headers(&jwt_auth).map_err(ApiError::internal_error)?;
 
-    let installations: Vec<serde_json::Value> = github_get(
-        client,
-        &jwt_headers,
-        "https://api.github.com/app/installations",
-        "sync_list_installations",
-        &RetryConfig::api_default(),
-    )
-    .await
-    .map_err(|e| ApiError::bad_request(format!("GitHub API: {e}")))?;
+    let jwt_headers = &jwt_headers;
+    let (installations, incomplete) = list_installations(|url| async move {
+        github_json_page(client, jwt_headers, &url, "sync_list_installations").await
+    })
+    .await?;
 
     let mut total = 0usize;
-    for inst in &installations {
-        let Some(inst_id) = inst["id"].as_i64() else {
-            continue;
-        };
-        if !db::installations::claim_default(&state.pool, inst_id).await? {
+    let mut reachable_installations = 0;
+    let mut unavailable = incomplete;
+    for installation in &installations {
+        if installation.suspended_at.is_some()
+            || !db::installations::claim_default(&state.pool, installation.id).await?
+        {
+            unavailable = true;
             continue;
         }
-        total += sync_installation_repos(&state, client, &jwt_headers, inst_id).await?;
+        match installation_repos(client, jwt_headers, installation.id).await {
+            Ok(Some((repos, has_more))) => {
+                reachable_installations += 1;
+                unavailable |= has_more;
+                total += sync_installation_repos(&state, installation.id, &repos).await?;
+            }
+            Ok(None) => unavailable = true,
+            Err(error) => {
+                tracing::warn!(
+                    installation_id = installation.id,
+                    ?error,
+                    "could not sync GitHub installation"
+                );
+                unavailable = true;
+            }
+        }
     }
 
-    Ok(Json(json!({ "status": "ok", "synced": total })))
+    let reason = if installations.is_empty() {
+        Some("no_installations")
+    } else if unavailable {
+        Some(if reachable_installations == 0 {
+            "installations_unavailable"
+        } else {
+            "partial_sync"
+        })
+    } else if total == 0 {
+        Some("no_repositories")
+    } else {
+        None
+    };
+    Ok(Json(
+        json!({ "status": "ok", "synced": total, "reason": reason }),
+    ))
 }
 
-/// Mint an installation token, page all its repos, and persist them.
-/// One bad installation never fails the whole sync.
+#[derive(Deserialize)]
+struct Installation {
+    id: i64,
+    suspended_at: Option<String>,
+}
+
+async fn list_installations<Fut>(
+    mut fetch_page: impl FnMut(String) -> Fut,
+) -> Result<(Vec<Installation>, bool), ApiError>
+where
+    Fut: std::future::Future<Output = Result<(Vec<Installation>, Option<String>), ApiError>>,
+{
+    let mut installations = Vec::new();
+    let mut next = Some("https://api.github.com/app/installations?per_page=100".to_owned());
+    for _ in 0..10 {
+        let Some(url) = next.take() else { break };
+        match fetch_page(url).await {
+            Ok((page, next_page)) => {
+                installations.extend(page);
+                next = next_page;
+            }
+            Err(error) if installations.is_empty() => return Err(error),
+            Err(error) => {
+                tracing::warn!(?error, "could not read all GitHub installation pages");
+                return Ok((installations, true));
+            }
+        }
+    }
+    Ok((installations, next.is_some()))
+}
+
 async fn sync_installation_repos(
     state: &AppState,
-    client: &reqwest::Client,
-    jwt_headers: &axum::http::HeaderMap,
     inst_id: i64,
+    repos: &[serde_json::Value],
 ) -> Result<usize, ApiError> {
-    let Some(repos) = installation_repos(client, jwt_headers, inst_id).await? else {
-        return Ok(0);
-    };
     let creates: Vec<db::models::RepoCreate> = repos
         .iter()
         .filter_map(|repo| {
@@ -132,9 +185,7 @@ async fn installation_repos(
     client: &reqwest::Client,
     jwt_headers: &axum::http::HeaderMap,
     inst_id: i64,
-) -> Result<Option<Vec<serde_json::Value>>, ApiError> {
-    use crate::retry::{is_reqwest_error_retryable, retry_async};
-
+) -> Result<Option<(Vec<serde_json::Value>, bool)>, ApiError> {
     let token_resp: serde_json::Value = github_post(
         client,
         jwt_headers,
@@ -159,39 +210,46 @@ async fn installation_repos(
 
     while let Some(url) = page_url.take() {
         pages += 1;
-        let resp = retry_async(
-            &RetryConfig::api_default(),
+        let (page_data, next_page) = github_json_page::<InstallationRepositories>(
+            client,
+            &token_headers,
+            &url,
             "sync_list_repos",
-            &is_reqwest_error_retryable,
-            || async {
-                client
-                    .get(&url)
-                    .headers(token_headers.clone())
-                    .send()
-                    .await
-                    .and_then(|response| response.error_for_status())
-                    .map_err(Into::into)
-            },
         )
-        .await
-        .map_err(|e| ApiError::bad_request(format!("Repos request: {e}")))?;
+        .await?;
+        page_url = next_page;
 
-        page_url = next_github_link(resp.headers());
-
-        let page_data: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| ApiError::bad_request(format!("Repos response: {e}")))?;
-
-        if let Some(repos) = page_data["repositories"].as_array() {
-            all_repos.extend(repos.iter().cloned());
-        }
+        all_repos.extend(page_data.repositories);
 
         if pages >= 10 || all_repos.len() >= 1000 {
             break;
         }
     }
-    Ok(Some(all_repos))
+    Ok(Some((all_repos, page_url.is_some())))
+}
+
+#[derive(Deserialize)]
+struct InstallationRepositories {
+    repositories: Vec<serde_json::Value>,
+}
+
+async fn github_json_page<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    headers: &axum::http::HeaderMap,
+    url: &str,
+    operation: &'static str,
+) -> Result<(T, Option<String>), ApiError> {
+    let response = crate::retry::github_request(&RetryConfig::api_default(), operation, || {
+        client.get(url).headers(headers.clone())
+    })
+    .await
+    .map_err(|error| ApiError::bad_request(format!("GitHub request failed: {error}")))?;
+    let next = next_github_link(response.headers());
+    let data = response
+        .json()
+        .await
+        .map_err(|error| ApiError::bad_request(format!("Invalid GitHub response: {error}")))?;
+    Ok((data, next))
 }
 
 /// GET /api/repos/:id
@@ -271,4 +329,51 @@ pub(crate) async fn delete_repo(
         return Err(ApiError::not_found(format!("Repo {id} not found")));
     }
     Ok(Json(json!({ "status": "ok" })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn follows_installation_pages_and_keeps_results_when_a_later_page_fails() {
+        let mut requested = Vec::new();
+        let (installations, incomplete) = list_installations(|url| {
+            requested.push(url);
+            let page = requested.len();
+            async move {
+                let (id, next) = match page {
+                    1 => (1, "https://api.github.com/app/installations?page=2"),
+                    2 => (2, "https://api.github.com/app/installations?page=3"),
+                    _ => return Err(ApiError::bad_request("page unavailable")),
+                };
+                Ok((
+                    vec![Installation {
+                        id,
+                        suspended_at: None,
+                    }],
+                    Some(next.into()),
+                ))
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(incomplete);
+        assert_eq!(
+            requested,
+            [
+                "https://api.github.com/app/installations?per_page=100",
+                "https://api.github.com/app/installations?page=2",
+                "https://api.github.com/app/installations?page=3",
+            ]
+        );
+        assert_eq!(
+            installations
+                .into_iter()
+                .map(|install| install.id)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+    }
 }

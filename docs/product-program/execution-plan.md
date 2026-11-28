@@ -160,6 +160,9 @@ The manifest registration callback uses single-use browser-bound state, and the 
 GitHub organization. Post-install callback binding, complete rename/transfer handling, and live
 onboarding remain open.
 
+Repository sync checks GitHub's installation pages and distinguishes empty, unavailable, and
+partially synced installations in the dashboard.
+
 Dependencies: M1-02, M2-01
 
 - Model installation identity, permissions, organization ownership and lifecycle.

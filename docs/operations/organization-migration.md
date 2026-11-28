@@ -46,6 +46,8 @@ To register the private GitHub App for an organization, enter its GitHub login i
 and open the wizard from the public origin that receives the GitHub callback. If the organization
 blocks the app or requires approval, an organization owner must approve it in GitHub. The manifest
 callback uses a single-use state tied to that browser. Restart registration if it expires.
+The generated app is private, so GitHub only offers installation on its owning account. Create
+it under the organization that owns the repositories.
 
 Migration 0040 records whether each installation is active, suspended, or removed. A suspended app
 cannot be used to mint new review tokens. Removing an installation disables its connected
@@ -53,6 +55,7 @@ repositories and makes that installation ID terminal locally. Reinstall the app 
 Repository-level detach events disable only the affected repositories.
 
 [GitHub App manifest registration](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)
+[GitHub App visibility](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private)
 and [installation webhook events](https://docs.github.com/en/webhooks/webhook-events-and-payloads#installation).
 
 ## Review policy history

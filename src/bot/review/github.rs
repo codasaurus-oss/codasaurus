@@ -372,7 +372,12 @@ pub(crate) fn next_github_link(headers: &reqwest::header::HeaderMap) -> Option<S
         let Some(host) = url.host_str() else {
             continue;
         };
-        if host.eq_ignore_ascii_case("api.github.com") {
+        if host.eq_ignore_ascii_case("api.github.com")
+            && url.scheme() == "https"
+            && url.port_or_known_default() == Some(443)
+            && url.username().is_empty()
+            && url.password().is_none()
+        {
             return Some(candidate.to_string());
         }
     }
@@ -430,7 +435,30 @@ pub(crate) async fn review_exists(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_fingerprint_markers;
+    use super::{next_github_link, parse_fingerprint_markers};
+
+    #[test]
+    fn pagination_only_accepts_the_authenticated_github_api_origin() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        for url in [
+            "http://api.github.com/app/installations?page=2",
+            "https://api.github.com:444/app/installations?page=2",
+            "https://user@api.github.com/app/installations?page=2",
+            "https://other.example/app/installations?page=2",
+        ] {
+            headers.insert(
+                reqwest::header::LINK,
+                format!("<{url}>; rel=\"next\"").parse().unwrap(),
+            );
+            assert_eq!(next_github_link(&headers), None);
+        }
+        let next = "https://api.github.com/app/installations?page=2";
+        headers.insert(
+            reqwest::header::LINK,
+            format!("<{next}>; rel=\"next\"").parse().unwrap(),
+        );
+        assert_eq!(next_github_link(&headers).as_deref(), Some(next));
+    }
 
     #[test]
     fn reads_the_marker_inline_comments_actually_write() {
