@@ -51,6 +51,69 @@ async fn queue_recovers_null_leases_and_reports_lost_leases() {
 }
 
 #[tokio::test]
+async fn reclaimed_review_waits_for_the_original_sha_claim_to_expire() {
+    use codasaurus::state::{ReviewState, ShaClaim};
+
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = db::create_pool(&pg_url()).await.unwrap();
+    let state = ReviewState::from_pool(&pool);
+    let repo = format!("acme/claim-recovery-{}", uuid::Uuid::new_v4().simple());
+    let sha = "claim-recovery";
+    let id = queue::enqueue_with_priority(&pool, &repo, 1, sha, None, "opened", -100)
+        .await
+        .unwrap();
+    let first = queue::claim_next(&pool, 600).await.unwrap().unwrap();
+    assert_eq!(first.id, id);
+    assert!(state.try_claim_sha(&repo, 1, sha).await.unwrap());
+    sqlx::query("UPDATE reviewed_commits SET lease_owner = 'crashed-replica' WHERE repo_pr = $1")
+        .bind(format!("{repo}/1"))
+        .execute(pool.as_pg())
+        .await
+        .unwrap();
+    assert!(state.set_reviewed_sha_async(&repo, 1, sha).await.is_err());
+    state.release_sha_claim(&repo, 1, sha).await.unwrap();
+
+    sqlx::query("UPDATE review_jobs SET leased_until = NOW() - INTERVAL '1 second' WHERE id = $1")
+        .bind(id)
+        .execute(pool.as_pg())
+        .await
+        .unwrap();
+    let reclaimed = queue::claim_next(&pool, 600).await.unwrap().unwrap();
+    assert_eq!(reclaimed.id, id);
+    assert_eq!(reclaimed.attempts, 2);
+    assert_eq!(
+        state.claim_sha(&repo, 1, sha, false).await.unwrap(),
+        ShaClaim::InProgress
+    );
+    assert!(!queue::defer_for_sha_claim(&pool, id, &first.lease_id)
+        .await
+        .unwrap());
+    assert!(queue::defer_for_sha_claim(&pool, id, &reclaimed.lease_id)
+        .await
+        .unwrap());
+    assert!(queue::claim_next(&pool, 600).await.unwrap().is_none());
+
+    sqlx::query(
+        "UPDATE reviewed_commits SET created_at = NOW() - INTERVAL '1 day' WHERE repo_pr = $1",
+    )
+    .bind(format!("{repo}/1"))
+    .execute(pool.as_pg())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE review_jobs SET run_at = NOW() WHERE id = $1")
+        .bind(id)
+        .execute(pool.as_pg())
+        .await
+        .unwrap();
+    let retry = queue::claim_next(&pool, 600).await.unwrap().unwrap();
+    assert_eq!(retry.id, id);
+    assert_eq!(retry.attempts, 2);
+    assert!(state.try_claim_sha(&repo, 1, sha).await.unwrap());
+    state.set_reviewed_sha_async(&repo, 1, sha).await.unwrap();
+    assert!(queue::mark_done(&pool, id, &retry.lease_id).await.unwrap());
+}
+
+#[tokio::test]
 async fn queue_dead_letters_an_expired_final_attempt() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = db::create_pool(&pg_url()).await.unwrap();

@@ -343,19 +343,34 @@ async fn webhook_delivery_dedup_persists() {
 
 #[tokio::test]
 async fn review_state_sha_claim_is_exclusive() {
+    use codasaurus::state::ShaClaim;
+
     let pool = test_pool().await;
     let state = codasaurus::state::ReviewState::from_pool(&pool);
     let repo = format!("owner/repo-{}", uuid::Uuid::new_v4().simple());
 
-    assert!(state.try_claim_sha(&repo, 1, "abc123").await.unwrap());
-    assert!(!state.try_claim_sha(&repo, 1, "abc123").await.unwrap());
+    let (first, second) = tokio::join!(
+        state.claim_sha(&repo, 1, "abc123", false),
+        state.claim_sha(&repo, 1, "abc123", false)
+    );
+    let outcomes = [first.unwrap(), second.unwrap()];
+    assert!(outcomes.contains(&ShaClaim::Acquired));
+    assert!(outcomes.contains(&ShaClaim::InProgress));
+    assert!(!state.force_claim_sha(&repo, 1, "abc123").await.unwrap());
     assert!(state.try_claim_sha(&repo, 1, "def456").await.unwrap());
+    assert!(state
+        .set_reviewed_sha_async(&repo, 1, "abc123")
+        .await
+        .is_err());
 
     state
         .set_reviewed_sha_async(&repo, 1, "def456")
         .await
         .unwrap();
-    assert!(!state.try_claim_sha(&repo, 1, "def456").await.unwrap());
+    assert_eq!(
+        state.claim_sha(&repo, 1, "def456", false).await.unwrap(),
+        ShaClaim::Completed
+    );
     assert!(state.force_claim_sha(&repo, 1, "def456").await.unwrap());
     assert!(!state.try_claim_sha(&repo, 1, "def456").await.unwrap());
     state.release_sha_claim(&repo, 1, "def456").await.unwrap();

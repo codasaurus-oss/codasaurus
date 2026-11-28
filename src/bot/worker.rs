@@ -330,6 +330,15 @@ async fn process_queued_review(
                 }
             }
         }
+        Ok(Ok(ReviewRunOutcome::Deferred)) => {
+            if let Some(pool) = pool {
+                match queue::defer_for_sha_claim(pool, job_id, lease_id).await {
+                    Ok(true) => tracing::info!(job_id, "review deferred for an active SHA claim"),
+                    Ok(false) => tracing::warn!(job_id, "lease lost while deferring review"),
+                    Err(error) => tracing::error!(job_id, %error, "could not defer review"),
+                }
+            }
+        }
         Ok(Err(e)) => {
             crate::metrics::record_review_failed();
             tracing::error!(job_id, error = %e, "queued review failed");

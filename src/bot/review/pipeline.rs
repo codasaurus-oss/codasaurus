@@ -1,7 +1,7 @@
 use crate::bot::WebhookPayload;
 use crate::detectors::{self, Finding, Findings};
 use crate::retry::{is_reqwest_error_retryable, retry_async, RetryConfig};
-use crate::state::ReviewState;
+use crate::state::{ReviewState, ShaClaim};
 use anyhow::{Context, Result};
 
 use super::findings::{
@@ -41,6 +41,7 @@ impl Default for ReviewOptions {
 pub(crate) enum ReviewRunOutcome {
     Handled,
     Superseded,
+    Deferred,
 }
 
 pub(crate) async fn review_pr_with_options(
@@ -98,18 +99,18 @@ pub(crate) async fn review_pr_with_options(
 
     // Claim SHA at start to close TOCTOU race between concurrent workers
     let claimed_state = if let Some(ref s) = state {
-        let claimed = if options.force_rereview {
-            s.force_claim_sha(repo_name, pr_number, head_sha).await
-        } else {
-            s.try_claim_sha(repo_name, pr_number, head_sha).await
-        };
-        match claimed {
-            Ok(false) => {
+        match s
+            .claim_sha(repo_name, pr_number, head_sha, options.force_rereview)
+            .await
+            .context("failed to claim the review SHA")?
+        {
+            ShaClaim::InProgress => return Ok(ReviewRunOutcome::Deferred),
+            ShaClaim::Completed => {
                 tracing::info!(
                     repo = repo_name,
                     pr = pr_number,
                     sha = head_sha,
-                    "skipping already-claimed SHA"
+                    "skipping completed SHA"
                 );
                 let sha_short = head_sha.get(..7).unwrap_or(head_sha);
                 let notice = format!(
@@ -133,11 +134,7 @@ pub(crate) async fn review_pr_with_options(
                 .await;
                 return Ok(ReviewRunOutcome::Handled);
             }
-            Ok(true) => Some(s),
-            Err(error) => {
-                tracing::warn!(%error, "SHA claim failed; continuing");
-                None
-            }
+            ShaClaim::Acquired => Some(s),
         }
     } else {
         None
@@ -215,7 +212,7 @@ pub(crate) async fn review_pr_with_options(
             pr = pr_number,
             "no reviewable files in PR"
         );
-        complete_sha_claim(&state, repo_name, pr_number, head_sha).await;
+        complete_sha_claim(&state, repo_name, pr_number, head_sha).await?;
         return Ok(ReviewRunOutcome::Handled);
     }
 
@@ -1335,8 +1332,7 @@ async fn persist_finished_review(
     )
     .await;
     if persisted {
-        remember_reviewed_sha(state, repo_name, pr_number, head_sha).await;
-        Ok(())
+        complete_sha_claim(state, repo_name, pr_number, head_sha).await
     } else if let Some(state) = state {
         if let Err(error) = state
             .release_sha_claim(repo_name, pr_number, head_sha)
@@ -1347,24 +1343,6 @@ async fn persist_finished_review(
         anyhow::bail!("review persistence failed")
     } else {
         anyhow::bail!("review persistence unavailable")
-    }
-}
-
-/// Best-effort record of the reviewed commit for incremental review.
-async fn remember_reviewed_sha(
-    state: &Option<ReviewState>,
-    repo_name: &str,
-    pr_number: i64,
-    head_sha: &str,
-) {
-    let Some(state) = state else {
-        return;
-    };
-    if let Err(e) = state
-        .set_reviewed_sha_async(repo_name, pr_number, head_sha)
-        .await
-    {
-        tracing::warn!(error = %e, "failed to store reviewed SHA");
     }
 }
 
@@ -1691,15 +1669,13 @@ async fn complete_sha_claim(
     repo_name: &str,
     pr_number: i64,
     head_sha: &str,
-) {
-    if let Some(ref s) = state {
-        if let Err(e) = s
+) -> Result<()> {
+    if let Some(state) = state {
+        state
             .set_reviewed_sha_async(repo_name, pr_number, head_sha)
-            .await
-        {
-            tracing::warn!(error = %e, "failed to store reviewed SHA");
-        }
+            .await?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

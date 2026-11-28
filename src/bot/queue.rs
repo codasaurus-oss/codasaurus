@@ -374,6 +374,21 @@ pub async fn mark_superseded(pool: &DbPool, id: i64, lease_id: &str) -> Result<b
     finish_job(pool, id, lease_id, "superseded").await
 }
 
+/// Wait for another worker's SHA claim without charging a review attempt.
+pub async fn defer_for_sha_claim(pool: &DbPool, id: i64, lease_id: &str) -> Result<bool> {
+    let result = sqlx::query(
+        "UPDATE review_jobs SET status = 'pending', attempts = GREATEST(attempts - 1, 0),
+             run_at = NOW() + INTERVAL '15 seconds', updated_at = NOW(),
+             lease_id = NULL, leased_until = NULL
+         WHERE id = $1 AND lease_id::text = $2 AND status = 'running'",
+    )
+    .bind(id)
+    .bind(lease_id)
+    .execute(pool.as_pg())
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
 async fn finish_job(pool: &DbPool, id: i64, lease_id: &str, status: &str) -> Result<bool> {
     let n = sqlx::query(
         "UPDATE review_jobs SET status = $3, updated_at = NOW(), last_error = NULL,

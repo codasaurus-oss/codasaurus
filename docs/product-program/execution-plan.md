@@ -237,6 +237,9 @@ uses the queue's retry and dead-letter path before reporting a clean result or a
 Publishing available findings with an explicit partial-scan result remains open.
 Expired queue leases consume their attempt budget. A job that expires on its last attempt
 is dead-lettered and can be replayed by an operator.
+A reclaimed job waits while another worker's claim for the same SHA is active. The wait
+does not consume a review attempt. After the claim expires, the retry can take ownership
+and complete the review. Workers can complete or release only their own SHA claims.
 
 Dependencies: M0-02, M1-01, M2-03
 

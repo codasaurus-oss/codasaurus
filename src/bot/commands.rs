@@ -1161,6 +1161,12 @@ async fn spawn_review(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
             ReviewRunOutcome::Superseded => {
                 tracing::info!(pr = pr_number, "comment-triggered review superseded")
             }
+            ReviewRunOutcome::Deferred => {
+                tracing::info!(
+                    pr = pr_number,
+                    "comment-triggered review is already in progress"
+                )
+            }
         }
         Ok(())
     })

@@ -1,8 +1,7 @@
 //! Review comment IDs and commit SHA tracking (multi-replica safe leases).
 
-use crate::db::{db_execute, db_fetch_optional, db_scalar_optional, DbPool};
+use crate::db::{db_execute, db_scalar_optional, DbPool};
 use anyhow::Result;
-use chrono::{DateTime, Utc};
 use std::sync::OnceLock;
 
 /// Lease/stale window must exceed the review timeout or a second worker can
@@ -14,12 +13,14 @@ fn stale_claim_secs() -> i64 {
 
 fn lease_owner_id() -> &'static str {
     static OWNER: OnceLock<String> = OnceLock::new();
-    OWNER.get_or_init(|| {
-        let host = std::env::var("HOSTNAME")
-            .or_else(|_| std::env::var("CODASAURUS_INSTANCE_ID"))
-            .unwrap_or_else(|_| "node".into());
-        format!("{host}-{}", std::process::id())
-    })
+    OWNER.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShaClaim {
+    Acquired,
+    Completed,
+    InProgress,
 }
 
 pub struct ReviewState {
@@ -87,38 +88,60 @@ impl ReviewState {
     }
 
     pub async fn try_claim_sha(&self, repo: &str, pr_number: i64, sha: &str) -> Result<bool> {
-        let key = format!("{repo}/{pr_number}");
-        let owner = lease_owner_id();
-        if let Some(row) = db_fetch_optional!(
-            &self.pool,
-            (String, String, DateTime<Utc>),
-            "SELECT head_sha,
-                    COALESCE(status, 'completed'),
-                    COALESCE(created_at, NOW())
-             FROM reviewed_commits WHERE repo_pr = ?",
-            &key
-        )? {
-            let (existing, status, created_at) = row;
-            if existing == sha {
-                if status == "completed" {
-                    return Ok(false);
-                }
-                if status == "in_progress" && !is_claim_stale(created_at) {
-                    return Ok(false);
-                }
-            }
-        }
-
-        self.upsert_claim(&key, sha, owner, "in_progress", false)
-            .await
+        Ok(self.claim_sha(repo, pr_number, sha, false).await? == ShaClaim::Acquired)
     }
 
-    /// Force-claim a SHA even when a completed review already exists (slash re-review).
+    /// Force-claim a completed SHA for a manual re-review.
     pub async fn force_claim_sha(&self, repo: &str, pr_number: i64, sha: &str) -> Result<bool> {
+        Ok(self.claim_sha(repo, pr_number, sha, true).await? == ShaClaim::Acquired)
+    }
+
+    pub async fn claim_sha(
+        &self,
+        repo: &str,
+        pr_number: i64,
+        sha: &str,
+        force: bool,
+    ) -> Result<ShaClaim> {
         let key = format!("{repo}/{pr_number}");
-        let owner = lease_owner_id();
-        self.upsert_claim(&key, sha, owner, "in_progress", true)
-            .await
+        let mut tx = self.pool.as_pg().begin().await?;
+        let result = sqlx::query(
+            "INSERT INTO reviewed_commits (repo_pr, head_sha, status, lease_owner, created_at)
+             VALUES ($1, $2, 'in_progress', $3, NOW())
+             ON CONFLICT(repo_pr) DO UPDATE SET
+                 head_sha = excluded.head_sha, status = excluded.status,
+                 lease_owner = excluded.lease_owner, created_at = excluded.created_at
+             WHERE reviewed_commits.head_sha <> excluded.head_sha
+                OR ($4 AND reviewed_commits.status = 'completed')
+                OR (reviewed_commits.status = 'in_progress'
+                    AND reviewed_commits.created_at <= NOW() - ($5::bigint * INTERVAL '1 second'))",
+        )
+        .bind(&key)
+        .bind(sha)
+        .bind(lease_owner_id())
+        .bind(force)
+        .bind(stale_claim_secs())
+        .execute(&mut *tx)
+        .await?;
+
+        let claim = if result.rows_affected() > 0 {
+            ShaClaim::Acquired
+        } else {
+            // The upsert retains its lock on the conflicting row until commit.
+            let completed: bool = sqlx::query_scalar(
+                "SELECT status = 'completed' FROM reviewed_commits WHERE repo_pr = $1",
+            )
+            .bind(&key)
+            .fetch_one(&mut *tx)
+            .await?;
+            if completed {
+                ShaClaim::Completed
+            } else {
+                ShaClaim::InProgress
+            }
+        };
+        tx.commit().await?;
+        Ok(claim)
     }
 
     pub async fn set_reviewed_sha_async(
@@ -127,45 +150,20 @@ impl ReviewState {
         pr_number: i64,
         sha: &str,
     ) -> Result<()> {
-        let key = format!("{repo}/{pr_number}");
-        let owner = lease_owner_id();
-        self.upsert_claim(&key, sha, owner, "completed", true)
-            .await?;
-        Ok(())
-    }
-
-    async fn upsert_claim(
-        &self,
-        key: &str,
-        sha: &str,
-        owner: &str,
-        status: &str,
-        force: bool,
-    ) -> Result<bool> {
         let result = sqlx::query(
-            "INSERT INTO reviewed_commits (repo_pr, head_sha, status, lease_owner, created_at)
-             VALUES ($1, $2, $3, $4, NOW())
-             ON CONFLICT(repo_pr) DO UPDATE SET
-               head_sha = excluded.head_sha,
-               status = excluded.status,
-               lease_owner = excluded.lease_owner,
-               created_at = NOW()
-             WHERE $5::boolean
-                OR reviewed_commits.head_sha != excluded.head_sha
-                OR reviewed_commits.status != 'in_progress'
-                OR reviewed_commits.lease_owner = excluded.lease_owner
-                OR reviewed_commits.created_at < NOW() - ($6::bigint * INTERVAL '1 second')",
+            "UPDATE reviewed_commits SET status = 'completed', created_at = NOW()
+             WHERE repo_pr = $1 AND head_sha = $2 AND lease_owner = $3",
         )
-        .bind(key)
+        .bind(format!("{repo}/{pr_number}"))
         .bind(sha)
-        .bind(status)
-        .bind(owner)
-        .bind(force)
-        .bind(stale_claim_secs())
+        .bind(lease_owner_id())
         .execute(self.pool.as_pg())
-        .await?
-        .rows_affected();
-        Ok(result > 0)
+        .await?;
+        anyhow::ensure!(
+            result.rows_affected() == 1,
+            "review SHA claim ownership lost"
+        );
+        Ok(())
     }
 
     pub async fn release_sha_claim(&self, repo: &str, pr_number: i64, sha: &str) -> Result<()> {
@@ -174,20 +172,13 @@ impl ReviewState {
         sqlx::query(
             "DELETE FROM reviewed_commits
              WHERE repo_pr = $1 AND head_sha = $2 AND status = 'in_progress'
-               AND (lease_owner = $3 OR lease_owner = ''
-                    OR created_at < NOW() - ($4::bigint * INTERVAL '1 second'))",
+               AND lease_owner = $3",
         )
         .bind(&key)
         .bind(sha)
         .bind(owner)
-        .bind(stale_claim_secs())
         .execute(self.pool.as_pg())
         .await?;
         Ok(())
     }
-}
-
-fn is_claim_stale(created_at: DateTime<Utc>) -> bool {
-    let age = Utc::now().signed_duration_since(created_at);
-    age.num_seconds() >= stale_claim_secs()
 }
