@@ -418,6 +418,11 @@ Cloud and self-hosted use identical application artifacts.
 
 ### M6-02 — Reliability and disaster recovery (P0)
 
+Status: a PostgreSQL 18 logical backup and restore drill preserved SQLx migration 0044,
+row counts for core product data, and validated review job constraints. The
+[database recovery runbook](../operations/postgres-recovery.md) covers operator checkpoints
+and isolated verification. Multi-service restore and recovery targets remain open.
+
 Dependencies: M0-03, M3-01, M6-01
 
 - Set provisional SLIs/SLOs, error budgets, alerting and capacity thresholds.
