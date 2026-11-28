@@ -172,6 +172,12 @@ are harmless; no installation can be claimed by another tenant.
 
 ### M2-03 — Repository policy model (P0)
 
+Status: completed reviews record a versioned snapshot of review check toggles, gate conditions,
+severity and limits, posting options, and inference enablement. Review details expose the revision
+and the snapshot through the API. The dashboard displays the revision. Older reviews have no
+revision. Re-reviewing the same commit updates its existing result and revision together.
+Organization defaults, inheritance metadata, and migration of the existing configuration are open.
+
 Dependencies: M2-02
 
 - Create versioned organization defaults and repository overrides.

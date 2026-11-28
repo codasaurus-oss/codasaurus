@@ -579,7 +579,7 @@ async fn first_owner_insert_fails_when_owner_already_exists_in_transaction() {
 }
 
 #[tokio::test]
-async fn failed_finding_insert_rolls_back_deleted_findings() {
+async fn review_policy_and_findings_survive_a_failed_rerun() {
     let pool = test_pool().await;
     let full_name = format!("owner/repo-{}", uuid::Uuid::new_v4().simple());
     let repo = db::repos::create_repo(
@@ -596,24 +596,21 @@ async fn failed_finding_insert_rolls_back_deleted_findings() {
     )
     .await
     .unwrap();
-    let review = db::reviews::create_review(
-        &pool,
-        &db::models::ReviewCreate {
-            repo_id: repo.id,
-            pr_number: 1,
-            pr_title: None,
-            pr_author: None,
-            pr_base_branch: None,
-            pr_head_branch: None,
-            pr_head_sha: Some("abc123".into()),
-        },
-    )
-    .await
-    .unwrap();
+    let review = db::models::ReviewCreate {
+        repo_id: repo.id,
+        pr_number: 1,
+        pr_title: None,
+        pr_author: None,
+        pr_base_branch: None,
+        pr_head_branch: None,
+        pr_head_sha: Some("abc123".into()),
+    };
+    let original = serde_json::json!({"version": 1, "max_blocking": 0});
+    let changed = serde_json::json!({"version": 1, "max_blocking": 2});
 
-    let finding = |severity: &str, fingerprint: &str| db::models::FindingCreate {
-        review_id: review.id,
-        fingerprint: Some(fingerprint.into()),
+    let finding = |review_id: i64, severity: &str| db::models::FindingCreate {
+        review_id,
+        fingerprint: Some(format!("{review_id}:test-finding")),
         file_path: "src/main.rs".into(),
         line_start: None,
         line_end: None,
@@ -631,21 +628,101 @@ async fn failed_finding_insert_rolls_back_deleted_findings() {
         judge_rationale: None,
     };
 
-    db::reviews::create_findings_batch(&pool, &[finding("info", "keep")])
-        .await
-        .unwrap();
+    let review_id = db::reviews::record_completed_review(&pool, &review, &original, false, |id| {
+        vec![finding(id, "info")]
+    })
+    .await
+    .unwrap();
 
-    // The CHECK violation is deliberate: it must roll back the earlier delete
-    // and will emit one expected ERROR line in the Postgres log.
-    let result = db::reviews::replace_findings(&pool, review.id, &[finding("bogus", "bad")]).await;
+    let next_review = db::models::ReviewCreate {
+        pr_head_sha: Some("abc124".into()),
+        ..review.clone()
+    };
+    let next_id =
+        db::reviews::record_completed_review(&pool, &next_review, &changed, true, |_| Vec::new())
+            .await
+            .unwrap();
+
+    // The deliberate CHECK violation must leave the entire earlier result intact.
+    let result = db::reviews::record_completed_review(&pool, &review, &changed, true, |id| {
+        vec![finding(id, "bogus")]
+    })
+    .await;
     assert!(result.is_err());
 
-    let remaining = db::reviews::get_findings_for_review(&pool, review.id)
+    let stored_policy = |id| {
+        sqlx::query_as::<_, (String, serde_json::Value)>(
+            "SELECT r.status, p.policy FROM reviews r JOIN review_policy_revisions p
+               ON (r.organization_id, r.policy_revision) = (p.organization_id, p.fingerprint)
+             WHERE r.id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool.as_pg())
+    };
+    assert_eq!(
+        stored_policy(review_id).await.unwrap(),
+        ("passed".into(), original.clone())
+    );
+    assert_eq!(
+        stored_policy(next_id).await.unwrap(),
+        ("failed".into(), changed)
+    );
+    let remaining = db::reviews::get_findings_for_review(&pool, review_id)
         .await
         .unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].severity, "info");
-    assert_eq!(remaining[0].fingerprint.as_deref(), Some("keep"));
+
+    let mut tx = pool.as_pg().begin().await.unwrap();
+    let foreign_revision = hex::encode(uuid::Uuid::new_v4().as_bytes().repeat(2));
+    sqlx::query(
+        "WITH other_org AS (
+            INSERT INTO organizations (slug, name) VALUES ($1, 'Other') RETURNING id
+         )
+         INSERT INTO review_policy_revisions (organization_id, fingerprint, policy)
+         SELECT id, $2, '{}'::jsonb FROM other_org",
+    )
+    .bind(format!("policy-{foreign_revision}"))
+    .bind(&foreign_revision)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let rejected = sqlx::query("UPDATE reviews SET policy_revision = $2 WHERE id = $1")
+        .bind(review_id)
+        .bind(&foreign_revision)
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert!(rejected
+        .as_database_error()
+        .unwrap()
+        .is_foreign_key_violation());
+    tx.rollback().await.unwrap();
+
+    let email = unique_email("policy-history");
+    db::users::create_user(&pool, &email, "password123", "viewer")
+        .await
+        .unwrap();
+    let token = db::sessions::create_session(&pool, &email).await.unwrap();
+    let response = app(pool)
+        .await
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/reviews/{review_id}"))
+                .header("cookie", format!("codasaurus_session={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["effective_policy"], original);
+    assert_eq!(
+        payload["review"]["policy_revision"].as_str().unwrap().len(),
+        64
+    );
 }
 
 #[tokio::test]

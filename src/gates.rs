@@ -188,6 +188,24 @@ impl From<QualityGateConfig> for QualityGate {
     }
 }
 
+pub(crate) fn resolve_repository_gate(
+    defaults: &QualityGateConfig,
+    repo_config_json: Option<&str>,
+) -> QualityGateConfig {
+    let override_value = repo_config_json
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|mut value| value.get_mut("quality_gate").map(serde_json::Value::take));
+    let Some(mut value) = override_value else {
+        return defaults.clone();
+    };
+    if let Some(fields) = value.as_object_mut() {
+        fields
+            .entry("block_on_fail")
+            .or_insert(serde_json::Value::Bool(defaults.block_on_fail));
+    }
+    serde_json::from_value(value).unwrap_or_else(|_| defaults.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +298,24 @@ mod tests {
         let result = evaluate_gate(&gate, &sample(1, 0, 0));
 
         assert_eq!(result.failed_conditions.len(), 1);
+    }
+
+    #[test]
+    fn repository_gate_uses_explicit_blocking_and_inherits_when_omitted() {
+        let defaults = QualityGateConfig {
+            block_on_fail: false,
+            ..QualityGateConfig::default()
+        };
+        let inherited =
+            resolve_repository_gate(&defaults, Some(r#"{"quality_gate":{"conditions":[]}}"#));
+        assert!(!inherited.block_on_fail);
+        assert!(inherited.conditions.is_empty());
+
+        let enforced = resolve_repository_gate(
+            &defaults,
+            Some(r#"{"quality_gate":{"block_on_fail":true}}"#),
+        );
+        assert!(enforced.block_on_fail);
     }
 
     #[test]

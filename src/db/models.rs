@@ -42,6 +42,7 @@ pub struct Review {
     pub pr_base_branch: Option<String>,
     pub pr_head_branch: Option<String>,
     pub pr_head_sha: Option<String>,
+    pub policy_revision: Option<String>,
     pub status: String,
     pub summary_json: Option<String>,
     pub started_at: Option<DateTime<Utc>>,

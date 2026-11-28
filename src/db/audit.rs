@@ -75,6 +75,20 @@ pub async fn log_event(
     }
 }
 
+pub(crate) async fn log_review_result(pool: &DbPool, review_id: i64, event_type: &str) {
+    if let Err(error) = sqlx::query(
+        "INSERT INTO audit_log (organization_id, event_type, actor, target_type, target_id)
+         SELECT organization_id, $2, pr_author, 'review', id FROM reviews WHERE id = $1",
+    )
+    .bind(review_id)
+    .bind(event_type)
+    .execute(pool.as_pg())
+    .await
+    {
+        tracing::warn!(error = %error, event_type, "failed to write audit log");
+    }
+}
+
 /// Drop audit rows older than the configured retention window.
 pub async fn prune_older_than_days(pool: &DbPool, days: i64) {
     let days = days.clamp(7, 730);

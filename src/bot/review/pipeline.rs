@@ -231,6 +231,39 @@ pub async fn review_pr_with_options(
     };
     let runtime = crate::bot_runtime::BotRuntimeConfig::default();
 
+    let gate_config =
+        crate::gates::resolve_repository_gate(&config.quality_gate, repo_config_json.as_deref());
+    let block_on_gate_failure = gate_config.block_on_fail;
+    let gate = crate::gates::QualityGate::from(gate_config);
+    let checks = serde_json::json!(&config.checks);
+    let check_toggles: std::collections::BTreeMap<_, _> = checks
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| value.as_bool().map(|enabled| (key, enabled)))
+        .collect();
+    let policy_snapshot = serde_json::json!({
+        "version": 1,
+        "checks": check_toggles,
+        "quality_gate": {
+            "conditions": gate.conditions,
+            "block_on_fail": block_on_gate_failure,
+        },
+        "strictness": strictness.as_str(),
+        "severity_floor": policy_pack.min_severity,
+        "max_blocking": policy_pack.max_blocking,
+        "max_warnings": policy_pack.max_warnings,
+        "create_check_run": policy_pack.create_check_run,
+        "request_reviewers": policy_pack.request_reviewers,
+        "auto_labels": repo_flags.auto_labels,
+        "auto_approve": repo_flags.auto_approve,
+        "pr_title_fix": repo_flags.pr_title_fix.as_str(),
+        "auto_describe": options.auto_describe,
+        "auto_review_diff": options.auto_review_diff,
+        "llm_enabled": repo_llm_enabled,
+        "offline": offline_mode,
+    });
+
     // Keep local FS guidelines off; remote guidelines applied after Contents API fetch.
     let want_guidelines = config.checks.guidelines;
     config.checks.guidelines = false;
@@ -733,19 +766,8 @@ pub async fn review_pr_with_options(
         crate::confidence::retain_grounded(&mut findings.findings);
     }
 
-    let mut gate = crate::gates::QualityGate::from(config.quality_gate.clone());
-    if let Some(raw) = repo_config_json.as_deref() {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
-            if let Some(gj) = value.get("quality_gate") {
-                if let Ok(cfg) =
-                    serde_json::from_value::<crate::config::QualityGateConfig>(gj.clone())
-                {
-                    gate = cfg.into();
-                }
-            }
-        }
-    }
     let gate_result = crate::gates::evaluate_gate(&gate, &findings.findings);
+    let gate_blocks_review = block_on_gate_failure && !gate_result.passed;
     tracing::info!(
         repo = repo_name,
         pr = pr_number,
@@ -947,7 +969,7 @@ pub async fn review_pr_with_options(
             title_fix_note.as_ref(),
         )
         .await?;
-        if repo_flags.auto_approve {
+        if repo_flags.auto_approve && !gate_blocks_review {
             let already_approved = super::github::review_exists(
                 client,
                 &auth_header,
@@ -991,7 +1013,16 @@ pub async fn review_pr_with_options(
             }
         }
         persist_finished_review(
-            &state, repo_name, pr_number, &pr_title, pr, head_sha, &findings, false,
+            &state,
+            db_repo.as_ref().map(|repo| repo.id),
+            repo_name,
+            pr_number,
+            &pr_title,
+            pr,
+            head_sha,
+            &findings,
+            gate_blocks_review,
+            &policy_snapshot,
         )
         .await?;
         if policy_pack.create_check_run {
@@ -1002,7 +1033,7 @@ pub async fn review_pr_with_options(
                 head_sha,
                 &findings.findings,
                 &dep_delta_md,
-                Some((&gate_result, config.quality_gate.block_on_fail)),
+                Some((&gate_result, block_on_gate_failure)),
             )
             .await
             {
@@ -1138,13 +1169,15 @@ pub async fn review_pr_with_options(
 
     persist_finished_review(
         &state,
+        db_repo.as_ref().map(|repo| repo.id),
         repo_name,
         pr_number,
         &pr_title,
         pr,
         head_sha,
         &findings,
-        has_blocking,
+        has_blocking || gate_blocks_review,
+        &policy_snapshot,
     )
     .await?;
 
@@ -1225,7 +1258,7 @@ pub async fn review_pr_with_options(
         passed: gate_result.passed && premerge_blockers.is_empty(),
         failed_conditions: gate_result.failed_conditions.clone(),
     };
-    let check_run_gate = Some((&effective_gate, config.quality_gate.block_on_fail));
+    let check_run_gate = Some((&effective_gate, block_on_gate_failure));
 
     if policy_pack.create_check_run {
         if let Err(e) = crate::bot::github_extra::create_findings_check_run(
@@ -1333,6 +1366,7 @@ pub async fn review_pr_with_options(
 #[allow(clippy::too_many_arguments)]
 async fn persist_finished_review(
     state: &Option<ReviewState>,
+    repo_id: Option<i64>,
     repo_name: &str,
     pr_number: i64,
     pr_title: &str,
@@ -1340,8 +1374,10 @@ async fn persist_finished_review(
     head_sha: &str,
     findings: &Findings,
     has_blocking: bool,
+    policy_snapshot: &serde_json::Value,
 ) -> Result<()> {
     let persisted = save_review_to_db(
+        repo_id,
         repo_name,
         pr_number,
         pr_title,
@@ -1351,6 +1387,7 @@ async fn persist_finished_review(
         head_sha,
         findings,
         has_blocking,
+        policy_snapshot,
     )
     .await;
     if persisted {

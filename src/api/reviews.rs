@@ -99,6 +99,13 @@ pub(crate) async fn get_review(
     let findings =
         db::reviews::get_organization_findings(&state.pool, &access.organization_id, id).await?;
     let review = detail.review;
+    let effective_policy = match review.policy_revision.as_deref() {
+        Some(revision) => Some(
+            db::reviews::get_policy_revision(&state.pool, &access.organization_id, revision)
+                .await?,
+        ),
+        None => None,
+    };
     let repo_full_name = (!detail.repo_full_name.is_empty()).then_some(detail.repo_full_name);
 
     let mut by_severity: std::collections::BTreeMap<String, i64> =
@@ -132,6 +139,7 @@ pub(crate) async fn get_review(
 
     Ok(Json(json!({
         "review": review_val,
+        "effective_policy": effective_policy,
         "findings": findings,
         "summary": {
             "finding_count": findings.len(),

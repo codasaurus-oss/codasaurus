@@ -1,5 +1,7 @@
 use crate::db::models::*;
-use crate::db::{db_fetch_all, db_fetch_one, db_fetch_optional, DbPool};
+use crate::db::{db_fetch_all, db_fetch_optional, DbPool};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, sqlx::FromRow)]
 pub struct ReviewWithRepo {
@@ -84,29 +86,93 @@ pub async fn get_review_with_repo(
 }
 
 pub async fn create_review(pool: &DbPool, review: &ReviewCreate) -> Result<Review, sqlx::Error> {
-    db_fetch_one!(
-        pool,
-        Review,
-        "INSERT INTO reviews (repo_id, pr_number, pr_title, pr_author, pr_base_branch, pr_head_branch, pr_head_sha)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+    let mut conn = pool.as_pg().acquire().await?;
+    upsert_review(&mut conn, review, None).await
+}
+
+async fn upsert_review(
+    conn: &mut sqlx::PgConnection,
+    review: &ReviewCreate,
+    revision: Option<&str>,
+) -> Result<Review, sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO reviews (
+            organization_id, repo_id, pr_number, pr_title, pr_author,
+            pr_base_branch, pr_head_branch, pr_head_sha, policy_revision
+         )
+         SELECT organization_id, id, $2, $3, $4, $5, $6, $7, $8 FROM repos WHERE id = $1
          ON CONFLICT(repo_id, pr_number, pr_head_sha) DO UPDATE SET
            pr_title = excluded.pr_title,
            pr_author = excluded.pr_author,
            pr_base_branch = excluded.pr_base_branch,
            pr_head_branch = excluded.pr_head_branch,
+           policy_revision = excluded.policy_revision,
            status = 'pending',
            started_at = NULL,
            completed_at = NULL,
            summary_json = NULL
          RETURNING *",
-        review.repo_id,
-        review.pr_number,
-        &review.pr_title,
-        &review.pr_author,
-        &review.pr_base_branch,
-        &review.pr_head_branch,
-        review.pr_head_sha.as_deref().unwrap_or("")
     )
+    .bind(review.repo_id)
+    .bind(review.pr_number)
+    .bind(&review.pr_title)
+    .bind(&review.pr_author)
+    .bind(&review.pr_base_branch)
+    .bind(&review.pr_head_branch)
+    .bind(review.pr_head_sha.as_deref().unwrap_or(""))
+    .bind(revision)
+    .fetch_one(conn)
+    .await
+}
+
+/// Store the policy and results together, including when replacing a review of the same SHA.
+pub async fn record_completed_review(
+    pool: &DbPool,
+    review: &ReviewCreate,
+    effective_policy: &Value,
+    has_blocking: bool,
+    build_findings: impl FnOnce(i64) -> Vec<FindingCreate>,
+) -> Result<i64, sqlx::Error> {
+    let mut policy = effective_policy.clone();
+    policy.sort_all_objects();
+    let fingerprint = hex::encode(Sha256::digest(policy.to_string()));
+    let mut tx = pool.as_pg().begin().await?;
+    sqlx::query(
+        "INSERT INTO review_policy_revisions (organization_id, fingerprint, policy)
+         SELECT organization_id, $2, $3 FROM repos WHERE id = $1
+         ON CONFLICT (organization_id, fingerprint) DO NOTHING",
+    )
+    .bind(review.repo_id)
+    .bind(&fingerprint)
+    .bind(policy)
+    .execute(&mut *tx)
+    .await?;
+    let review = upsert_review(&mut tx, review, Some(&fingerprint)).await?;
+    let findings = build_findings(review.id);
+    delete_findings_on(&mut tx, review.id).await?;
+    insert_findings_on(&mut tx, &findings).await?;
+    sqlx::query("UPDATE reviews SET status = $2, completed_at = NOW() WHERE id = $1")
+        .bind(review.id)
+        .bind(if has_blocking { "failed" } else { "passed" })
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(review.id)
+}
+
+pub(crate) async fn get_policy_revision(
+    pool: &DbPool,
+    organization_id: &str,
+    fingerprint: &str,
+) -> Result<Value, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT policy FROM review_policy_revisions
+         WHERE organization_id = $1::text::uuid AND fingerprint = $2",
+    )
+    .bind(organization_id)
+    .bind(fingerprint)
+    .fetch_one(pool.as_pg())
+    .await
 }
 
 async fn delete_findings_on(
@@ -118,18 +184,6 @@ async fn delete_findings_on(
         .execute(&mut *conn)
         .await?;
     Ok(())
-}
-
-pub async fn replace_findings(
-    pool: &DbPool,
-    review_id: i64,
-    findings: &[FindingCreate],
-) -> Result<(), sqlx::Error> {
-    let mut tx = pool.as_pg().begin().await?;
-    delete_findings_on(&mut tx, review_id).await?;
-    insert_findings_on(&mut tx, findings).await?;
-    // An uncommitted transaction rolls back on drop, preserving prior findings on error.
-    tx.commit().await
 }
 
 pub async fn update_review(
@@ -282,14 +336,15 @@ async fn insert_findings_on(
             review_id, fingerprint, file_path, line_start, line_end,
             column_start, column_end, severity, detector, rule_id,
             message, suggested_fix, code_snippet, context, category,
-            confidence, judge_rationale
+            confidence, judge_rationale, organization_id
          )
-         SELECT * FROM UNNEST(
+         SELECT batch.*, (SELECT organization_id FROM reviews WHERE id = batch.review_id)
+         FROM UNNEST(
             $1::bigint[], $2::text[], $3::text[], $4::int4[], $5::int4[],
             $6::int4[], $7::int4[], $8::text[], $9::text[], $10::text[],
             $11::text[], $12::text[], $13::text[], $14::text[], $15::text[],
             $16::int4[], $17::text[]
-         )
+         ) AS batch(review_id)
          ON CONFLICT DO NOTHING",
     )
     .bind(&review_ids)

@@ -2,6 +2,7 @@ use crate::detectors::Findings;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn save_review_to_db(
+    repo_id: Option<i64>,
     repo_name: &str,
     pr_number: i64,
     pr_title: &str,
@@ -11,16 +12,12 @@ pub(crate) async fn save_review_to_db(
     head_sha: &str,
     findings: &Findings,
     has_blocking: bool,
+    policy_snapshot: &serde_json::Value,
 ) -> bool {
-    let pool = match crate::bot::CONFIG_POOL.get() {
-        Some(p) => p,
-        None => return false,
+    let (Some(pool), Some(repo_id)) = (crate::bot::CONFIG_POOL.get(), repo_id) else {
+        return false;
     };
-    let repo_id = match crate::db::repos::get_repo_by_full_name(pool, repo_name).await {
-        Ok(Some(r)) => r.id,
-        _ => return false,
-    };
-    let review = match crate::db::reviews::create_review(
+    let review_id = match crate::db::reviews::record_completed_review(
         pool,
         &crate::db::models::ReviewCreate {
             repo_id,
@@ -47,21 +44,43 @@ pub(crate) async fn save_review_to_db(
                 Some(head_sha.to_string())
             },
         },
+        policy_snapshot,
+        has_blocking,
+        |review_id| findings_for_review(findings, review_id),
     )
     .await
     {
-        Ok(r) => r,
+        Ok(id) => id,
         Err(error) => {
-            tracing::error!(error = %error, repo = repo_name, pr = pr_number, "failed to create review record");
+            tracing::error!(error = %error, repo = repo_name, pr = pr_number, "failed to persist review results");
             return false;
         }
     };
-    let batch: Vec<crate::db::models::FindingCreate> = findings
+    let tier1 = findings
+        .findings
+        .iter()
+        .filter(|f| matches!(f.detector.as_str(), "secrets" | "vulnerabilities" | "iac"))
+        .count();
+    crate::metrics::record_tier1_findings(tier1);
+    let event_type = if has_blocking {
+        "review.failed"
+    } else {
+        "review.passed"
+    };
+    crate::db::audit::log_review_result(pool, review_id, event_type).await;
+    true
+}
+
+fn findings_for_review(
+    findings: &Findings,
+    review_id: i64,
+) -> Vec<crate::db::models::FindingCreate> {
+    findings
         .findings
         .iter()
         .map(|f| crate::db::models::FindingCreate {
-            review_id: review.id,
-            fingerprint: Some(format!("{}:{}", review.id, f.fingerprint())),
+            review_id,
+            fingerprint: Some(format!("{review_id}:{}", f.fingerprint())),
             file_path: f.file.clone(),
             line_start: if f.line > 0 {
                 Some(f.line as i32)
@@ -88,44 +107,5 @@ pub(crate) async fn save_review_to_db(
             confidence: f.confidence.map(|c| c as i32),
             judge_rationale: f.judge_rationale.clone(),
         })
-        .collect();
-    if let Err(e) = crate::db::reviews::replace_findings(pool, review.id, &batch).await {
-        // The next review loses its still-open/newly-fixed delta if this write fails.
-        tracing::error!(
-            error = %e,
-            findings = batch.len(),
-            "persisting findings failed; the next review of this PR loses its delta"
-        );
-        return false;
-    }
-    let tier1 = findings
-        .findings
-        .iter()
-        .filter(|f| matches!(f.detector.as_str(), "secrets" | "vulnerabilities" | "iac"))
-        .count();
-    crate::metrics::record_tier1_findings(tier1);
-    let status = if has_blocking { "failed" } else { "passed" };
-    if let Err(e) = crate::db::reviews::update_review(
-        pool,
-        review.id,
-        &crate::db::models::ReviewUpdate {
-            status: Some(status.to_string()),
-            summary_json: None,
-            completed_at: Some(chrono::Utc::now()),
-        },
-    )
-    .await
-    {
-        tracing::error!(error = %e, "failed to update review status");
-        return false;
-    }
-    crate::db::audit::log_event(
-        pool,
-        &format!("review.{status}"),
-        Some(pr_author),
-        Some("review"),
-        Some(review.id),
-    )
-    .await;
-    true
+        .collect()
 }
