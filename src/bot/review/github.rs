@@ -49,6 +49,13 @@ pub async fn fetch_pull_request(
     .await
 }
 
+pub(crate) fn pull_request_head(pr: &serde_json::Value) -> Result<&str> {
+    pr["head"]["sha"]
+        .as_str()
+        .filter(|sha| !sha.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("GitHub pull request response is missing its head SHA"))
+}
+
 /// Concatenate the first `max_files` non-empty patches into one bounded diff.
 pub(crate) fn unified_diff_from_files(
     files: &[serde_json::Value],

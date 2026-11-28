@@ -223,8 +223,9 @@ Goal: produce complete, explainable and failure-isolated review results.
 Status: PostgreSQL verifies the connected repository and installation while recording a signed
 delivery and enqueuing its review. The worker records a job as superseded when the pull request
 head has already moved by the time it fetches the pull request. GitHub review and approval
-requests name the reviewed commit explicitly. The persisted review plan, publication-time
-supersession for the remaining writes, fairness, and publication reconciliation remain open.
+requests name the reviewed commit explicitly. The pipeline checks GitHub again after scanning and
+releases its claim if the head changed before publication began. The persisted review plan,
+fairness, and reconciliation of changes during or after publication remain open.
 
 Dependencies: M0-02, M1-01, M2-03
 

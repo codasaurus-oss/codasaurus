@@ -37,31 +37,34 @@ impl Default for ReviewOptions {
     }
 }
 
-pub async fn review_pr_with_options(
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReviewRunOutcome {
+    Handled,
+    Superseded,
+}
+
+pub(crate) async fn review_pr_with_options(
     token: &str,
     repo_name: &str,
     payload: &WebhookPayload,
     options: ReviewOptions,
-) -> Result<()> {
+) -> Result<ReviewRunOutcome> {
     let pr = match &payload.pull_request {
         Some(p) => p,
-        None => return Ok(()),
+        None => return Ok(ReviewRunOutcome::Handled),
     };
 
     // Draft PRs: skip unless explicitly forced (slash-command path).
     let is_draft = pr["draft"].as_bool().unwrap_or(false);
     if is_draft && !options.force_draft {
         tracing::info!(repo = repo_name, "skipping draft PR");
-        return Ok(());
+        return Ok(ReviewRunOutcome::Handled);
     }
 
     let pr_number = pr["number"].as_i64().unwrap_or(0);
     let mut pr_title = pr["title"].as_str().unwrap_or("").to_string();
     let pr_body = pr["body"].as_str().unwrap_or("").to_string();
-    let head_sha = pr["head"]["sha"]
-        .as_str()
-        .filter(|sha| !sha.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("GitHub pull request response is missing its head SHA"))?;
+    let head_sha = super::github::pull_request_head(pr)?;
 
     let pool = crate::bot::CONFIG_POOL.get();
 
@@ -81,7 +84,7 @@ pub async fn review_pr_with_options(
         }
         if !repo.active {
             tracing::info!(repo = repo_name, "repo inactive, skipping review");
-            return Ok(());
+            return Ok(ReviewRunOutcome::Handled);
         }
     }
 
@@ -94,7 +97,7 @@ pub async fn review_pr_with_options(
     let state = pool.map(ReviewState::from_pool);
 
     // Claim SHA at start to close TOCTOU race between concurrent workers
-    if let Some(ref s) = state {
+    let claimed_state = if let Some(ref s) = state {
         let claimed = if options.force_rereview {
             s.force_claim_sha(repo_name, pr_number, head_sha).await
         } else {
@@ -128,12 +131,17 @@ pub async fn review_pr_with_options(
                     "status",
                 )
                 .await;
-                return Ok(());
+                return Ok(ReviewRunOutcome::Handled);
             }
-            Ok(true) => {}
-            Err(e) => tracing::warn!(error = %e, "SHA claim failed; continuing"),
+            Ok(true) => Some(s),
+            Err(error) => {
+                tracing::warn!(%error, "SHA claim failed; continuing");
+                None
+            }
         }
-    }
+    } else {
+        None
+    };
 
     let options = effective.options;
     let repo_flags = effective.flags;
@@ -171,6 +179,17 @@ pub async fn review_pr_with_options(
 
     let base_sha = pr["base"]["sha"].as_str().unwrap_or("");
     let head_ref = pr["head"]["ref"].as_str().unwrap_or("");
+    let expected_repo_id = db_repo.as_ref().and_then(|repo| repo.github_id);
+    let confirm_target = || {
+        confirm_review_target(
+            token,
+            repo_name,
+            pr_number,
+            head_sha,
+            expected_repo_id,
+            claimed_state,
+        )
+    };
 
     let files = fetch_pr_files(client, repo_name, pr_number, &auth_header)
         .await
@@ -178,13 +197,6 @@ pub async fn review_pr_with_options(
             tracing::error!(error = %e, "failed to fetch PR files");
             e
         })?;
-    if files.is_empty() {
-        tracing::info!(repo = repo_name, pr = pr_number, "no files in PR");
-        // Avoid leaving an in_progress lease that would skip later pushes.
-        complete_sha_claim(&state, repo_name, pr_number, head_sha).await;
-        return Ok(());
-    }
-
     let exclude = config.checks.exclude_patterns.clone();
     let exclude_prepared = crate::detectors::prepare_exclude_patterns(&exclude);
     let files: Vec<serde_json::Value> = files
@@ -195,13 +207,16 @@ pub async fn review_pr_with_options(
         })
         .collect();
     if files.is_empty() {
+        if !confirm_target().await? {
+            return Ok(ReviewRunOutcome::Superseded);
+        }
         tracing::info!(
             repo = repo_name,
             pr = pr_number,
-            "all PR files excluded by patterns"
+            "no reviewable files in PR"
         );
         complete_sha_claim(&state, repo_name, pr_number, head_sha).await;
-        return Ok(());
+        return Ok(ReviewRunOutcome::Handled);
     }
 
     if let Some(pool) = pool {
@@ -807,6 +822,10 @@ pub async fn review_pr_with_options(
     let progress = finding_progress(&prior_findings, &findings);
     let advisory_draft = crate::bot::concern::is_advisory_draft(&findings.findings, has_blocking);
 
+    if !confirm_target().await? {
+        return Ok(ReviewRunOutcome::Superseded);
+    }
+
     let title_fix_note = maybe_fix_pr_title(
         client,
         &headers,
@@ -940,7 +959,7 @@ pub async fn review_pr_with_options(
                 tracing::warn!(error = %e, "auto-apply labels failed");
             }
         }
-        return Ok(());
+        return Ok(ReviewRunOutcome::Handled);
     }
 
     let sequence = maybe_sequence_diagram(
@@ -1246,7 +1265,43 @@ pub async fn review_pr_with_options(
     }
 
     // Walkthrough already covers open/push; slash `describe` is the LLM path.
-    Ok(())
+    Ok(ReviewRunOutcome::Handled)
+}
+
+async fn confirm_review_target(
+    token: &str,
+    repo_name: &str,
+    pr_number: i64,
+    reviewed_head: &str,
+    expected_repo_id: Option<i64>,
+    claimed_state: Option<&ReviewState>,
+) -> Result<bool> {
+    let latest = super::github::fetch_pull_request(token, repo_name, pr_number).await?;
+    let current = publication_target_is_current(&latest, reviewed_head, expected_repo_id)?;
+    if !current {
+        if let Some(state) = claimed_state {
+            if let Err(error) = state
+                .release_sha_claim(repo_name, pr_number, reviewed_head)
+                .await
+            {
+                tracing::warn!(%error, "could not release the superseded review claim");
+            }
+        }
+    }
+    Ok(current)
+}
+
+fn publication_target_is_current(
+    pull_request: &serde_json::Value,
+    reviewed_head: &str,
+    expected_repo_id: Option<i64>,
+) -> Result<bool> {
+    if let Some(expected_repo_id) = expected_repo_id {
+        if pull_request["base"]["repo"]["id"].as_i64() != Some(expected_repo_id) {
+            anyhow::bail!("GitHub repository identity changed before publishing the review");
+        }
+    }
+    Ok(super::github::pull_request_head(pull_request)?.eq_ignore_ascii_case(reviewed_head))
 }
 
 /// Record the reviewed SHA and persist the review so a later push diffs against it.
@@ -1642,5 +1697,21 @@ async fn complete_sha_claim(
         {
             tracing::warn!(error = %e, "failed to store reviewed SHA");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::publication_target_is_current;
+
+    #[test]
+    fn publication_requires_the_reviewed_head_and_original_repository() {
+        let latest =
+            serde_json::json!({"head": {"sha": "review-head"}, "base": {"repo": {"id": 20}}});
+        assert!(publication_target_is_current(&latest, "review-head", Some(20)).unwrap());
+        assert!(!publication_target_is_current(&latest, "stale-head", Some(20)).unwrap());
+        assert!(publication_target_is_current(&latest, "review-head", Some(21)).is_err());
+        let incomplete = serde_json::json!({"base": {"repo": {"id": 20}}});
+        assert!(publication_target_is_current(&incomplete, "review-head", Some(20)).is_err());
     }
 }

@@ -6,7 +6,9 @@ use tokio::time::timeout;
 use super::auth::get_installation_token;
 use super::github_extra;
 use super::markdown;
-use super::review::{fetch_pr_files, fetch_pull_request, review_pr_with_options, ReviewOptions};
+use super::review::{
+    fetch_pr_files, fetch_pull_request, review_pr_with_options, ReviewOptions, ReviewRunOutcome,
+};
 use super::worker::release_claim_best_effort;
 use super::{
     bot_db_pool, github_api_headers, pr_lock, prune_pr_lock, WebhookContext, WebhookPayload,
@@ -1140,7 +1142,7 @@ async fn spawn_review(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
             *head_sha_slot.lock().await = sha.to_string();
         }
         let wrapped = WebhookPayload::for_pull_request(Some(pr_data));
-        review_pr_with_options(
+        let outcome = review_pr_with_options(
             &token,
             &ctx.repo_full_name,
             &wrapped,
@@ -1151,11 +1153,20 @@ async fn spawn_review(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
                 force_rereview: true,
             },
         )
-        .await
+        .await?;
+        match outcome {
+            ReviewRunOutcome::Handled => {
+                tracing::info!(pr = pr_number, "comment-triggered review completed")
+            }
+            ReviewRunOutcome::Superseded => {
+                tracing::info!(pr = pr_number, "comment-triggered review superseded")
+            }
+        }
+        Ok(())
     })
     .await
     {
-        Ok(()) => tracing::info!(pr = pr_number, "comment-triggered review completed"),
+        Ok(()) => {}
         Err(CommandError::Failed(e)) => {
             tracing::error!(pr = pr_number, error = %e, "comment-triggered review failed");
             let sha = head_sha_holder.lock().await.clone();

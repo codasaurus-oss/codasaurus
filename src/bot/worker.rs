@@ -7,7 +7,7 @@ use tracing::Instrument;
 
 use super::auth::get_installation_token;
 use super::queue;
-use super::review::{fetch_pull_request, review_pr_with_options, ReviewOptions};
+use super::review::{fetch_pull_request, review_pr_with_options, ReviewOptions, ReviewRunOutcome};
 use super::{
     bot_db_pool, current_bot_config, pr_lock, prune_pr_lock, BotConfig, WebhookPayload,
     REVIEW_PERMITS,
@@ -258,23 +258,22 @@ async fn process_queued_review(
         let token = get_installation_token(cfg, inst_id).await?;
         let pr_data = fetch_pull_request(&token, repo, pr_number).await?;
         if !is_queued_head_current(&pr_data, head_sha)? {
-            return Ok(QueuedReviewOutcome::Superseded);
+            return Ok(ReviewRunOutcome::Superseded);
         }
         let wrapped = WebhookPayload::for_pull_request(Some(pr_data));
-        review_pr_with_options(&token, repo, &wrapped, opts).await?;
-        Ok::<_, anyhow::Error>(QueuedReviewOutcome::Handled)
+        review_pr_with_options(&token, repo, &wrapped, opts).await
     })
     .await;
 
     match result {
-        Ok(Ok(QueuedReviewOutcome::Handled)) => {
+        Ok(Ok(ReviewRunOutcome::Handled)) => {
             crate::metrics::record_review_ok(started);
             tracing::info!(job_id, repo, pr = pr_number, "queued review completed");
             if let Some(pool) = pool {
                 let _ = queue::mark_done(pool, job_id, lease_id).await;
             }
         }
-        Ok(Ok(QueuedReviewOutcome::Superseded)) => {
+        Ok(Ok(ReviewRunOutcome::Superseded)) => {
             if let Some(pool) = pool {
                 match queue::mark_superseded(pool, job_id, lease_id).await {
                     Ok(true) => {
@@ -344,17 +343,8 @@ async fn process_queued_review(
     prune_pr_lock(repo, pr_number, lock).await;
 }
 
-enum QueuedReviewOutcome {
-    Handled,
-    Superseded,
-}
-
 fn is_queued_head_current(pr: &serde_json::Value, queued_sha: &str) -> anyhow::Result<bool> {
-    let current_sha = pr["head"]["sha"]
-        .as_str()
-        .filter(|sha| !sha.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("GitHub pull request response is missing its head SHA"))?;
-    Ok(current_sha.eq_ignore_ascii_case(queued_sha))
+    Ok(super::review::github::pull_request_head(pr)?.eq_ignore_ascii_case(queued_sha))
 }
 
 pub(crate) async fn release_claim_best_effort(repo: &str, pr_number: i64, head_sha: &str) {
