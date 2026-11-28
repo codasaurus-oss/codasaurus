@@ -151,10 +151,16 @@ async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyho
 
     for migration in FILE_MIGRATOR
         .iter()
-        .filter(|migration| matches!(migration.version, 35 | 36))
+        .filter(|migration| (35..=41).contains(&migration.version))
     {
         sqlx::raw_sql(&migration.sql).execute(&mut *tx).await?;
     }
+    let history: (Option<String>, String) = sqlx::query_as(
+        "SELECT r.policy_revision, f.message FROM reviews r JOIN findings f ON f.review_id = r.id",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(history, (None, "preserve this finding".into()));
 
     // Exercise the constraints that will remain after the legacy checks are lifted.
     sqlx::raw_sql(
