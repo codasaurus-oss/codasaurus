@@ -395,12 +395,14 @@ async fn resolve_bot_config(
 ) -> Option<bot::BotConfig> {
     // If env vars already gave us a config, use it with DB fallbacks
     if let Some(cfg) = env_config {
-        let webhook_secret = if cfg.webhook_secret.is_empty() {
-            db::config::get_config(pool, "github_webhook_secret")
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default()
+        let webhook_secret = if cfg.webhook_secret.trim().is_empty() {
+            bot::resolve_github_webhook_secret(
+                db::config::get_config(pool, "github_webhook_secret")
+                    .await
+                    .ok()
+                    .flatten(),
+            )
+            .unwrap_or_default()
         } else {
             cfg.webhook_secret
         };
@@ -426,10 +428,7 @@ async fn resolve_bot_config(
         _ => crate::github_jwt::resolve_private_key_from_env()?,
     };
 
-    let webhook_secret = stored_webhook_secret
-        .ok()
-        .flatten()
-        .or_else(|| std::env::var("GITHUB_WEBHOOK_SECRET").ok())
+    let webhook_secret = bot::resolve_github_webhook_secret(stored_webhook_secret.ok().flatten())
         .unwrap_or_default();
 
     Some(bot::BotConfig {

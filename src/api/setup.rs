@@ -422,15 +422,17 @@ pub(crate) async fn setup_status(
     use db::config::get_config;
 
     let database = true;
-    let (github_id, llm_provider, llm_configured, admin, slug, public_url) = tokio::join!(
-        get_config(&state.pool, "github_app_id"),
+    let (github_credentials, webhook_secret, llm_provider, llm_configured, admin, slug, public_url) = tokio::join!(
+        super::github_app_credentials(&state.pool),
+        get_config(&state.pool, "github_webhook_secret"),
         get_config(&state.pool, "llm_provider"),
         crate::llm::LlmConfig::from_db_or_env(Some(&state.pool)),
         db::users::owner_exists(&state.pool),
         get_config(&state.pool, "github_app_slug"),
         resolve_public_url(&state, &headers),
     );
-    let github = github_id.ok().flatten().is_some() || crate::util::env_set("GITHUB_APP_ID");
+    let webhook_secret = bot::resolve_github_webhook_secret(webhook_secret?);
+    let github = github_credentials.is_some() && webhook_secret.is_some();
     let llm_provider = llm_provider.ok().flatten();
     let llm = llm_step_complete(llm_provider.as_deref(), llm_configured.is_some());
     let admin = admin?;
@@ -446,10 +448,11 @@ pub(crate) async fn setup_status(
                 .filter(|s| !s.is_empty())
         })
         .map(|slug| format!("https://github.com/apps/{slug}/installations/new"));
-    if admin
-        && super::rbac::current_user(&state.pool, &headers)
-            .await
-            .is_err()
+    if !github
+        || (admin
+            && super::rbac::current_user(&state.pool, &headers)
+                .await
+                .is_err())
     {
         github_install_url = None;
     }

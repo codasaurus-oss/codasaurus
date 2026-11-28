@@ -142,6 +142,10 @@ Goal: a customer reaches a useful first review without operator intervention.
 
 ### M2-01 — Platform bootstrap separation (P0)
 
+Status: setup reports GitHub configuration only when the app credentials and webhook signing
+secret are present. Production configuration validation and deployment restart acceptance
+remain open.
+
 Dependencies: M0-02, M1-03
 
 - Separate operator readiness from authenticated customer onboarding.

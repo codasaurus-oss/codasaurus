@@ -487,7 +487,7 @@ async fn public_endpoints_metrics_token_gate() {
 async fn public_endpoints_setup_status_and_github_manifest() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = test_pool().await;
-    let app = app(pool).await;
+    let app = app(pool.clone()).await;
 
     let status = call(&app, req("GET", "/api/setup/status", None, None)).await;
     assert_eq!(status.status, StatusCode::OK, "{}", status.body);
@@ -497,6 +497,51 @@ async fn public_endpoints_setup_status_and_github_manifest() {
             "{}",
             status.body
         );
+    }
+
+    let keys = [
+        "github_app_id",
+        "github_private_key",
+        "github_webhook_secret",
+    ];
+    let saved = db::config::get_configs(&pool, &keys).await.unwrap();
+    db::config::set_configs(
+        &pool,
+        &[
+            ("github_app_id", "123"),
+            ("github_private_key", ""),
+            ("github_webhook_secret", ""),
+        ],
+    )
+    .await
+    .unwrap();
+    let incomplete = call(&app, req("GET", "/api/setup/status", None, None)).await;
+    assert_eq!(incomplete.status, StatusCode::OK, "{}", incomplete.body);
+    let doc: serde_json::Value = serde_json::from_str(&incomplete.body).unwrap();
+    let complete_from_env = codasaurus::github_jwt::resolve_private_key_from_env().is_some()
+        && std::env::var("GITHUB_WEBHOOK_SECRET").is_ok_and(|value| !value.trim().is_empty());
+    assert_eq!(doc["github"], complete_from_env);
+
+    db::config::set_configs(
+        &pool,
+        &[
+            ("github_private_key", "configured-key-fixture"),
+            ("github_webhook_secret", "configured-secret-fixture"),
+        ],
+    )
+    .await
+    .unwrap();
+    let configured = call(&app, req("GET", "/api/setup/status", None, None)).await;
+    assert_eq!(configured.status, StatusCode::OK, "{}", configured.body);
+    let doc: serde_json::Value = serde_json::from_str(&configured.body).unwrap();
+    assert_eq!(doc["github"], true);
+    assert!(!configured.body.contains("configured-secret-fixture"));
+    for key in keys {
+        if let Some(value) = saved.get(key) {
+            db::config::set_config(&pool, key, value).await.unwrap();
+        } else {
+            db::config::delete_config(&pool, key).await.unwrap();
+        }
     }
 
     let page = call(

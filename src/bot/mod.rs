@@ -196,6 +196,14 @@ pub(crate) async fn repo_or_global_flag(
     enabled
 }
 
+pub(crate) fn resolve_github_webhook_secret(stored: Option<String>) -> Option<String> {
+    stored.filter(|value| !value.trim().is_empty()).or_else(|| {
+        std::env::var("GITHUB_WEBHOOK_SECRET")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    })
+}
+
 async fn reload_bot_config() -> Option<BotConfig> {
     let pool = CONFIG_POOL.get()?;
     let entries = db::config::get_all_config(pool).await.ok()?;
@@ -209,9 +217,8 @@ async fn reload_bot_config() -> Option<BotConfig> {
     let private_key = value("github_private_key")
         .filter(|key| !key.trim().is_empty())
         .or_else(crate::github_jwt::resolve_private_key_from_env)?;
-    let webhook_secret = value("github_webhook_secret")
-        .or_else(|| std::env::var("GITHUB_WEBHOOK_SECRET").ok())
-        .unwrap_or_default();
+    let webhook_secret =
+        resolve_github_webhook_secret(value("github_webhook_secret")).unwrap_or_default();
     Some(BotConfig {
         app_id,
         private_key,
