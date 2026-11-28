@@ -1370,6 +1370,16 @@ async fn review_endpoints_list_detail_findings_sarif_and_dismiss() {
     let (_viewer, viewer_token, _) = seed_user(&pool, "viewer").await;
     let repo = seed_repo(&pool).await;
     let review = seed_review(&pool, repo.id).await;
+    let old_rationale = "fixture0123456789abcdefghijklmnopqrstuvwxyz";
+    sqlx::query(
+        "INSERT INTO findings (review_id, file_path, severity, detector, message, judge_rationale)
+         VALUES ($1, 'legacy.rs', 'warning', 'secrets', 'Check this finding', $2)",
+    )
+    .bind(review.id)
+    .bind(format!("Matched token {old_rationale}"))
+    .execute(pool.as_pg())
+    .await
+    .unwrap();
     let app = app(pool.clone()).await;
 
     assert_unauthorized(&app, "GET", "/api/reviews").await;
@@ -1393,6 +1403,8 @@ async fn review_endpoints_list_detail_findings_sarif_and_dismiss() {
     )
     .await;
     assert_eq!(detail.status, StatusCode::OK, "{}", detail.body);
+    assert!(detail.body.contains("Matched token"));
+    assert!(!detail.body.contains(old_rationale));
     for key in ["review", "findings", "summary", "finding_count"] {
         assert!(
             detail.body.contains(&format!("\"{key}\"")),
@@ -1412,6 +1424,8 @@ async fn review_endpoints_list_detail_findings_sarif_and_dismiss() {
     )
     .await;
     assert_eq!(findings.status, StatusCode::OK, "{}", findings.body);
+    assert!(findings.body.contains("[redacted]"));
+    assert!(!findings.body.contains(old_rationale));
     assert!(
         findings.body.contains("\"findings_by_file\""),
         "{}",

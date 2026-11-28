@@ -82,11 +82,7 @@ fn findings_for_review(
             review_id,
             fingerprint: Some(format!("{review_id}:{}", f.fingerprint())),
             file_path: f.file.clone(),
-            line_start: if f.line > 0 {
-                Some(f.line as i32)
-            } else {
-                None
-            },
+            line_start: i32::try_from(f.line).ok().filter(|line| *line > 0),
             line_end: None,
             column_start: None,
             column_end: None,
@@ -105,7 +101,47 @@ fn findings_for_review(
             context: None,
             category: None,
             confidence: f.confidence.map(|c| c as i32),
-            judge_rationale: f.judge_rationale.clone(),
+            judge_rationale: f
+                .judge_rationale
+                .as_deref()
+                .map(crate::bot::markdown::redact_secrets),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_judge_rationale_uses_the_finding_redactor() {
+        let fixture = "example0123456789abcdefghijklmnop";
+        let mut findings = Findings {
+            findings: vec![crate::detectors::Finding {
+                detector: "secrets".into(),
+                severity: "warning",
+                file: "example.rs".into(),
+                line: 1,
+                column: 0,
+                message: "Review finding".into(),
+                suggestion: None,
+                evidence: None,
+                codemod: None,
+                confidence: None,
+                judge_rationale: Some(format!("Matched token {fixture}")),
+                reachability: None,
+            }],
+        };
+
+        let stored = findings_for_review(&findings, 1);
+        let rationale = stored[0].judge_rationale.as_deref().unwrap();
+        assert!(rationale.starts_with("Matched token "));
+        assert!(rationale.contains("[redacted]"));
+        assert!(!rationale.contains(fixture));
+        assert_eq!(stored[0].line_start, Some(1));
+
+        findings.findings[0].line = usize::MAX;
+        let stored = findings_for_review(&findings, 1);
+        assert_eq!(stored[0].line_start, None);
+    }
 }

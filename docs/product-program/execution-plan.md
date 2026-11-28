@@ -241,6 +241,11 @@ a false clean result.
 
 ### M3-02 — Finding/evidence domain (P0)
 
+Status: persisted model judge rationales use the finding redactor, and the review API applies
+it to historical rationales on read. Persisted line numbers are range-checked. The evidence schema,
+historical storage cleanup, and
+artifact lifecycle remain open.
+
 Dependencies: M3-01
 
 - Normalize provenance, severity, confidence, policy effect, fingerprint and validation.

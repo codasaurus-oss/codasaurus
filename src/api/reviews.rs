@@ -96,8 +96,7 @@ pub(crate) async fn get_review(
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (access, detail) = super::rbac::require_review_read(&state, &headers, id).await?;
-    let findings =
-        db::reviews::get_organization_findings(&state.pool, &access.organization_id, id).await?;
+    let findings = read_findings_for_response(&state.pool, &access.organization_id, id).await?;
     let review = detail.review;
     let effective_policy = match review.policy_revision.as_deref() {
         Some(revision) => Some(
@@ -160,8 +159,7 @@ pub(crate) async fn get_review_findings(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (access, _) = super::rbac::require_review_read(&state, &headers, id).await?;
 
-    let findings =
-        db::reviews::get_organization_findings(&state.pool, &access.organization_id, id).await?;
+    let findings = read_findings_for_response(&state.pool, &access.organization_id, id).await?;
 
     let mut grouped: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
         std::collections::BTreeMap::new();
@@ -185,8 +183,7 @@ pub(crate) async fn get_review_sarif(
     Path(id): Path<i64>,
 ) -> Result<axum::response::Response, ApiError> {
     let (access, detail) = super::rbac::require_review_read(&state, &headers, id).await?;
-    let findings =
-        db::reviews::get_organization_findings(&state.pool, &access.organization_id, id).await?;
+    let findings = read_findings_for_response(&state.pool, &access.organization_id, id).await?;
     let review = detail.review;
     let repo_full_name = detail.repo_full_name;
 
@@ -200,6 +197,22 @@ pub(crate) async fn get_review_sarif(
             serde_json::to_vec(&sarif).unwrap_or_default(),
         ))
         .map_err(ApiError::internal_error)
+}
+
+async fn read_findings_for_response(
+    pool: &db::DbPool,
+    organization_id: &str,
+    review_id: i64,
+) -> Result<Vec<db::Finding>, ApiError> {
+    let mut findings =
+        db::reviews::get_organization_findings(pool, organization_id, review_id).await?;
+    for finding in &mut findings {
+        // Older review rows may contain model output saved before write-time redaction.
+        if let Some(rationale) = finding.judge_rationale.as_mut() {
+            *rationale = crate::bot::markdown::redact_secrets(rationale);
+        }
+    }
+    Ok(findings)
 }
 
 /// POST /api/reviews/dismiss — dismiss a finding into the learning store
