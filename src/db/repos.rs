@@ -141,13 +141,13 @@ pub async fn update_repo(
     pool: &DbPool,
     organization_id: &str,
     id: i64,
-    config_json: &str,
-    active: bool,
+    config_json: Option<&str>,
+    active: Option<bool>,
     default_branch: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
     let updated = db_execute!(
         pool,
-        "UPDATE repos SET config_json = ?, active = ?,
+        "UPDATE repos SET config_json = COALESCE(?, config_json), active = COALESCE(?, active),
              default_branch = COALESCE(?, default_branch), updated_at = CURRENT_TIMESTAMP
          WHERE organization_id = ?::text::uuid AND id = ?",
         config_json,

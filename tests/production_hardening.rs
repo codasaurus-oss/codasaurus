@@ -816,11 +816,16 @@ async fn viewer_repo_and_review_reads_go_through_policy() {
             expected,
         );
     }
-    assert!(
-        !db::repos::update_repo(&pool, &other, repo.id, "", true, Some("wrong-branch"))
-            .await
-            .unwrap()
-    );
+    assert!(!db::repos::update_repo(
+        &pool,
+        &other,
+        repo.id,
+        Some(""),
+        Some(true),
+        Some("wrong-branch")
+    )
+    .await
+    .unwrap());
     assert!(!db::repos::delete_repo(&pool, &other, repo.id)
         .await
         .unwrap());

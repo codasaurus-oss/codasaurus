@@ -305,8 +305,8 @@ async fn bulk_repo_upsert_preserves_local_config_and_active_state() {
         &pool,
         db::DEFAULT_ORGANIZATION_ID,
         existing.id,
-        config,
-        true,
+        Some(config),
+        Some(true),
         None,
     )
     .await

@@ -13,8 +13,8 @@ use super::AppState;
 
 #[derive(Deserialize)]
 pub struct UpdateRepoBody {
-    pub config_json: String,
-    pub active: bool,
+    pub config_json: Option<String>,
+    pub active: Option<bool>,
     /// Manual override; GitHub sync no longer overwrites it.
     pub default_branch: Option<String>,
 }
@@ -217,9 +217,9 @@ pub(crate) async fn update_repo(
         super::rbac::require_capability(&state, &headers, super::rbac::Capability::RepositoryWrite)
             .await?;
     // Don't persist broken JSON the dashboard could never parse back.
-    if !body.config_json.trim().is_empty()
-        && serde_json::from_str::<serde_json::Value>(&body.config_json).is_err()
-    {
+    if body.config_json.as_deref().is_some_and(|raw| {
+        !raw.trim().is_empty() && serde_json::from_str::<serde_json::Value>(raw).is_err()
+    }) {
         return Err(ApiError::bad_request("config_json must be valid JSON"));
     }
     if body
@@ -229,11 +229,16 @@ pub(crate) async fn update_repo(
     {
         return Err(ApiError::bad_request("default_branch must not be empty"));
     }
+    if body.config_json.is_none() && body.active.is_none() && body.default_branch.is_none() {
+        return Err(ApiError::bad_request(
+            "Provide at least one repository setting",
+        ));
+    }
     if !db::repos::update_repo(
         &state.pool,
         &access.organization_id,
         id,
-        &body.config_json,
+        body.config_json.as_deref(),
         body.active,
         body.default_branch.as_deref(),
     )

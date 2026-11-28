@@ -1192,6 +1192,21 @@ async fn repo_endpoints_list_detail_update_sync_and_delete() {
         updated.config_json.as_deref(),
         Some("{\"review_strictness\":\"strict\"}")
     );
+    let pause = call(
+        &app,
+        req(
+            "PUT",
+            format!("/api/repos/{}", repo.id),
+            Some(&maint_token),
+            Some(serde_json::json!({"active": false})),
+        ),
+    )
+    .await;
+    assert_eq!(pause.status, StatusCode::OK, "{}", pause.body);
+    let paused = db::repos::get_repo(&pool, repo.id).await.unwrap().unwrap();
+    assert!(!paused.active);
+    assert_eq!(paused.config_json, updated.config_json);
+    assert_eq!(paused.default_branch, updated.default_branch);
 
     let github_keys = ["github_app_id", "github_private_key", "github_app_slug"];
     let mut saved = Vec::new();
@@ -2234,9 +2249,16 @@ async fn webhook_acknowledges_review_only_after_atomic_enqueue() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = test_pool().await;
     let repo = seed_repo(&pool).await;
-    db::repos::update_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id, "", true, None)
-        .await
-        .unwrap();
+    db::repos::update_repo(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        repo.id,
+        None,
+        Some(true),
+        None,
+    )
+    .await
+    .unwrap();
     let app = app(pool.clone()).await;
     let delivery = uuid::Uuid::new_v4().to_string();
     let request = |sha: &str| {
@@ -2330,8 +2352,8 @@ async fn manual_default_branch_survives_sync() {
         &pool,
         db::DEFAULT_ORGANIZATION_ID,
         repo.id,
-        "",
-        true,
+        None,
+        Some(true),
         Some("develop"),
     )
     .await

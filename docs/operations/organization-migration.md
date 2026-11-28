@@ -55,6 +55,17 @@ Repository-level detach events disable only the affected repositories.
 [GitHub App manifest registration](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)
 and [installation webhook events](https://docs.github.com/en/webhooks/webhook-events-and-payloads#installation).
 
+## Review policy history
+
+Migration 0041 adds organization-owned policy revisions and links new completed reviews to the
+revision used by the review pipeline. Existing reviews keep their history with an empty revision.
+The review detail API exposes the recorded detector toggles, gate conditions, severity thresholds,
+and selected workflow options. It excludes credentials, free-text instructions, and path patterns.
+A rerun of the same commit replaces its result and revision together.
+
+The repository update API applies only the fields included in a request. Pause and enable actions
+send only the new active state, so a settings edit made in another browser is preserved.
+
 ## Deploy and verify
 
 Take a database snapshot before deploying. SQLx applies the migration in one transaction. The
