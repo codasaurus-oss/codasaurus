@@ -916,47 +916,27 @@ pub(crate) async fn review_pr_with_options(
         )
         .await?;
         if repo_flags.auto_approve && !gate_blocks_review {
-            let already_approved = super::github::review_exists(
+            let sha_short = head_sha.get(..7).unwrap_or(head_sha);
+            let review_body = serde_json::json!({
+                "commit_id": head_sha,
+                "body": format!(
+                    "### Codasaurus\n\nCommit `{sha_short}` looks clear on Tier-1 checks. \
+                     A maintainer still needs to merge."
+                ),
+                "event": "APPROVE",
+            });
+            if let Err(e) = publish_pr_review(
                 client,
                 &auth_header,
                 repo_name,
                 pr_number,
                 head_sha,
-                None,
+                "approve",
+                &review_body,
             )
             .await
-            .unwrap_or(false);
-            if already_approved {
-                tracing::info!(
-                    repo = repo_name,
-                    pr_number,
-                    sha = head_sha,
-                    "PR review already exists for commit; skipping duplicate APPROVE"
-                );
-            } else {
-                let sha_short = head_sha.get(..7).unwrap_or(head_sha);
-                let review_body = serde_json::json!({
-                    "commit_id": head_sha,
-                    "body": format!(
-                        "### Codasaurus\n\nCommit `{sha_short}` looks clear on Tier-1 checks. \
-                         A maintainer still needs to merge."
-                    ),
-                    "event": "APPROVE",
-                });
-                match post_pr_review(
-                    client,
-                    &auth_header,
-                    repo_name,
-                    pr_number,
-                    &review_body,
-                    "post_pr_approve",
-                )
-                .await
-                {
-                    Ok(resp) if resp.status().is_success() => {}
-                    Ok(resp) => tracing::warn!(status = %resp.status(), "auto APPROVE failed"),
-                    Err(e) => tracing::warn!(error = %e, "auto APPROVE failed"),
-                }
+            {
+                tracing::warn!(error = %e, "auto APPROVE failed");
             }
         }
         let check = policy_pack.create_check_run.then(|| {
@@ -1068,47 +1048,20 @@ pub(crate) async fn review_pr_with_options(
             "comments": review_comments,
         });
 
-        let already_posted = super::github::review_exists(
+        // Walkthrough already updated above; do not claim SHA so a retry can
+        // re-post inline comments / REQUEST_CHANGES after transient GitHub errors.
+        // The marker-based pre-check and post-failure reconciliation live in
+        // `publish_pr_review`: an ambiguous failure must never post twice.
+        publish_pr_review(
             client,
             &auth_header,
             repo_name,
             pr_number,
             head_sha,
-            None,
+            "findings",
+            &review_body,
         )
-        .await
-        .unwrap_or(false);
-        if already_posted {
-            tracing::info!(
-                repo = repo_name,
-                pr_number,
-                sha = head_sha,
-                "PR review already exists for commit; skipping duplicate POST"
-            );
-        } else {
-            let resp = post_pr_review(
-                client,
-                &auth_header,
-                repo_name,
-                pr_number,
-                &review_body,
-                "post_pr_review",
-            )
-            .await?;
-
-            if !resp.status().is_success() {
-                // Walkthrough already updated above; do not claim SHA so a retry can
-                // re-post inline comments / REQUEST_CHANGES after transient GitHub errors.
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                tracing::warn!(
-                    status = %status,
-                    body = %body.chars().take(400).collect::<String>(),
-                    "PR review API failed after walkthrough update"
-                );
-                anyhow::bail!("GitHub PR review POST failed with status {status}");
-            }
-        }
+        .await?;
     }
 
     let mut premerge_md = String::new();
@@ -1366,36 +1319,110 @@ async fn persist_review(
     .await
 }
 
-/// POST a pull-request review with the shared retry policy and headers.
+/// Create a pull-request review at most once for `(head_sha, kind)`.
+///
+/// GitHub's create-review endpoint is not idempotent: a timeout or 5xx leaves
+/// an ambiguous result, and blindly retrying the POST would post a second
+/// review. So we list by marker before the POST and again after any failed
+/// POST, reconciling to the review an earlier attempt may have created.
+/// Returns `true` only when this call actually created the review.
+async fn publish_pr_review(
+    client: &reqwest::Client,
+    auth_header: &str,
+    repo_name: &str,
+    pr_number: i64,
+    head_sha: &str,
+    kind: &str,
+    body: &serde_json::Value,
+) -> Result<bool> {
+    let marker = super::github::review_marker(head_sha, kind);
+    if super::github::review_exists(
+        client,
+        auth_header,
+        repo_name,
+        pr_number,
+        head_sha,
+        Some(&marker),
+    )
+    .await?
+    {
+        tracing::info!(
+            repo = repo_name,
+            pr_number,
+            sha = head_sha,
+            %kind,
+            "PR review already exists for commit; skipping duplicate POST"
+        );
+        return Ok(false);
+    }
+
+    let mut tagged = body.clone();
+    tagged["body"] = serde_json::Value::String(super::github::with_review_marker(
+        body["body"].as_str().unwrap_or(""),
+        head_sha,
+        kind,
+    ));
+    match post_pr_review(client, auth_header, repo_name, pr_number, &tagged).await {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            // Ambiguous failure: the create may have landed server-side. Re-list
+            // by marker and reconcile instead of re-POSTing; surface the original
+            // error only when no marked review exists.
+            match super::github::review_exists(
+                client,
+                auth_header,
+                repo_name,
+                pr_number,
+                head_sha,
+                Some(&marker),
+            )
+            .await
+            {
+                Ok(true) => {
+                    tracing::warn!(
+                        repo = repo_name,
+                        pr_number,
+                        sha = head_sha,
+                        %kind,
+                        error = %error,
+                        "reconciled PR review posted by an earlier attempt"
+                    );
+                    Ok(false)
+                }
+                Ok(false) => Err(error),
+                Err(list_error) => Err(error.context(format!(
+                    "also failed to reconcile PR reviews by marker: {list_error}"
+                ))),
+            }
+        }
+    }
+}
+
+/// POST a pull-request review once, with the shared headers.
+///
+/// No retries here on purpose: a 5xx or timeout is ambiguous, and retrying the
+/// create would duplicate the review. [`publish_pr_review`] reconciles by marker.
 async fn post_pr_review(
     client: &reqwest::Client,
     auth_header: &str,
     repo_name: &str,
     pr_number: i64,
     body: &serde_json::Value,
-    op: &'static str,
-) -> Result<reqwest::Response> {
+) -> Result<()> {
     let url = format!("https://api.github.com/repos/{repo_name}/pulls/{pr_number}/reviews");
-    retry_async(
-        &RetryConfig::api_default(),
-        op,
-        &is_reqwest_error_retryable,
-        || async {
-            client
-                .post(&url)
-                .header("Authorization", auth_header)
-                .header("Accept", "application/vnd.github+json")
-                .header(
-                    "User-Agent",
-                    concat!("codasaurus/", env!("CARGO_PKG_VERSION")),
-                )
-                .json(body)
-                .send()
-                .await
-                .map_err(Into::into)
-        },
-    )
-    .await
+    client
+        .post(&url)
+        .header("Authorization", auth_header)
+        .header("Accept", "application/vnd.github+json")
+        .header(
+            "User-Agent",
+            concat!("codasaurus/", env!("CARGO_PKG_VERSION")),
+        )
+        .json(body)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
 }
 
 async fn load_prior_findings(

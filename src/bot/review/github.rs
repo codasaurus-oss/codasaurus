@@ -235,7 +235,10 @@ pub(crate) async fn posted_inline_fingerprints(
 /// Pages of inline comments to scan. Past this a PR has more review comments
 /// than we would ever post, and the scan costs more than a duplicate.
 const MAX_INLINE_COMMENT_PAGES: usize = 10;
-/// Bound review-history scans while still covering ordinary high-activity PRs.
+/// Bound review-history scans to 10 pages of 100 reviews. Past this bound the
+/// marker may be missed and a duplicate review is possible: GitHub's create-
+/// review endpoint is not idempotent, so we prefer a bounded scan over an
+/// unbounded listing on every publish.
 const MAX_REVIEW_PAGES: usize = 10;
 
 /// Pull every `fingerprint: <hex>` marker out of one comment body. The marker is
@@ -266,6 +269,25 @@ fn comment_marker(kind: &str) -> String {
 
 fn with_comment_marker(body: &str, kind: &str) -> String {
     let marker = comment_marker(kind);
+    if body.contains(&marker) {
+        body.to_owned()
+    } else {
+        format!("{body}\n{marker}")
+    }
+}
+
+/// Marker appended to every pull-request review posted by this path. It is
+/// stable for a given head SHA + kind and distinct across kinds, so a retry can
+/// recognise a review an earlier attempt created.
+const REVIEW_MARKER_PREFIX: &str = "<!-- codasaurus:review:";
+const REVIEW_MARKER_SUFFIX: &str = " -->";
+
+pub(crate) fn review_marker(head_sha: &str, kind: &str) -> String {
+    format!("{REVIEW_MARKER_PREFIX}{head_sha}:{kind}{REVIEW_MARKER_SUFFIX}")
+}
+
+pub(crate) fn with_review_marker(body: &str, head_sha: &str, kind: &str) -> String {
+    let marker = review_marker(head_sha, kind);
     if body.contains(&marker) {
         body.to_owned()
     } else {
@@ -483,9 +505,9 @@ pub(crate) fn next_github_link(headers: &reqwest::header::HeaderMap) -> Option<S
     None
 }
 
-/// True when GitHub already has a review for `head_sha`. When `marker` is set,
-/// only reviews whose body contains it are considered, so an independent review
-/// can be posted for the same commit without colliding with idempotency checks.
+/// True when GitHub already has a review for `head_sha`. A set `marker` is
+/// matched in addition to `head_sha`, so an earlier attempt's review is found
+/// even when GitHub normalises or omits `commit_id`.
 pub(crate) async fn review_exists(
     client: &reqwest::Client,
     auth_header: &str,
@@ -511,17 +533,15 @@ pub(crate) async fn review_exists(
         )
         .await?;
         let page_len = reviews.len();
-        if reviews.iter().any(|r| {
-            let sha_matches = r
-                .get("commit_id")
-                .and_then(|v| v.as_str())
-                .is_some_and(|sha| sha == head_sha);
-            sha_matches
-                && marker.is_none_or(|m| {
-                    r.get("body")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|body| body.contains(m))
-                })
+        if reviews.iter().any(|r| match marker {
+            // Keep the original SHA check and add the marker: an earlier
+            // attempt's review is found even if GitHub reports a different or
+            // missing `commit_id`.
+            Some(m) => {
+                r["body"].as_str().is_some_and(|body| body.contains(m))
+                    || r["commit_id"].as_str().is_some_and(|sha| sha == head_sha)
+            }
+            None => r["commit_id"].as_str().is_some_and(|sha| sha == head_sha),
         }) {
             return Ok(true);
         }
