@@ -1137,6 +1137,7 @@ pub(crate) async fn github_manifest_page(
     headers: axum::http::HeaderMap,
     Query(params): Query<ManifestPageQuery>,
 ) -> Result<impl axum::response::IntoResponse, ApiError> {
+    require_setup_open_or_operator(&state, &headers).await?;
     use axum::http::{header, StatusCode};
     use axum::response::Html;
 
@@ -1234,6 +1235,7 @@ pub(crate) async fn github_manifest_url(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    require_setup_open_or_operator(&state, &headers).await?;
     let public_url = resolve_public_url(&state, &headers).await;
     Ok(Json(build_manifest(&public_url)))
 }

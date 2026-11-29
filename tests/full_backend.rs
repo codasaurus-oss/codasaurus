@@ -640,6 +640,31 @@ async fn public_endpoints_setup_status_and_github_manifest() {
         with_code.body
     );
     assert!(with_code.body.contains(nonce));
+
+    // Once an owner exists, manifest generation is bootstrap-operator only.
+    let viewer_token = seed_user(&pool, "viewer").await.1;
+    let operator_token = seed_operator(&pool).await;
+    for uri in [
+        "/api/setup/github/manifest-page",
+        "/api/setup/github/manifest-url",
+    ] {
+        let anon = call(&app, req("GET", uri, None, None)).await;
+        assert_eq!(
+            anon.status,
+            StatusCode::UNAUTHORIZED,
+            "{uri}: {}",
+            anon.body
+        );
+        let viewer = call(&app, req("GET", uri, Some(&viewer_token), None)).await;
+        assert_eq!(
+            viewer.status,
+            StatusCode::FORBIDDEN,
+            "{uri}: {}",
+            viewer.body
+        );
+        let operator = call(&app, req("GET", uri, Some(&operator_token), None)).await;
+        assert_eq!(operator.status, StatusCode::OK, "{uri}: {}", operator.body);
+    }
 }
 
 #[tokio::test]
