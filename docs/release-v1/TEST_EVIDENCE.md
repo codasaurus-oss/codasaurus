@@ -1,0 +1,242 @@
+# Real-backend end-to-end testing: feasibility and design
+
+Date: 2026-11-29. Branch: `hardening/2026-11-29`. Backend HEAD: `a543c13`. Frontend submodule: `1323909e`.
+
+This document answers whether real-backend end-to-end testing is achievable in this repository and designs the smallest useful addition. It is read-only analysis; no `src/`, `tests/`, or `codasaurus-frontend/` code was changed.
+
+## Auth verdict
+
+**Possible, with no real IdP required for local password auth.** There is no test-only login bypass, and none is needed.
+
+The local password path is active unless provider-managed auth is both selected and actually configured:
+
+- `src/api/auth.rs:22-33` defines the gate:
+  - `zitadel_managed()` is true only when `CODASAURUS_AUTH_MODE` is `zitadel` (case-insensitive).
+  - `provider_managed()` is `zitadel_managed() && crate::oidc::OidcConfig::enabled()`. The comment states the intent: "keeps a fresh/local install recoverable when the optional ZITADEL mode is selected before its client credentials exist."
+- `src/api/auth.rs:214-265` `POST /api/auth/login` rejects only when `provider_managed()` is true (`ApiError::gone("Local password sign-in is disabled; use the configured ZITADEL sign-in")`, line 222-224). Otherwise it rate-limits, verifies password via `db::users::verify_password`, creates a DB session via `db::sessions::create_session`, audits the login, sets the `codasaurus_session` cookie, and returns the user.
+- `src/oidc.rs:48-80` makes OIDC "enabled" only when issuer and client id are present (`OIDC_ISSUER`/`ZITADEL_ISSUER` and `OIDC_CLIENT_ID`/`ZITADEL_CLIENT_ID`). Missing credentials mean `OidcConfig::from_env()` returns `None` and `enabled()` is false.
+- `src/api/auth.rs:110-152` cookie security is compatible with local HTTP E2E: `cookie_should_be_secure()` returns false when `CODASAURUS_INSECURE_COOKIES=1`/true, or when `PUBLIC_URL` does not start with `https://` (line 127-131); it defaults secure otherwise. For local Playwright over `http://127.0.0.1:*`, set `PUBLIC_URL=http://127.0.0.1:<port>` or `CODASAURUS_INSECURE_COOKIES=1` so the browser keeps the cookie.
+- `src/api/auth.rs:438-553` invite acceptance is also a real local-auth path when the invite does not require OIDC (`invite_requires_oidc` returns true only for non-default orgs or provider_managed, line 433-435). It validates password policy, creates/verifies the local account, accepts the invite, creates a session, sets cookie.
+
+**No test-only auth bypass exists.** I searched `src` for test/dev auth bypass patterns and found none. The existing integration harness authenticates by seeding a user and creating a session directly in the DB (`tests/full_backend.rs:158-176` `seed_user`/`seed_operator` use `db::users::create_user`/`create_bootstrap_owner` and `db::sessions::create_session`), then passing `Cookie: codasaurus_session=<token>` (`tests/full_backend.rs:73-96`). That is appropriate for Rust integration tests; browser E2E should prefer the real login or invite flow so it exercises the auth path.
+
+**Bootstrap/operator caveat for a fresh database:** `src/serve.rs:123-137` refuses to start when no owner exists and `CODASAURUS_BOOTSTRAP_SECRET` is shorter than 16 chars; with a valid secret it arms the bootstrap secret in Redis. For E2E, either pre-seed an owner in the DB before starting the server, or provide a valid `CODASAURUS_BOOTSTRAP_SECRET` and use the bootstrap/setup path. Pre-seeding is simpler and does not weaken production auth.
+
+## Current test reality
+
+### Layer 1: Rust unit/integration tests (real DB/Redis, no browser)
+
+- `cargo test --locked` is the CI gate (`.github/workflows/ci.yml:35-80`). It runs with Postgres (`pgvector/pgvector:0.8.7-pg19-trixie`) and Redis services, `CODASAURUS_TEST_DATABASE_URL` and `REDIS_URL` set. CI also runs fmt, clippy, audit, cargo-deny, build, Docker build.
+- `tests/full_backend.rs:1-6` describes itself as "End-to-end HTTP harness: every backend route against real Postgres + Redis". It builds the real router with `codasaurus::serve::build_router(pool, redis, Some(test_bot_config())).layer(MockConnectInfo(...))` (`tests/full_backend.rs:64-71`), seeds data directly in DB, and issues HTTP requests through the router via `tower::ServiceExt::oneshot`. It covers auth, setup, repos, reviews, triage, webhooks, orgs, settings, RBAC, pagination, malformed input, metrics, branding, SPA/API 404 behavior (`tests/full_backend.rs` is 3166 lines; sampled through the file shows broad route coverage).
+- `tests/production_hardening.rs:1-6` covers auth/OIDC identity linking, session behavior, config overlay, webhook dedup, review state SHA claims, SSRF, RBAC, invite acceptance, owner invariants, policy revision, SQL error redaction, and existence-leak checks. It uses `api::build_router(...)` directly (line 112-119) for many auth/RBAC tests and a real DB pool.
+- DB tests refuse to use `DATABASE_URL` and require a dedicated `CODASAURUS_TEST_DATABASE_URL` (`tests/common/mod.rs:1-29`).
+
+**Proven by this layer:** route contracts, RBAC, DB invariants, webhook signature/dedup logic, session/auth semantics, many security edge cases. **Not proven:** browser rendering, JS client behavior, cookie handling in a browser, real SPA routing, CSS/layout, frontend-backend field-shape agreement as experienced by the UI.
+
+### Layer 2: Frontend unit tests (Vitest/jsdom, mocked fetch)
+
+- `codasaurus-frontend/package.json:10` runs `vitest run`. CI dashboard job runs lint, `npm test`, build (`.github/workflows/ci.yml:193-220`), Node 26, `npm ci`.
+- `codasaurus-frontend/src/tests/setup.ts:1-13` installs jsdom test shims (ResizeObserver, scrollIntoView, getAnimations).
+- `codasaurus-frontend/src/tests/api.test.ts:1-163` unit-tests the API client: schema parsing, credentials/content-type, timeout, 401 handler/cache clear/redirect, 429 Retry-After, summary JSON parsing. It stubs `globalThis.fetch`.
+
+**Proven:** client utility behavior in isolation. **Not proven:** real backend responses, real browser navigation/cookies, end-user flows.
+
+### Layer 3: Frontend Playwright E2E (mocked API, no backend)
+
+- `codasaurus-frontend/playwright.config.ts:1-24`: `testDir: "./src/tests/e2e"`, `baseURL: http://127.0.0.1:4173`, Chromium only, trace on first retry, CI retries 1. `webServer` runs `npm run build && npm run preview -- --host 127.0.0.1 --port 4173 --strictPort`, `timeout: 120_000`, `reuseExistingServer: !process.env.CI`. No backend process is started.
+- `codasaurus-frontend/src/tests/e2e/critical.spec.ts:1-482` is the only e2e spec. It defines a `mockApi` helper (lines 86-102) that intercepts `**/api/**` and fulfills with stubbed JSON/status/headers; unhandled API paths return `404 {error:"not_found"}`. It also stubs `**/health`. Every test uses this mock.
+- The 8 tests cover: sign-in stores session cookie and opens dashboard / setup recovery (parameterized, lines 108-156); org switching refreshes navigation (158-192); OIDC invite sends member to provider sign-in (194-211); invite acceptance signs in and opens dashboard (213-262); setup wizard completes (264-303); reviews render data and empty state (305-340); theme persists across reload (342-373); first-review guidance handoff (375-412); triage filters and GitHub PR status dialog/reviewer request (414-482).
+
+**Proven:** UI rendering, routing, component behavior, and that the frontend can consume the *mocked* shapes the test author wrote. **Not proven:** that any real backend endpoint exists at those paths, returns those fields/status codes, sets cookies the browser accepts, enforces RBAC, or agrees with the frontend contracts. If the backend were deleted entirely, this suite would still pass because it never contacts a backend; the webServer only serves the built frontend preview.
+
+### Layer 4: Real-backend browser E2E
+
+**None.** No Playwright config, test, or CI job runs the browser against a live Codasaurus backend.
+
+## Seeding: what a meaningful screen needs
+
+The DB schema is embedded in `migrations/` and applied by SQLx (`src/db/migrations.rs:1-18`, `FILE_MIGRATOR = sqlx::migrate!("./migrations")`). Default organization is created by migration `0033_organization_foundation.sql:6-11` as UUID `00000000-0000-4000-8000-000000000001` (`src/db/mod.rs:25`).
+
+Key seeding facts, with evidence:
+
+| Need | How | Evidence |
+|---|---|---|
+| User with local password | `db::users::create_user(pool, email, password, role)` or `create_bootstrap_owner` | `src/db/users.rs:52-82`; owner variant sets `is_bootstrap` and owner role. |
+| Default-org membership | Automatic on user insert via trigger `users_sync_dashboard_membership` | `migrations/0034_dashboard_membership_sessions.sql:10-35` inserts into `organization_memberships` on user INSERT/role/capability UPDATE. |
+| Session for API/Rust harness | `db::sessions::create_session(pool, email)` returns raw token; only SHA-256 stored; requires membership row | `src/db/sessions.rs:24-109`; joins `organization_memberships` and fails `RowNotFound` if missing. |
+| Browser-authenticated session | Prefer real `POST /api/auth/login` with seeded user; cookie is `codasaurus_session` | `src/api/auth.rs:214-265`, cookie name line 20. |
+| Repository | `db::repos::create_repo(pool, &RepoCreate{...})` | `src/db/repos.rs:74-99` (inserts repo; install status joined from `github_installations` in reads). `tests/full_backend.rs:175-190` seeds a repo. |
+| Review | `db::reviews::create_review(pool, &ReviewCreate{...})` | `src/db/reviews.rs`/`src/db/models.rs:39-60`; `tests/full_backend.rs:192-207` seeds a review. |
+| Finding for review detail | Insert into `findings` or use review/finding helpers | `tests/full_backend.rs:1522-1531` inserts a finding row directly for review-detail assertions. |
+| Invite | `db::invites::create_invite(...)` | `tests/full_backend.rs:1119-1125`, `tests/production_hardening.rs:47-57`. |
+| Organization | `POST /api/organizations` (authenticated) or DB helpers | `tests/full_backend.rs:1475-1496` creates and switches org via API. |
+
+For a realistic UI screen, minimum seed is: one owner user + session/login, one repo, one review (optionally findings). The `tests/full_backend.rs` helpers already model this shape; they can be extracted into a shared test-support module or reimplemented in a thin E2E seed binary/fixture.
+
+## Driving the backend: reusable seams
+
+1. **Rust integration harness as seed/act reference.** `tests/full_backend.rs` already proves the HTTP contract against the real router and DB. Its helper pattern is the right seam: build app, seed DB rows, make HTTP requests. For browser E2E, keep Rust/DB as seed + optional assertion side, let Playwright assert UI. Do not duplicate business logic in Playwright fixtures.
+2. **`codasaurus::serve::build_router(pool, redis, Some(bot_config))`** is the reusable in-process router (`src/serve.rs:159-300`, `tests/full_backend.rs:64-71`). It wires auth, protected routes, webhook, health, branding, SPA fallback, security headers, body limit, request timeout, and starts the review queue worker (`src/serve.rs:193-197`).
+3. **`serve()` is the full process entry** (`src/serve.rs:43-157`): connects DB, syncs env/DB config, resolves bot config, applies offline mode, connects Redis, arms bootstrap secret when no owner exists, binds listener, graceful shutdown. Use this for process-level E2E that wants startup behavior; use `build_router` for in-process harnesses.
+4. **DB module helpers are stable seams** for seeding: `db::users`, `db::sessions`, `db::repos`, `db::reviews`, `db::invites`, `db::config`, `db::organizations` (`src/db/mod.rs` module list). Rust integration tests already use them directly.
+5. **Playwright seam.** Current config always builds/previews frontend with no backend (`codasaurus-frontend/playwright.config.ts:17-23`). A real-backend suite should be a separate Playwright config/project (e.g. `playwright.real.config.ts`) that points `baseURL` at a running Codasaurus server and does not mock `**/api/**`. Keep mocked `critical.spec.ts` intact.
+
+## Webhook realism without GitHub
+
+**Partially possible, with clear limits.**
+
+- Signature check is HMAC-SHA256 over raw body with `X-Hub-Signature-256: sha256=<hex>`, constant-time compare, and empty secret fails closed (`src/bot/verify.rs:7-24`). `handle_webhook` reads `x-hub-signature-256`, verifies it, requires `x-github-delivery`, acknowledges `ping`, parses JSON payload (`src/bot/mod.rs:491-543`).
+- A local test can set the webhook secret in bot config and send a correctly signed payload. `tests/full_backend.rs:53-62` constructs a `BotConfig` with `webhook_secret = TEST_WEBHOOK_SECRET`; `tests/full_backend.rs:335-384` signs payloads with HMAC-SHA256 and exercises bad signature, missing delivery, and ping through the real app.
+- Pull request deliveries go through `ingest_review_delivery` (`src/bot/mod.rs:944+`): validates repo/pr/head sha, resolves/stores repo connection state, checks installation identity, and enqueues durable review jobs via `src/bot/queue.rs` (`enqueue_delivery`/`persist_job`, lines 109-193). The queue is real Postgres-backed work.
+- **Limit:** producing an actual completed review usually requires GitHub API access (fetch PR files/diff, post comments/checks, installation token exchange). `src/serve.rs:193-197` starts the review worker in `build_router`; with fake GitHub credentials and no network, jobs will fail/retry rather than produce a realistic reviewed PR. Therefore webhook realism is feasible for ingestion, dedupe, signature, queueing, and DB state transitions that do not call GitHub; it is not feasible for full review completion without a GitHub API fake/stub boundary.
+
+## What is proven today, per layer
+
+| Layer | Proven | Not proven |
+|---|---:|---|
+| Rust unit tests | Pure logic, parsers, guards, small components as covered by `cargo test` | Browser, real HTTP stack composition in browser, frontend contract |
+| Rust integration (real Postgres+Redis, router/oneshot) | Route behavior, auth/RBAC, DB invariants, webhook signature/dedup/ingestion edges, serialization, security hardening, many error paths | Real browser, JS client, cookie behavior in browser, SPA assets, visual/accessibility behavior, frontend field wiring |
+| Frontend Vitest (jsdom) | API client helpers, schema/error handling, component behavior as unit-tested | Real backend, real network, browser navigation/cookies |
+| Frontend Playwright mocked | UI flows against stubbed API responses; routing; cookie/localStorage UI effects in browser | Any real backend contract; any real auth/DB/RBAC; any end-to-end correctness |
+| Real-backend browser E2E | Nothing | Everything this layer would cover |
+
+Blunt statement: today there is **no proof** that the shipped frontend and shipped backend work together in a browser against real state. The mocked Playwright suite is useful fast feedback, but it is contract theater unless paired with real-backend coverage.
+
+## Smallest real-backend E2E design
+
+Add a second Playwright suite, do not replace the mocked one. Keep it small, deterministic, and DB-seeded. Run against a real Codasaurus server (Rust backend + built frontend) with Postgres and Redis; no real GitHub App, no real ZITADEL.
+
+### Five critical journeys (ranked by user impact)
+
+1. **Local sign-in opens an authenticated dashboard (P0).**
+   - Seed: insert owner user in DB (`db::users::create_user`/`create_bootstrap_owner` equivalent) with known password; ensure default-org membership exists (triggered by user insert, migration 0034). DB otherwise empty of reviews.
+   - Action: open `/#/login`, fill email/password, submit.
+   - Assertion: browser navigates to `/#/app/dashboard`; `codasaurus_session` cookie exists; `/api/auth/me` response through UI shows authenticated user; dashboard renders without auth error. This proves real cookie, real login endpoint, real session, real SPA routing.
+
+2. **Setup wizard creates first owner on a fresh instance (P0).**
+   - Seed: empty DB (migrations applied), no users, `CODASAURUS_BOOTSTRAP_SECRET` set to >=16 chars, server started so bootstrap is armed (or test harness arms it). Public URL is http localhost.
+   - Action: visit `/#/setup`, complete owner/setup-admin step with email, password, bootstrap secret as required by UI/API.
+   - Assertion: setup status advances; owner row exists; subsequent login works; dashboard/settings reachable. This proves the first-run path that every new deployment depends on.
+
+3. **Seeded repo + review renders in reviews list and detail (P0).**
+   - Seed: authenticated owner session or login; one repo via DB insert/API; one completed/passed review with at least one finding via DB insert.
+   - Action: navigate to Reviews, open the review.
+   - Assertion: review row shows PR number/title/repo/status from real API; detail page renders finding/message/severity; no "not found"/schema error. This proves the core read path and frontend-backend response shape.
+
+4. **Invite acceptance creates a real local session (P1).**
+   - Seed: owner user; create invite through real API (`POST /api/users/invites`) or DB helper; capture raw invite token.
+   - Action: open `/#/invite/<token>`, set password, accept.
+   - Assertion: redirected/authenticated to app; session cookie set; invited user can load authenticated page; invite cannot be reused as appropriate. This proves invite token flow, password policy, session issuance.
+
+5. **Repository settings/read path reflects real RBAC and persistence (P1).**
+   - Seed: owner and viewer users; one repo. Login as owner, change a repo setting (e.g. active/config) through UI; login as viewer.
+   - Assertion: owner change persists after reload and is visible via API/DB; viewer can read but cannot mutate (UI hides or action fails cleanly). This proves settings wiring, RBAC, and real persistence.
+
+**Deferred/not first wave:** real GitHub sync, real review execution, OIDC/ZITADEL login (needs IdP), webhook-to-completed-review (needs GitHub API fake), MCP/external provider flows.
+
+## Exact commands, env vars, and services
+
+### Services
+
+- PostgreSQL 16+ with pgvector image as CI uses: `pgvector/pgvector:0.8.7-pg19-trixie` (or compatible).
+- Redis 7.
+- No ZITADEL, no GitHub, no LiteLLM required for the 5 journeys above.
+
+### Environment (local E2E)
+
+```bash
+# Services (from repo root)
+docker compose up -d postgres redis
+
+# Backend
+export DATABASE_URL='postgres://codasaurus:codasaurus@127.0.0.1:5432/codasaurus_e2e'
+export CODASAURUS_TEST_DATABASE_URL='postgres://codasaurus:codasaurus@127.0.0.1:5432/codasaurus_e2e' # for Rust seed/helper tests only; never equal to a live DATABASE_URL
+export REDIS_URL='redis://127.0.0.1:6379'
+export PUBLIC_URL='http://127.0.0.1:3000'
+export CODASAURUS_INSECURE_COOKIES=1
+export CODASAURUS_BOOTSTRAP_SECRET='e2e-bootstrap-secret-at-least-16'
+# Optional: isolate data dir
+export CODASAURUS_DATA_DIR="$(mktemp -d /tmp/codasaurus-e2e.XXXXXX)"
+```
+
+Notes:
+- `PUBLIC_URL` is http, so `cookie_should_be_secure()` allows non-Secure cookies (`src/api/auth.rs:127-131`). `CODASAURUS_INSECURE_COOKIES=1` also forces it off (line 121-125).
+- `CODASAURUS_BOOTSTRAP_SECRET` must be >=16 chars when no owner exists (`src/serve.rs:125-129`).
+- DB tests must use `CODASAURUS_TEST_DATABASE_URL` and it must not equal `DATABASE_URL` (`tests/common/mod.rs:1-17`).
+
+### Build and run
+
+```bash
+# From repo root
+git submodule update --init --recursive
+cd codasaurus-frontend && npm ci && npm run build && cd ..
+cargo build --locked
+
+# Start backend (serves API + built SPA from codasaurus-frontend/dist)
+CODASAURUS_BOOTSTRAP_SECRET='e2e-bootstrap-secret-at-least-16' \
+PUBLIC_URL='http://127.0.0.1:3000' \
+CODASAURUS_INSECURE_COOKIES=1 \
+DATABASE_URL='postgres://codasaurus:codasaurus@127.0.0.1:5432/codasaurus_e2e' \
+REDIS_URL='redis://127.0.0.1:6379' \
+./target/debug/codasaurus serve --host 127.0.0.1 --port 3000
+```
+
+`src/serve.rs:239-272` serves `codasaurus-frontend/dist` if present and falls back SPA routes to `index.html`, while preserving `/api` 404 JSON. This makes a single-process E2E target possible.
+
+### Seed strategy
+
+Preferred: a small Rust helper binary/test-fixture or SQL seed script invoked before Playwright, using existing DB helpers/patterns from `tests/full_backend.rs:158-207`. It should create deterministic users/repos/reviews and print any needed IDs/tokens to stdout or a JSON fixture file. Avoid seeding by clicking through every prerequisite in the browser except where the journey itself is the point.
+
+### Playwright real-backend config
+
+Create a separate config, e.g. `codasaurus-frontend/playwright.real.config.ts`:
+
+```ts
+import { defineConfig, devices } from "@playwright/test";
+export default defineConfig({
+  testDir: "./src/tests/e2e-real",
+  use: { baseURL: "http://127.0.0.1:3000", trace: "on-first-retry" },
+  webServer: {
+    command: "cd .. && ./target/debug/codasaurus serve --host 127.0.0.1 --port 3000",
+    url: "http://127.0.0.1:3000/health/ready",
+    reuseExistingServer: !process.env.CI,
+    timeout: 120_000,
+  },
+  projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
+});
+```
+
+Do not copy `mockApi` from `critical.spec.ts`. Every request should hit the real backend. The only acceptable route interception is for external third-party assets if any appear; there should be none for `/api/**`.
+
+### CI shape (addition, not replacement)
+
+Add a new job, e.g. `dashboard-e2e-real`:
+
+- services: postgres + redis (same as Rust `test` job).
+- steps: checkout submodules; setup Rust; setup Node 22/26 matching repo policy; `npm ci`; `npm run build` in frontend; `cargo build --locked`; apply migrations/start server or let Playwright webServer start it; run seed; `npx playwright install --with-deps chromium`; run `npm run test:e2e:real`.
+- env: `DATABASE_URL`, `REDIS_URL`, `PUBLIC_URL=http://127.0.0.1:3000`, `CODASAURUS_INSECURE_COOKIES=1`, `CODASAURUS_BOOTSTRAP_SECRET`.
+
+Keep existing `dashboard` job and existing mocked e2e as-is.
+
+## What remains impossible or impractical in CI
+
+- **Real GitHub App review execution.** Completing a review requires GitHub installation tokens/API calls and repo/PR data. Without a GitHub fake or recorded cassette boundary, CI cannot prove "PR opened -> Codasaurus reviewed it -> comment posted". Webhook ingestion/signature/queueing is testable; full review is not.
+- **Real ZITADEL/OIDC login.** The code supports OIDC (`src/oidc.rs`, `src/api/auth.rs:310-431`), but a real IdP needs deployment/config/secrets and is brittle in CI. Local password login covers the auth path; OIDC should be covered by Rust tests and a dedicated optional integration environment, not the default CI E2E.
+- **External LLM/provider behavior.** LLM calls go through LiteLLM/providers; CI should keep these mocked or disabled. Offline/disabled modes are already part of config/runtime.
+- **Visual pixel-perfect cross-browser coverage.** Start with Chromium only, as current Playwright config does.
+- **Production TLS/cookie Secure behavior over HTTPS.** Local E2E uses HTTP with insecure cookies; HTTPS cookie behavior needs a separate staging/prod smoke.
+- **Kubernetes/Compose deployment topology.** This design proves app correctness, not ingress/proxy/TLS/secret-manager wiring.
+
+## Minimum work to close the gap
+
+1. **Add a real-backend Playwright config + test dir** (`playwright.real.config.ts`, `src/tests/e2e-real/`) that does not mock `/api/**`; keep `critical.spec.ts` unchanged.
+2. **Add a deterministic DB seed helper** (Rust test-support binary or script using `db::*` helpers) for owner/repo/review/invite fixtures. Reuse patterns from `tests/full_backend.rs:158-207`.
+3. **Add a CI job** with Postgres+Redis that builds frontend+backend, seeds DB, starts server, runs the 5 journeys on Chromium.
+4. **Document local run commands** in `CONTRIBUTING.md` or `docs/` once implemented (this report is the design; implementation should update docs).
+5. **Optional but valuable:** add a GitHub API fake boundary for webhook->review completion later. Do not block the first real-backend E2E wave on it.
+
+## Rules check
+
+- Mocked tests are not replaced; real-backend E2E is additive.
+- No fake session is proposed as a substitute for the real auth path. DB seeding is allowed for prerequisites; journeys that claim to test auth use login/invite/setup flows.
+- Every claim above cites file:line evidence.
