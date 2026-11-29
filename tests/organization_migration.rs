@@ -36,7 +36,9 @@ async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyho
          SELECT id, 'src/main.rs', 'info', 'fixture', 'preserve this finding' FROM reviews;
          INSERT INTO dismissed_findings (fingerprint, detector, file, line, message)
          VALUES ('legacy-fingerprint', 'fixture', 'src/main.rs', 1, 'dismissed finding');
-         INSERT INTO learned_rules (id, detector) VALUES ('legacy-rule', 'fixture');",
+         INSERT INTO learned_rules (id, detector) VALUES ('legacy-rule', 'fixture');
+         INSERT INTO repo_symbols (repo_full_name, file_path, symbol_name, kind, line)
+         VALUES ('example/repo', 'src/main.rs', 'main', 'function', 1);",
     )
     .execute(&mut *tx)
     .await?;
@@ -157,7 +159,7 @@ async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyho
         .await?;
     for migration in FILE_MIGRATOR
         .iter()
-        .filter(|migration| (35..=52).contains(&migration.version))
+        .filter(|migration| (35..=53).contains(&migration.version))
     {
         sqlx::raw_sql(&migration.sql).execute(&mut *tx).await?;
     }
@@ -175,6 +177,29 @@ async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyho
     .fetch_one(&mut *tx)
     .await?;
     assert_eq!(learning_owners, (BOOTSTRAP_ID.into(), BOOTSTRAP_ID.into()));
+    let symbol_owner: String = sqlx::query_scalar(
+        "SELECT organization_id::text FROM repo_symbols WHERE symbol_name = 'main'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(symbol_owner, BOOTSTRAP_ID);
+    let has_embeddings: bool = sqlx::query_scalar(
+        "SELECT to_regclass(format('%I.repo_symbol_embeddings', current_schema())) IS NOT NULL",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if has_embeddings {
+        let inserted = sqlx::query(
+            "INSERT INTO repo_symbol_embeddings
+                (organization_id, repo_full_name, file_path, symbol_name, line, content_hash, embedding, model)
+             SELECT id, 'example/repo', 'src/main.rs', 'main', 1, 'hash',
+                    array_fill(1::real, ARRAY[1536])::vector, 'fixture'
+             FROM organizations WHERE slug IN ('default', 'second')",
+        )
+        .execute(&mut *tx)
+        .await?;
+        assert_eq!(inserted.rows_affected(), 2);
+    }
     let pending_checks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_github_checks")
         .fetch_one(&mut *tx)
         .await?;

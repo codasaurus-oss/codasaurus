@@ -14,10 +14,12 @@ use crate::config::IndexConfig;
 /// Empty when the repo has no index rows (callers fall back to diff-only impact).
 pub async fn callers_markdown(
     pool: &crate::db::DbPool,
+    organization_id: &str,
     repo_full_name: &str,
     paths: &[String],
 ) -> String {
-    let Ok(rows) = store::symbols_in_files(pool, repo_full_name, paths).await else {
+    let Ok(rows) = store::symbols_in_files(pool, organization_id, repo_full_name, paths).await
+    else {
         return String::new();
     };
     let symbols: Vec<(String, String)> = rows
@@ -35,7 +37,8 @@ pub async fn callers_markdown(
         .filter(|(name, _)| seen.insert(name.as_str()))
         .map(|(name, _)| name.clone())
         .collect();
-    let Ok(edges) = store::callers_of_many(pool, repo_full_name, &names).await else {
+    let Ok(edges) = store::callers_of_many(pool, organization_id, repo_full_name, &names).await
+    else {
         return String::new();
     };
     let mut callers_by_symbol: std::collections::HashMap<String, Vec<String>> =
@@ -89,6 +92,7 @@ fn eligible_paths(paths: &[String], config: &IndexConfig) -> Vec<String> {
 #[allow(clippy::too_many_arguments)]
 pub async fn reindex_files(
     pool: &crate::db::DbPool,
+    organization_id: &str,
     client: &reqwest::Client,
     headers: &reqwest::header::HeaderMap,
     repo_full_name: &str,
@@ -125,13 +129,21 @@ pub async fn reindex_files(
         return;
     }
 
-    if let Err(error) = store::replace_files_index(pool, repo_full_name, &indices).await {
+    if let Err(error) =
+        store::replace_files_index(pool, organization_id, repo_full_name, &indices).await
+    {
         tracing::warn!(error = %error, repo = repo_full_name, "batch index update failed");
         return;
     }
     if let Some(llm_cfg) = llm_cfg {
-        if let Err(error) =
-            semantic::reindex_repo_embeddings(pool, llm_cfg, repo_full_name, &indices).await
+        if let Err(error) = semantic::reindex_repo_embeddings(
+            pool,
+            llm_cfg,
+            organization_id,
+            repo_full_name,
+            &indices,
+        )
+        .await
         {
             tracing::warn!(error = %error, repo = repo_full_name, "semantic index embedding failed");
         }

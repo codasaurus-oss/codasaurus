@@ -586,6 +586,10 @@ pub(crate) async fn handle_webhook(
                     let Some(pool) = bot_db_pool() else {
                         return;
                     };
+                    let Some(organization_id) = webhook_repository_organization(&payload).await
+                    else {
+                        return;
+                    };
                     let full_cfg = crate::config::Config::load_for_bot(Some(pool)).await;
                     let index_cfg = full_cfg.index;
                     if !index_cfg.enabled {
@@ -599,7 +603,8 @@ pub(crate) async fn handle_webhook(
                     let Some(client) = crate::bot::review::github::GITHUB_CLIENT.as_ref() else {
                         return;
                     };
-                    let Ok(token) = crate::bot::auth::get_installation_token(&cfg, inst_id).await
+                    let Ok(token) =
+                        auth::get_owned_installation_token(&cfg, &organization_id, inst_id).await
                     else {
                         tracing::warn!("index: no installation token");
                         return;
@@ -611,6 +616,7 @@ pub(crate) async fn handle_webhook(
                     };
                     crate::index::reindex_files(
                         pool,
+                        &organization_id,
                         client,
                         &headers,
                         &repo_full_name,

@@ -723,7 +723,7 @@ pub(crate) async fn review_pr_with_options(
         crate::bot::blast::estimate_blast_radius(&parsed_files_collected, &changed_paths);
     let blast_md = crate::bot::blast::blast_markdown(&blast_report);
     let index_callers_md = if let Some(pool) = crate::bot::CONFIG_POOL.get() {
-        crate::index::callers_markdown(pool, repo_name, &changed_paths).await
+        crate::index::callers_markdown(pool, organization_id, repo_name, &changed_paths).await
     } else {
         String::new()
     };
@@ -1272,6 +1272,7 @@ pub(crate) async fn review_pr_with_options(
                 if let Err(e) = maybe_post_auto_improve(
                     client,
                     &auth_header,
+                    organization_id,
                     repo_name,
                     pr_number,
                     head_sha,

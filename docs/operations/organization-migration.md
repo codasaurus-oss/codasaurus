@@ -128,6 +128,11 @@ updates require a matching repository ID and active installation. Comment comman
 verified repository connection in the instance workspace during the remaining cutover. Resync
 legacy repository entries that lack a GitHub repository ID before using comment commands.
 
+Migration 0053 keys symbol, call graph, status and optional pgvector rows by workspace. Existing
+indexes stay with the instance workspace. Push indexing checks the signed repository and
+installation IDs before requesting source files. Reviews and comment commands query the index in
+their workspace.
+
 ## Deploy and verify
 
 Take a database snapshot before deploying. SQLx applies the migration in one transaction. The

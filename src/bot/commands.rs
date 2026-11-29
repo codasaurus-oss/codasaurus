@@ -1359,8 +1359,13 @@ async fn spawn_impact(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
             text.push_str(&card);
         }
         if let Some(pool) = crate::bot::bot_db_pool() {
-            let index_md =
-                crate::index::callers_markdown(pool, &ctx.repo_full_name, &changed_paths).await;
+            let index_md = crate::index::callers_markdown(
+                pool,
+                crate::db::DEFAULT_ORGANIZATION_ID,
+                &ctx.repo_full_name,
+                &changed_paths,
+            )
+            .await;
             if !index_md.is_empty() {
                 text.push('\n');
                 text.push_str(&index_md);

@@ -79,8 +79,9 @@ Sessions bind to an active organization, and organization membership, invitation
 support multiple organizations. Migration 0050 scopes review comments and SHA claims, and workers
 carry the job's organization through repository lookup and installation authorization. Signed
 installation status changes use the recorded owner. Migration 0052 scopes learned rules and
-finding dismissals for dashboard moderation, workers and GitHub feedback. Repository discovery
-and admission, indexes, MCP credentials and other tenant settings still need their ownership cutover.
+finding dismissals for dashboard moderation, workers and GitHub feedback. Migration 0053 scopes
+deterministic and semantic indexes. Repository discovery and admission, MCP credentials and
+other tenant settings still need their ownership cutover.
 The [organization migration runbook](../operations/organization-migration.md) records the
 compatibility boundary and the work required before enabling a second tenant.
 

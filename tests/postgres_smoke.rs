@@ -742,6 +742,13 @@ async fn index_batch_replaces_files_and_removes_stale_edges() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = db::create_pool(&pg_url()).await.expect("pool");
     let repo = format!("acme/index-{}", uuid::Uuid::new_v4().simple());
+    let other_workspace: String = sqlx::query_scalar(
+        "INSERT INTO organizations (slug, name) VALUES ($1, 'Index workspace') RETURNING id::text",
+    )
+    .bind(format!("index-{}", uuid::Uuid::new_v4().simple()))
+    .fetch_one(pool.as_pg())
+    .await
+    .expect("other workspace");
     use codasaurus::index::extract::{ExtractedEdge, ExtractedSymbol, FileIndex};
     use codasaurus::index::store;
 
@@ -771,22 +778,39 @@ async fn index_batch_replaces_files_and_removes_stale_edges() {
             edges: vec![],
         },
     ];
-    store::replace_files_index(&pool, &repo, &files)
+    store::replace_files_index(&pool, db::DEFAULT_ORGANIZATION_ID, &repo, &files)
         .await
         .expect("replace index batch");
+    assert!(store::index_status(&pool, &other_workspace, &repo)
+        .await
+        .is_none());
+    store::replace_files_index(&pool, &other_workspace, &repo, &files)
+        .await
+        .expect("index the same keys in another workspace");
 
-    let symbols = store::symbols_in_files(&pool, &repo, &["src/a.rs".into(), "src/b.rs".into()])
-        .await
-        .expect("symbols batch");
+    let symbols = store::symbols_in_files(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &repo,
+        &["src/a.rs".into(), "src/b.rs".into()],
+    )
+    .await
+    .expect("symbols batch");
     assert_eq!(symbols.len(), 2);
-    let callers = store::callers_of_many(&pool, &repo, &["entry".to_string()])
-        .await
-        .expect("callers batch");
+    let callers = store::callers_of_many(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &repo,
+        &["entry".to_string()],
+    )
+    .await
+    .expect("callers batch");
     assert_eq!(callers.len(), 1);
     assert_eq!(callers[0].0, "old");
 
     store::replace_files_index(
         &pool,
+        db::DEFAULT_ORGANIZATION_ID,
         &repo,
         &[FileIndex {
             file_path: "src/a.rs".into(),
@@ -796,10 +820,20 @@ async fn index_batch_replaces_files_and_removes_stale_edges() {
     )
     .await
     .expect("replace emptied file");
-    let callers = store::callers_of_many(&pool, &repo, &["entry".to_string()])
-        .await
-        .expect("callers after replacement");
+    let callers = store::callers_of_many(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &repo,
+        &["entry".to_string()],
+    )
+    .await
+    .expect("callers after replacement");
     assert!(callers.is_empty());
+    let other_callers = store::callers_of_many(&pool, &other_workspace, &repo, &["entry".into()])
+        .await
+        .expect("other workspace callers");
+    assert_eq!(other_callers.len(), 1);
+    assert_eq!(other_callers[0].0, "old");
 
     sqlx::query("DELETE FROM repo_symbols WHERE repo_full_name = $1")
         .bind(&repo)
@@ -852,19 +886,25 @@ async fn index_replacement_removes_incoming_edges_to_removed_symbols() {
             }],
         },
     ];
-    store::replace_files_index(&pool, &repo, &files)
+    store::replace_files_index(&pool, db::DEFAULT_ORGANIZATION_ID, &repo, &files)
         .await
         .expect("replace index batch");
     assert_eq!(
-        store::callers_of_many(&pool, &repo, &["entry".to_string()])
-            .await
-            .expect("callers before replacement")
-            .len(),
+        store::callers_of_many(
+            &pool,
+            db::DEFAULT_ORGANIZATION_ID,
+            &repo,
+            &["entry".to_string()]
+        )
+        .await
+        .expect("callers before replacement")
+        .len(),
         1
     );
 
     store::replace_files_index(
         &pool,
+        db::DEFAULT_ORGANIZATION_ID,
         &repo,
         &[FileIndex {
             file_path: "src/a.rs".into(),
@@ -874,10 +914,15 @@ async fn index_replacement_removes_incoming_edges_to_removed_symbols() {
     )
     .await
     .expect("replace removed symbol");
-    assert!(store::callers_of_many(&pool, &repo, &["entry".to_string()])
-        .await
-        .expect("callers after replacement")
-        .is_empty());
+    assert!(store::callers_of_many(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &repo,
+        &["entry".to_string()]
+    )
+    .await
+    .expect("callers after replacement")
+    .is_empty());
 
     sqlx::query("DELETE FROM repo_symbols WHERE repo_full_name = $1")
         .bind(&repo)
@@ -912,13 +957,23 @@ async fn semantic_reindex_removes_embeddings_for_removed_symbols() {
 
     let repo = format!("acme/index-embedding-{}", uuid::Uuid::new_v4().simple());
     let file_path = "src/removed.py";
+    let other_workspace: String = sqlx::query_scalar(
+        "INSERT INTO organizations (slug, name) VALUES ($1, 'Embedding workspace') RETURNING id::text",
+    )
+    .bind(format!("embedding-{}", uuid::Uuid::new_v4().simple()))
+    .fetch_one(pool.as_pg())
+    .await
+    .expect("other workspace");
     sqlx::query(
         "INSERT INTO repo_symbol_embeddings
-            (repo_full_name, file_path, symbol_name, line, content_hash, embedding, model)
-         VALUES ($1, $2, 'removed', 1, 'hash', array_fill(0::real, ARRAY[1536])::vector, 'test')",
+            (organization_id, repo_full_name, file_path, symbol_name, line, content_hash, embedding, model)
+         SELECT id, $1, $2, 'removed', 1, 'hash', array_fill(0::real, ARRAY[1536])::vector, 'test'
+         FROM organizations WHERE id IN ($3::text::uuid, $4::text::uuid)",
     )
     .bind(&repo)
     .bind(file_path)
+    .bind(db::DEFAULT_ORGANIZATION_ID)
+    .bind(&other_workspace)
     .execute(pool.as_pg())
     .await
     .expect("insert stale embedding");
@@ -937,20 +992,26 @@ async fn semantic_reindex_removes_embeddings_for_removed_symbols() {
         symbols: vec![],
         edges: vec![],
     }];
-    codasaurus::index::semantic::reindex_repo_embeddings(&pool, &llm_cfg, &repo, &files)
-        .await
-        .expect("semantic reindex");
+    codasaurus::index::semantic::reindex_repo_embeddings(
+        &pool,
+        &llm_cfg,
+        db::DEFAULT_ORGANIZATION_ID,
+        &repo,
+        &files,
+    )
+    .await
+    .expect("semantic reindex");
 
-    let remaining: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM repo_symbol_embeddings
+    let remaining: Vec<String> = sqlx::query_scalar(
+        "SELECT organization_id::text FROM repo_symbol_embeddings
          WHERE repo_full_name = $1 AND file_path = $2",
     )
     .bind(&repo)
     .bind(file_path)
-    .fetch_one(pool.as_pg())
+    .fetch_all(pool.as_pg())
     .await
     .expect("remaining embeddings");
-    assert_eq!(remaining, 0);
+    assert_eq!(remaining, [other_workspace]);
 
     sqlx::query("DELETE FROM repo_symbol_embeddings WHERE repo_full_name = $1")
         .bind(&repo)

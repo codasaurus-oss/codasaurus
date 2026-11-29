@@ -50,6 +50,7 @@ fn vector_literal(v: &[f32]) -> String {
 pub async fn reindex_repo_embeddings(
     pool: &DbPool,
     llm_cfg: &crate::llm::LlmConfig,
+    organization_id: &str,
     repo_full_name: &str,
     files: &[FileIndex],
 ) -> anyhow::Result<()> {
@@ -66,17 +67,13 @@ pub async fn reindex_repo_embeddings(
     let file_paths: Vec<&str> = files.iter().map(|file| file.file_path.as_str()).collect();
     let existing: std::collections::HashMap<(String, String, i64), String> = sqlx::query(
         "SELECT file_path, symbol_name, line::bigint AS line, content_hash FROM repo_symbol_embeddings
-         WHERE repo_full_name = $1 AND file_path = ANY($2)",
+         WHERE repo_full_name = $1 AND file_path = ANY($2) AND organization_id = $3::text::uuid",
     )
     .bind(repo_full_name)
     .bind(&file_paths)
+    .bind(organization_id)
     .fetch_all(pool.as_pg())
-    .await
-    .unwrap_or_else(|e| {
-        // Not fatal: an empty map just re-embeds everything, at a cost.
-        tracing::warn!(error = %e, repo = repo_full_name, "embedding hash lookup failed; re-embedding all symbols");
-        Vec::new()
-    })
+    .await?
     .into_iter()
     .map(|r| ((r.get(0), r.get(1), r.get(2)), r.get(3)))
     .collect();
@@ -121,7 +118,7 @@ pub async fn reindex_repo_embeddings(
         let lines: Vec<i32> = stale.iter().map(|(_, _, line)| *line).collect();
         if let Err(error) = sqlx::query(
             "DELETE FROM repo_symbol_embeddings
-             WHERE repo_full_name = $1
+             WHERE repo_full_name = $1 AND organization_id = $5::text::uuid
                AND (file_path, symbol_name, line) IN (
                    SELECT file_path, symbol_name, line
                    FROM UNNEST($2::text[], $3::text[], $4::int[])
@@ -132,6 +129,7 @@ pub async fn reindex_repo_embeddings(
         .bind(&paths)
         .bind(&names)
         .bind(&lines)
+        .bind(organization_id)
         .execute(pool.as_pg())
         .await
         {
@@ -167,11 +165,11 @@ pub async fn reindex_repo_embeddings(
 
         let written = sqlx::query(
             "INSERT INTO repo_symbol_embeddings
-                (repo_full_name, file_path, symbol_name, line, content_hash, embedding, model)
-             SELECT $1, f, s, l, h, v::vector, $7
+                (organization_id, repo_full_name, file_path, symbol_name, line, content_hash, embedding, model)
+             SELECT $8::text::uuid, $1, f, s, l, h, v::vector, $7
              FROM UNNEST($2::text[], $3::text[], $4::bigint[], $5::text[], $6::text[])
                   AS t(f, s, l, h, v)
-             ON CONFLICT (repo_full_name, file_path, symbol_name, line)
+             ON CONFLICT (organization_id, repo_full_name, file_path, symbol_name, line)
              DO UPDATE SET content_hash = EXCLUDED.content_hash,
                            embedding = EXCLUDED.embedding,
                            model = EXCLUDED.model,
@@ -184,6 +182,7 @@ pub async fn reindex_repo_embeddings(
         .bind(&hashes)
         .bind(&vectors)
         .bind(&llm_cfg.embedding_model)
+        .bind(organization_id)
         .execute(pool.as_pg())
         .await;
         if let Err(e) = written {
@@ -209,6 +208,7 @@ pub async fn reindex_repo_embeddings(
 pub async fn related_symbols(
     pool: &DbPool,
     llm_cfg: &crate::llm::LlmConfig,
+    organization_id: &str,
     repo_full_name: &str,
     changed_symbols: &[String],
     changed_files: &[String],
@@ -243,7 +243,8 @@ pub async fn related_symbols(
          LATERAL (
              SELECT file_path, symbol_name, line, embedding <=> q.vec::vector AS distance
              FROM repo_symbol_embeddings
-             WHERE repo_full_name = $2 AND NOT (file_path = ANY($3))
+             WHERE repo_full_name = $2 AND organization_id = $6::text::uuid
+               AND NOT (file_path = ANY($3))
              ORDER BY embedding <=> q.vec::vector ASC
              LIMIT $4
          ) nn
@@ -257,6 +258,7 @@ pub async fn related_symbols(
     .bind(changed_files)
     .bind(i64::try_from(k).unwrap_or(i64::MAX))
     .bind(index_cfg.distance_threshold())
+    .bind(organization_id)
     .fetch_all(pool.as_pg())
     .await
     .unwrap_or_else(|e| {

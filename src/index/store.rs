@@ -12,6 +12,7 @@ const INDEX_READY: &str = "ready";
 /// Returns an error when a database operation fails.
 pub async fn replace_files_index(
     pool: &DbPool,
+    organization_id: &str,
     repo_full_name: &str,
     files: &[FileIndex],
 ) -> Result<(), sqlx::Error> {
@@ -25,41 +26,49 @@ pub async fn replace_files_index(
     sqlx::query(
         "WITH changed_symbols AS MATERIALIZED (
             SELECT symbol_name FROM repo_symbols
-            WHERE repo_full_name = $1 AND file_path = ANY($2)
+            WHERE repo_full_name = $1 AND file_path = ANY($2) AND organization_id = $3::text::uuid
          )
          DELETE FROM repo_edges
-         WHERE repo_full_name = $1
+         WHERE repo_full_name = $1 AND organization_id = $3::text::uuid
            AND (from_symbol = ANY($2)
                 OR from_symbol IN (SELECT symbol_name FROM changed_symbols)
                 OR to_symbol IN (SELECT symbol_name FROM changed_symbols))",
     )
     .bind(repo_full_name)
     .bind(&paths)
+    .bind(organization_id)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM repo_symbols WHERE repo_full_name = $1 AND file_path = ANY($2)")
+    sqlx::query("DELETE FROM repo_symbols WHERE repo_full_name = $1 AND file_path = ANY($2) AND organization_id = $3::text::uuid")
         .bind(repo_full_name)
         .bind(&paths)
+        .bind(organization_id)
         .execute(&mut *tx)
         .await?;
-    finish_index_write(tx, repo_full_name, files).await
+    finish_index_write(tx, organization_id, repo_full_name, files).await
 }
 
 type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
 
 async fn finish_index_write(
     mut tx: Tx<'_>,
+    organization_id: &str,
     repo: &str,
     files: &[FileIndex],
 ) -> Result<(), sqlx::Error> {
-    insert_files(&mut tx, repo, files).await?;
-    upsert_status(&mut tx, repo, INDEX_READY).await?;
+    insert_files(&mut tx, organization_id, repo, files).await?;
+    upsert_status(&mut tx, organization_id, repo, INDEX_READY).await?;
     tx.commit().await
 }
 
 /// Bulk-insert via `UNNEST` arrays: one round-trip for the whole index instead
 /// of one per symbol/edge (a full repo build is tens of thousands of rows).
-async fn insert_files(tx: &mut Tx<'_>, repo: &str, files: &[FileIndex]) -> Result<(), sqlx::Error> {
+async fn insert_files(
+    tx: &mut Tx<'_>,
+    organization_id: &str,
+    repo: &str,
+    files: &[FileIndex],
+) -> Result<(), sqlx::Error> {
     let sym_total: usize = files.iter().map(|f| f.symbols.len()).sum();
     let mut paths: Vec<&str> = Vec::with_capacity(sym_total);
     let mut names: Vec<&str> = Vec::with_capacity(sym_total);
@@ -89,9 +98,9 @@ async fn insert_files(tx: &mut Tx<'_>, repo: &str, files: &[FileIndex]) -> Resul
 
     if !names.is_empty() {
         sqlx::query(
-            "INSERT INTO repo_symbols (repo_full_name, file_path, symbol_name, kind, signature, line)
-             SELECT $1, * FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[])
-             ON CONFLICT (repo_full_name, file_path, symbol_name, line) DO NOTHING",
+            "INSERT INTO repo_symbols (organization_id, repo_full_name, file_path, symbol_name, kind, signature, line)
+             SELECT $7::text::uuid, $1, * FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[])
+             ON CONFLICT (organization_id, repo_full_name, file_path, symbol_name, line) DO NOTHING",
         )
         .bind(repo)
         .bind(&paths)
@@ -99,45 +108,58 @@ async fn insert_files(tx: &mut Tx<'_>, repo: &str, files: &[FileIndex]) -> Resul
         .bind(&kinds)
         .bind(&signatures)
         .bind(&lines)
+        .bind(organization_id)
         .execute(&mut **tx)
         .await?;
     }
 
     if !from_symbols.is_empty() {
         sqlx::query(
-            "INSERT INTO repo_edges (repo_full_name, from_symbol, to_symbol, edge_kind)
-             SELECT $1, * FROM UNNEST($2::text[], $3::text[], $4::text[])
-             ON CONFLICT (repo_full_name, from_symbol, to_symbol, edge_kind) DO NOTHING",
+            "INSERT INTO repo_edges (organization_id, repo_full_name, from_symbol, to_symbol, edge_kind)
+             SELECT $5::text::uuid, $1, * FROM UNNEST($2::text[], $3::text[], $4::text[])
+             ON CONFLICT (organization_id, repo_full_name, from_symbol, to_symbol, edge_kind) DO NOTHING",
         )
         .bind(repo)
         .bind(&from_symbols)
         .bind(&to_symbols)
         .bind(&edge_kinds)
+        .bind(organization_id)
         .execute(&mut **tx)
         .await?;
     }
     Ok(())
 }
 
-async fn upsert_status(tx: &mut Tx<'_>, repo: &str, status: &str) -> Result<(), sqlx::Error> {
+async fn upsert_status(
+    tx: &mut Tx<'_>,
+    organization_id: &str,
+    repo: &str,
+    status: &str,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO index_status (repo_full_name, status, built_at, error)
-         VALUES ($1, $2, NOW(), NULL)
-         ON CONFLICT (repo_full_name)
+        "INSERT INTO index_status (organization_id, repo_full_name, status, built_at, error)
+         VALUES ($3::text::uuid, $1, $2, NOW(), NULL)
+         ON CONFLICT (organization_id, repo_full_name)
          DO UPDATE SET status = EXCLUDED.status,
                        built_at = EXCLUDED.built_at,
                        error = NULL",
     )
     .bind(repo)
     .bind(status)
+    .bind(organization_id)
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-pub async fn index_status(pool: &DbPool, repo: &str) -> Option<(String, String)> {
-    sqlx::query("SELECT status, COALESCE(error, '') FROM index_status WHERE repo_full_name = $1")
+pub async fn index_status(
+    pool: &DbPool,
+    organization_id: &str,
+    repo: &str,
+) -> Option<(String, String)> {
+    sqlx::query("SELECT status, COALESCE(error, '') FROM index_status WHERE repo_full_name = $1 AND organization_id = $2::text::uuid")
         .bind(repo)
+        .bind(organization_id)
         .fetch_optional(pool.as_pg())
         .await
         .ok()
@@ -151,6 +173,7 @@ pub async fn index_status(pool: &DbPool, repo: &str) -> Option<(String, String)>
 /// Returns an error when the caller query fails.
 pub async fn callers_of_many(
     pool: &DbPool,
+    organization_id: &str,
     repo: &str,
     symbols: &[String],
 ) -> Result<Vec<(String, String, String)>, sqlx::Error> {
@@ -162,13 +185,14 @@ pub async fn callers_of_many(
            SELECT from_symbol, to_symbol, edge_kind,
                   ROW_NUMBER() OVER (PARTITION BY to_symbol ORDER BY from_symbol) AS rn
            FROM repo_edges
-           WHERE repo_full_name = $1 AND to_symbol = ANY($2)
+           WHERE repo_full_name = $1 AND to_symbol = ANY($2) AND organization_id = $3::text::uuid
          ) ranked
          WHERE rn <= 50
          ORDER BY to_symbol, from_symbol",
     )
     .bind(repo)
     .bind(symbols)
+    .bind(organization_id)
     .fetch_all(pool.as_pg())
     .await
 }
@@ -179,6 +203,7 @@ pub async fn callers_of_many(
 /// Returns an error when the symbol query fails.
 pub async fn symbols_in_files(
     pool: &DbPool,
+    organization_id: &str,
     repo: &str,
     file_paths: &[String],
 ) -> Result<Vec<(String, String, String, i64)>, sqlx::Error> {
@@ -187,11 +212,12 @@ pub async fn symbols_in_files(
     }
     sqlx::query_as(
         "SELECT file_path, symbol_name, kind, COALESCE(line, 0)::bigint FROM repo_symbols
-         WHERE repo_full_name = $1 AND file_path = ANY($2)
+         WHERE repo_full_name = $1 AND file_path = ANY($2) AND organization_id = $3::text::uuid
          ORDER BY file_path, line",
     )
     .bind(repo)
     .bind(file_paths)
+    .bind(organization_id)
     .fetch_all(pool.as_pg())
     .await
 }

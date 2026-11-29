@@ -25,6 +25,7 @@ fn patches_from_files(files: &[&serde_json::Value]) -> Vec<(String, String)> {
 pub(crate) async fn maybe_post_auto_improve(
     client: &reqwest::Client,
     auth_header: &str,
+    organization_id: &str,
     repo_name: &str,
     pr_number: i64,
     head_sha: &str,
@@ -74,6 +75,7 @@ pub(crate) async fn maybe_post_auto_improve(
                 let semantic_block = crate::index::semantic::related_symbols(
                     pool,
                     llm_cfg,
+                    organization_id,
                     repo_name,
                     &changed_symbols,
                     &paths,
