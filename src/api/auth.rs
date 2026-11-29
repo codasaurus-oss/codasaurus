@@ -82,6 +82,11 @@ pub fn router() -> Router<AppState> {
         .route("/oidc/status", get(oidc_status))
         .route("/oidc/login", get(oidc_login))
         .route("/oidc/callback", get(oidc_callback))
+        .route(
+            "/zitadel/events",
+            post(super::zitadel::receive_event)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/invite/{token}", get(invite_info))
         .route("/invite/{token}/accept", post(accept_invite))
 }
@@ -365,9 +370,10 @@ pub(crate) async fn oidc_callback(
     .ok_or_else(|| {
         ApiError::forbidden("Sign-in requires a linked account or a verified invited email")
     })?;
-    let token = db::sessions::create_session(&state.pool, &email)
-        .await
-        .map_err(session_error)?;
+    let token =
+        db::sessions::create_oidc_session(&state.pool, &email, &identity.issuer, &identity.subject)
+            .await
+            .map_err(session_error)?;
     let session_user = db::sessions::get_session_user(&state.pool, &token)
         .await?
         .ok_or_else(|| ApiError::unauthorized("Authentication required"))?;

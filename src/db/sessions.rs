@@ -25,28 +25,58 @@ pub(crate) fn max_age_secs() -> i64 {
 /// Only the SHA-256 hash is stored. Issuance and membership revocation synchronize
 /// on the membership row, and the database uses the same lifetime as the cookie.
 pub async fn create_session(pool: &DbPool, email: &str) -> Result<String, sqlx::Error> {
+    let mut conn = pool.as_pg().acquire().await?;
+    issue_session(&mut conn, email, None).await
+}
+
+pub(crate) async fn create_oidc_session(
+    pool: &DbPool,
+    email: &str,
+    issuer: &str,
+    subject: &str,
+) -> Result<String, sqlx::Error> {
+    let mut tx = pool.as_pg().begin().await?;
+    super::identities::lock_oidc_identity(&mut tx, issuer, subject).await?;
+    if !super::identities::oidc_identity_can_sign_in(&mut tx, issuer, subject).await? {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    let token = issue_session(&mut tx, email, Some((issuer, subject))).await?;
+    tx.commit().await?;
+    Ok(token)
+}
+
+async fn issue_session(
+    conn: &mut sqlx::PgConnection,
+    email: &str,
+    identity: Option<(&str, &str)>,
+) -> Result<String, sqlx::Error> {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
     let token = hex::encode(bytes);
-    let token_hash = hash_token(&token);
-
-    let inserted = db_execute!(
-        pool,
+    let (issuer, subject) = identity.unzip();
+    let inserted = sqlx::query(
         "WITH account AS MATERIALIZED (
-             SELECT id, email FROM users WHERE email = ? FOR KEY SHARE
+             SELECT id, email FROM users WHERE email = $1 FOR KEY SHARE
          )
-         INSERT INTO sessions (token, email, expires_at, organization_id)
-         SELECT ?, u.email, NOW() + (?::bigint * INTERVAL '1 second'), m.organization_id
+         INSERT INTO sessions (token, email, expires_at, organization_id, oidc_issuer, oidc_subject)
+         SELECT $2, u.email, NOW() + ($3::bigint * INTERVAL '1 second'), m.organization_id, $5, $6
          FROM account AS u
          JOIN organization_memberships AS m ON m.user_id = u.id
-         ORDER BY (m.organization_id = ?::text::uuid) DESC, m.created_at, m.organization_id
-         LIMIT 1
-         FOR KEY SHARE OF m",
-        email,
-        &token_hash,
-        max_age_secs(),
-        super::DEFAULT_ORGANIZATION_ID
-    )?;
+         WHERE $5::text IS NULL OR EXISTS (
+             SELECT FROM oidc_identities i WHERE i.user_id = u.id AND i.issuer = $5 AND i.subject = $6
+         )
+         ORDER BY (m.organization_id = $4::text::uuid) DESC, m.created_at, m.organization_id
+         LIMIT 1 FOR KEY SHARE OF m",
+    )
+    .bind(email)
+    .bind(hash_token(&token))
+    .bind(max_age_secs())
+    .bind(super::DEFAULT_ORGANIZATION_ID)
+    .bind(issuer)
+    .bind(subject)
+    .execute(conn)
+    .await?
+    .rows_affected();
     if inserted == 0 {
         return Err(sqlx::Error::RowNotFound);
     }

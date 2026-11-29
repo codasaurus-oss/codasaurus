@@ -21,6 +21,7 @@ pub mod settings;
 pub mod setup;
 pub mod stats;
 pub mod users;
+mod zitadel;
 
 use axum::middleware;
 use axum::Router;

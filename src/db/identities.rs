@@ -2,6 +2,90 @@
 
 use super::{DbPool, DEFAULT_ORGANIZATION_ID};
 
+pub(crate) async fn lock_oidc_identity(
+    conn: &mut sqlx::PgConnection,
+    issuer: &str,
+    subject: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended(
+            jsonb_build_array('oidc', $1::text, $2::text)::text, 0
+         ))",
+    )
+    .bind(issuer)
+    .bind(subject)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn oidc_identity_can_sign_in(
+    conn: &mut sqlx::PgConnection,
+    issuer: &str,
+    subject: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT FROM oidc_account_lifecycle
+         WHERE issuer = $1 AND subject = $2 AND status <> 'active')",
+    )
+    .bind(issuer)
+    .bind(subject)
+    .fetch_one(conn)
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProviderAccountStatus {
+    Active,
+    Inactive,
+    Removed,
+}
+
+pub(crate) async fn record_provider_account_status(
+    pool: &DbPool,
+    issuer: &str,
+    subject: &str,
+    sequence: i64,
+    status: ProviderAccountStatus,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.as_pg().begin().await?;
+    lock_oidc_identity(&mut tx, issuer, subject).await?;
+    let changed = sqlx::query(
+        "INSERT INTO oidc_account_lifecycle (issuer, subject, sequence, status)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (issuer, subject) DO UPDATE
+         SET sequence = EXCLUDED.sequence, status = EXCLUDED.status
+         WHERE oidc_account_lifecycle.sequence < EXCLUDED.sequence
+           AND oidc_account_lifecycle.status <> 'removed'",
+    )
+    .bind(issuer)
+    .bind(subject)
+    .bind(sequence)
+    .bind(match status {
+        ProviderAccountStatus::Active => "active",
+        ProviderAccountStatus::Inactive => "inactive",
+        ProviderAccountStatus::Removed => "removed",
+    })
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if changed && status != ProviderAccountStatus::Active {
+        sqlx::query(
+            "DELETE FROM sessions s USING oidc_identities i, users u
+             WHERE i.issuer = $1 AND i.subject = $2 AND u.id = i.user_id
+               AND s.email = u.email
+               AND ((s.oidc_issuer = i.issuer AND s.oidc_subject = i.subject)
+                    OR s.oidc_issuer IS NULL)",
+        )
+        .bind(issuer)
+        .bind(subject)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
+}
+
 pub async fn resolve_oidc_sign_in(
     pool: &DbPool,
     issuer: &str,
@@ -13,15 +97,10 @@ pub async fn resolve_oidc_sign_in(
 
     // Serialize concurrent enrolments for one identity through the commit. The
     // email and provider identity constraints still protect independent keys.
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtextextended(
-            jsonb_build_array('oidc', $1::text, $2::text)::text, 0
-         ))",
-    )
-    .bind(issuer)
-    .bind(subject)
-    .execute(&mut *tx)
-    .await?;
+    lock_oidc_identity(&mut tx, issuer, subject).await?;
+    if !oidc_identity_can_sign_in(&mut tx, issuer, subject).await? {
+        return Ok(None);
+    }
 
     let existing: Option<(i64, String)> = sqlx::query_as(
         "SELECT u.id, u.email FROM oidc_identities i JOIN users u ON u.id = i.user_id

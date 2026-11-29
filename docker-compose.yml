@@ -156,6 +156,7 @@ services:
       - ZITADEL_ISSUER=${ZITADEL_ISSUER:-http://host.docker.internal:8080}
       - ZITADEL_CLIENT_ID=${ZITADEL_CLIENT_ID:-}
       - ZITADEL_CLIENT_SECRET=${ZITADEL_CLIENT_SECRET:-}
+      - CODASAURUS_ZITADEL_EVENT_KEY=${CODASAURUS_ZITADEL_EVENT_KEY:-}
       - PUBLIC_URL=${PUBLIC_URL:-http://localhost:3000}
       # Optional standard OTLP gRPC export. Empty means zero telemetry egress.
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
