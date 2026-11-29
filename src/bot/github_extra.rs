@@ -163,24 +163,18 @@ fn finding_annotations(findings: &[Finding]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Create a completed Check Run with annotations mirroring findings.
-/// `summary_extra` is appended (e.g. dependency delta markdown); pass `""` if none.
-/// `gate` carries the quality-gate result and whether a failed gate blocks.
-#[allow(clippy::too_many_arguments)]
-pub async fn create_findings_check_run(
-    client: &reqwest::Client,
-    headers: &HeaderMap,
-    app_id: &str,
-    repo: &str,
-    head_sha: &str,
+/// Serializable check output persisted before attempting GitHub publication.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct ReviewCheck {
+    conclusion: String,
+    output: serde_json::Value,
+}
+
+pub(super) fn build_review_check(
     findings: &[Finding],
     summary_extra: &str,
     gate: Option<(&crate::gates::GateResult, bool)>,
-) -> Result<()> {
-    if head_sha.is_empty() {
-        return Ok(());
-    }
-
+) -> ReviewCheck {
     let blocking = findings.iter().filter(|f| f.severity == "blocking").count();
     let warning = findings.iter().filter(|f| f.severity == "warning").count();
     let info = findings.iter().filter(|f| f.severity == "info").count();
@@ -200,13 +194,13 @@ pub async fn create_findings_check_run(
          Inline review comments and walkthrough are on the PR."
     );
     if let Some((g, _)) = gate {
-        let gs: String = crate::gates::gate_summary(g).chars().take(4_000).collect();
+        let gs = check_summary_fragment(&crate::gates::gate_summary(g));
         summary.push_str("\n\n---\n\n");
         summary.push_str(&gs);
     }
     if !summary_extra.trim().is_empty() {
         // GitHub check-run summary soft limit ~64KB; keep appendix short.
-        let extra: String = summary_extra.chars().take(4_000).collect();
+        let extra = check_summary_fragment(summary_extra);
         summary.push_str("\n\n---\n\n");
         summary.push_str(&extra);
     }
@@ -224,17 +218,49 @@ pub async fn create_findings_check_run(
         "annotations": finding_annotations(findings),
     });
 
-    let repository_url = format!("https://api.github.com/repos/{repo}");
-    publish_check_run(
-        client,
-        headers,
-        &repository_url,
-        head_sha,
-        app_id.parse::<i64>().ok().filter(|id| *id > 0),
-        conclusion,
+    ReviewCheck {
+        conclusion: conclusion.to_owned(),
         output,
-    )
-    .await
+    }
+}
+
+fn check_summary_fragment(markdown: &str) -> String {
+    let redacted = markdown
+        .split('\n')
+        .map(|line| {
+            let text = line.trim_start();
+            format!(
+                "{}{}",
+                &line[..line.len() - text.len()],
+                crate::bot::markdown::redact_secrets(text)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    redacted.chars().take(4_000).collect()
+}
+
+impl ReviewCheck {
+    pub(super) async fn publish(
+        self,
+        client: &reqwest::Client,
+        headers: &HeaderMap,
+        app_id: &str,
+        repo: &str,
+        head_sha: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(!head_sha.is_empty(), "missing commit for GitHub check");
+        publish_check_run(
+            client,
+            headers,
+            &format!("https://api.github.com/repos/{repo}"),
+            head_sha,
+            app_id.parse::<i64>().ok().filter(|id| *id > 0),
+            &self.conclusion,
+            self.output,
+        )
+        .await
+    }
 }
 
 async fn publish_check_run(

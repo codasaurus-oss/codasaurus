@@ -133,6 +133,25 @@ pub async fn record_completed_review(
     has_blocking: bool,
     build_findings: impl FnOnce(i64) -> Vec<FindingCreate>,
 ) -> Result<i64, sqlx::Error> {
+    record_completed_review_with_check(
+        pool,
+        review,
+        effective_policy,
+        has_blocking,
+        None,
+        build_findings,
+    )
+    .await
+}
+
+pub(crate) async fn record_completed_review_with_check(
+    pool: &DbPool,
+    review: &ReviewCreate,
+    effective_policy: &Value,
+    has_blocking: bool,
+    pending_check: Option<&Value>,
+    build_findings: impl FnOnce(i64) -> Vec<FindingCreate>,
+) -> Result<i64, sqlx::Error> {
     let mut policy = effective_policy.clone();
     policy.sort_all_objects();
     let fingerprint = hex::encode(Sha256::digest(policy.to_string()));
@@ -151,6 +170,16 @@ pub async fn record_completed_review(
     let findings = build_findings(review.id);
     delete_findings_on(&mut tx, review.id).await?;
     insert_findings_on(&mut tx, &findings).await?;
+    if let Some(payload) = pending_check {
+        sqlx::query(
+            "INSERT INTO review_github_checks (review_id, payload) VALUES ($1, $2)
+             ON CONFLICT (review_id) DO UPDATE SET payload = EXCLUDED.payload",
+        )
+        .bind(review.id)
+        .bind(payload)
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query("UPDATE reviews SET status = $2, completed_at = NOW() WHERE id = $1")
         .bind(review.id)
         .bind(if has_blocking { "failed" } else { "passed" })
@@ -158,6 +187,24 @@ pub async fn record_completed_review(
         .await?;
     tx.commit().await?;
     Ok(review.id)
+}
+
+pub(crate) async fn pending_github_check(
+    pool: &DbPool,
+    repo_id: i64,
+    pr_number: i64,
+    head_sha: &str,
+) -> Result<Option<(i64, Value)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT r.id, c.payload FROM reviews r
+         JOIN review_github_checks c ON c.review_id = r.id
+         WHERE r.repo_id = $1 AND r.pr_number = $2 AND r.pr_head_sha = $3",
+    )
+    .bind(repo_id)
+    .bind(pr_number)
+    .bind(head_sha)
+    .fetch_optional(pool.as_pg())
+    .await
 }
 
 pub(crate) async fn get_policy_revision(

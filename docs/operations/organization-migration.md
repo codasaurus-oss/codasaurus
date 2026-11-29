@@ -75,6 +75,10 @@ Migration 0042 moves the saved review strictness to the default organization and
 instance setting. Owners still use the Review strictness control in Settings. Clearing the
 organization default restores the deployment profile for repositories that inherit it.
 
+Migration 0045 adds a GitHub check checkpoint when a review finishes. If GitHub rejects a
+queued check, the review result stays available and the queue retries the saved check. After
+the retry limit, operators can replay the dead-lettered job.
+
 ## Deploy and verify
 
 Take a database snapshot before deploying. SQLx applies the migration in one transaction. The

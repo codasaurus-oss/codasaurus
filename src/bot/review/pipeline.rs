@@ -1,3 +1,4 @@
+use crate::bot::github_extra::{build_review_check, ReviewCheck};
 use crate::bot::WebhookPayload;
 use crate::detectors::{self, Finding, Findings};
 use crate::retry::{is_reqwest_error_retryable, retry_async, RetryConfig};
@@ -188,6 +189,38 @@ pub(crate) async fn review_pr_with_options(
             claimed_state,
         )
     };
+
+    let finish_review =
+        async |review_id: i64, check: Option<ReviewCheck>| -> Result<ReviewRunOutcome> {
+            let published_id = if let Some(check) = check {
+                if !confirm_target().await? {
+                    return Ok(ReviewRunOutcome::Superseded);
+                }
+                check
+                    .publish(client, &headers, app_id, repo_name, head_sha)
+                    .await
+                    .context("GitHub check publication failed")?;
+                Some(review_id)
+            } else {
+                None
+            };
+            state
+                .as_ref()
+                .context("review claim is unavailable")?
+                .complete_sha(repo_name, pr_number, head_sha, published_id)
+                .await?;
+            Ok(ReviewRunOutcome::Handled)
+        };
+
+    let repo_id = db_repo.as_ref().map(|repo| repo.id);
+    if let (Some(pool), Some(repo_id)) = (pool, repo_id) {
+        if let Some((review_id, payload)) =
+            crate::db::reviews::pending_github_check(pool, repo_id, pr_number, head_sha).await?
+        {
+            let check = serde_json::from_value(payload).context("invalid saved GitHub check")?;
+            return finish_review(review_id, Some(check)).await;
+        }
+    }
 
     let files = fetch_pr_files(client, repo_name, pr_number, &auth_header)
         .await
@@ -917,9 +950,15 @@ pub(crate) async fn review_pr_with_options(
                 }
             }
         }
-        persist_finished_review(
-            &state,
-            db_repo.as_ref().map(|repo| repo.id),
+        let check = policy_pack.create_check_run.then(|| {
+            build_review_check(
+                &findings.findings,
+                &dep_delta_md,
+                Some((&gate_result, block_on_gate_failure)),
+            )
+        });
+        let review_id = persist_review(
+            repo_id,
             repo_name,
             pr_number,
             &pr_title,
@@ -928,23 +967,12 @@ pub(crate) async fn review_pr_with_options(
             &findings,
             gate_blocks_review,
             &policy_snapshot,
+            check.as_ref(),
         )
         .await?;
-        if policy_pack.create_check_run {
-            if let Err(e) = crate::bot::github_extra::create_findings_check_run(
-                client,
-                &headers,
-                app_id,
-                repo_name,
-                head_sha,
-                &findings.findings,
-                &dep_delta_md,
-                Some((&gate_result, block_on_gate_failure)),
-            )
-            .await
-            {
-                tracing::warn!(error = %e, "check run failed");
-            }
+        let publication = finish_review(review_id, check).await;
+        if matches!(publication, Ok(ReviewRunOutcome::Superseded)) {
+            return publication;
         }
         if repo_flags.auto_labels {
             let paths: Vec<String> = files
@@ -960,7 +988,7 @@ pub(crate) async fn review_pr_with_options(
                 tracing::warn!(error = %e, "auto-apply labels failed");
             }
         }
-        return Ok(ReviewRunOutcome::Handled);
+        return publication;
     }
 
     let sequence = maybe_sequence_diagram(
@@ -1074,20 +1102,6 @@ pub(crate) async fn review_pr_with_options(
         }
     }
 
-    persist_finished_review(
-        &state,
-        db_repo.as_ref().map(|repo| repo.id),
-        repo_name,
-        pr_number,
-        &pr_title,
-        pr,
-        head_sha,
-        &findings,
-        has_blocking || gate_blocks_review,
-        &policy_snapshot,
-    )
-    .await?;
-
     let mut premerge_md = String::new();
     let mut premerge_blockers: Vec<String> = Vec::new();
     if repo_llm_enabled && !offline_mode && !config.pre_merge.checks.is_empty() {
@@ -1167,21 +1181,25 @@ pub(crate) async fn review_pr_with_options(
     };
     let check_run_gate = Some((&effective_gate, block_on_gate_failure));
 
-    if policy_pack.create_check_run {
-        if let Err(e) = crate::bot::github_extra::create_findings_check_run(
-            client,
-            &headers,
-            app_id,
-            repo_name,
-            head_sha,
-            &findings.findings,
-            &summary_extra,
-            check_run_gate,
-        )
-        .await
-        {
-            tracing::warn!(error = %e, "check run failed");
-        }
+    let check = policy_pack
+        .create_check_run
+        .then(|| build_review_check(&findings.findings, &summary_extra, check_run_gate));
+    let review_id = persist_review(
+        repo_id,
+        repo_name,
+        pr_number,
+        &pr_title,
+        pr,
+        head_sha,
+        &findings,
+        has_blocking || gate_blocks_review,
+        &policy_snapshot,
+        check.as_ref(),
+    )
+    .await?;
+    let publication = finish_review(review_id, check).await;
+    if matches!(publication, Ok(ReviewRunOutcome::Superseded)) {
+        return publication;
     }
 
     // Soft-apply suggested labels from paths + detectors (best-effort).
@@ -1267,7 +1285,7 @@ pub(crate) async fn review_pr_with_options(
     }
 
     // Walkthrough already covers open/push; slash `describe` is the LLM path.
-    Ok(ReviewRunOutcome::Handled)
+    publication
 }
 
 async fn confirm_review_target(
@@ -1306,10 +1324,9 @@ fn publication_target_is_current(
     Ok(super::github::pull_request_head(pull_request)?.eq_ignore_ascii_case(reviewed_head))
 }
 
-/// Record the reviewed SHA and persist the review so a later push diffs against it.
+/// Store the review result and its pending external check in one transaction.
 #[allow(clippy::too_many_arguments)]
-async fn persist_finished_review(
-    state: &Option<ReviewState>,
+async fn persist_review(
     repo_id: Option<i64>,
     repo_name: &str,
     pr_number: i64,
@@ -1319,8 +1336,10 @@ async fn persist_finished_review(
     findings: &Findings,
     has_blocking: bool,
     policy_snapshot: &serde_json::Value,
-) -> Result<()> {
-    let persisted = save_review_to_db(
+    pending_check: Option<&ReviewCheck>,
+) -> Result<i64> {
+    let pending_check = pending_check.map(serde_json::to_value).transpose()?;
+    save_review_to_db(
         repo_id,
         repo_name,
         pr_number,
@@ -1332,21 +1351,9 @@ async fn persist_finished_review(
         findings,
         has_blocking,
         policy_snapshot,
+        pending_check.as_ref(),
     )
-    .await;
-    if persisted {
-        complete_sha_claim(state, repo_name, pr_number, head_sha).await
-    } else if let Some(state) = state {
-        if let Err(error) = state
-            .release_sha_claim(repo_name, pr_number, head_sha)
-            .await
-        {
-            tracing::warn!(error = %error, "failed to release SHA claim after persistence failure");
-        }
-        anyhow::bail!("review persistence failed")
-    } else {
-        anyhow::bail!("review persistence unavailable")
-    }
+    .await
 }
 
 /// POST a pull-request review with the shared retry policy and headers.
@@ -1684,6 +1691,106 @@ async fn complete_sha_claim(
 #[cfg(test)]
 mod tests {
     use super::publication_target_is_current;
+
+    #[tokio::test]
+    async fn github_check_checkpoint_survives_failed_publication_and_clears_with_the_claim(
+    ) -> anyhow::Result<()> {
+        use crate::db::{self, reviews};
+        use crate::state::{ReviewState, ShaClaim};
+
+        let url = db::test_database_url();
+        let pool = db::create_pool(&url).await?;
+        let repo = format!("acme/check-{}", uuid::Uuid::new_v4().simple());
+        let repo_id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO repos (full_name, owner, name, installation_id)
+             VALUES ($1, 'acme', 'checkpoint', 0) RETURNING id",
+        )
+        .bind(&repo)
+        .fetch_one(pool.as_pg())
+        .await?;
+        let pr = 17;
+        let sha = "review-head";
+        let mut state = ReviewState::from_pool(&pool);
+        assert_eq!(
+            state.claim_sha(&repo, pr, sha, false).await?,
+            ShaClaim::Acquired
+        );
+        let review = db::models::ReviewCreate {
+            repo_id,
+            pr_number: pr,
+            pr_title: None,
+            pr_author: None,
+            pr_base_branch: None,
+            pr_head_branch: None,
+            pr_head_sha: Some(sha.into()),
+        };
+        let check = super::build_review_check(&[], "Saved review", None);
+        let payload = serde_json::to_value(&check)?;
+        let invalid_payload = serde_json::json!("invalid");
+        let policy = serde_json::json!({"version": 1});
+        assert!(reviews::record_completed_review_with_check(
+            &pool,
+            &review,
+            &policy,
+            false,
+            Some(&invalid_payload),
+            |_| Vec::new(),
+        )
+        .await
+        .is_err());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reviews WHERE repo_id = $1")
+            .bind(repo_id)
+            .fetch_one(pool.as_pg())
+            .await?;
+        assert_eq!(count, 0);
+
+        let review_id = reviews::record_completed_review_with_check(
+            &pool,
+            &review,
+            &policy,
+            false,
+            Some(&payload),
+            |_| Vec::new(),
+        )
+        .await?;
+        // The failure path releases its claim, but the review and payload stay durable.
+        state.release_sha_claim(&repo, pr, sha).await?;
+        let retry_pool = db::create_pool(&url).await?;
+        state = ReviewState::from_pool(&retry_pool);
+        assert_eq!(
+            reviews::pending_github_check(&retry_pool, repo_id, pr, "other-head").await?,
+            None
+        );
+        let pending = Some((review_id, payload));
+        assert_eq!(
+            reviews::pending_github_check(&retry_pool, repo_id, pr, sha).await?,
+            pending
+        );
+        assert!(state
+            .complete_sha(&repo, pr, sha, Some(review_id))
+            .await
+            .is_err());
+        assert_eq!(
+            reviews::pending_github_check(&retry_pool, repo_id, pr, sha).await?,
+            pending
+        );
+
+        assert_eq!(
+            state.claim_sha(&repo, pr, sha, false).await?,
+            ShaClaim::Acquired
+        );
+        state.complete_sha(&repo, pr, sha, Some(review_id)).await?;
+        assert_eq!(
+            reviews::pending_github_check(&retry_pool, repo_id, pr, sha).await?,
+            None
+        );
+        assert_eq!(
+            state.claim_sha(&repo, pr, sha, false).await?,
+            ShaClaim::Completed
+        );
+        assert!(db::repos::delete_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo_id).await?);
+        Ok(())
+    }
 
     #[test]
     fn publication_requires_the_reviewed_head_and_original_repository() {

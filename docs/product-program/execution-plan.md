@@ -243,7 +243,10 @@ and complete the review. Workers can complete or release only their own SHA clai
 Check publication requires a successful lookup before creating a run and scopes that lookup
 to the app when its numeric ID is configured. Reruns only append annotations GitHub has not
 already recorded. Failed mutations do not trigger additional writes in the same execution.
-Durable recovery for a failed publication remains open.
+Migration 0045 commits pending GitHub check output with the review result. Queued retries
+resume from that output before scanning or calling a model. The worker confirms the current
+head and repository before publication and clears the checkpoint atomically with SHA
+completion. Other GitHub publication and live-provider acceptance remain open.
 [GitHub Checks API](https://docs.github.com/en/rest/checks/runs)
 
 Dependencies: M0-02, M1-01, M2-03

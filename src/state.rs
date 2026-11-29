@@ -150,19 +150,34 @@ impl ReviewState {
         pr_number: i64,
         sha: &str,
     ) -> Result<()> {
-        let result = sqlx::query(
-            "UPDATE reviewed_commits SET status = 'completed', created_at = NOW()
-             WHERE repo_pr = $1 AND head_sha = $2 AND lease_owner = $3",
+        self.complete_sha(repo, pr_number, sha, None).await
+    }
+
+    pub(crate) async fn complete_sha(
+        &self,
+        repo: &str,
+        pr_number: i64,
+        sha: &str,
+        published_review_id: Option<i64>,
+    ) -> Result<()> {
+        let completed: bool = sqlx::query_scalar(
+            "WITH completed AS (
+                 UPDATE reviewed_commits SET status = 'completed', created_at = NOW()
+                 WHERE repo_pr = $1 AND head_sha = $2 AND lease_owner = $3
+                 RETURNING 1
+             ), cleared AS (
+                 DELETE FROM review_github_checks
+                 WHERE review_id = $4 AND EXISTS (SELECT FROM completed)
+             )
+             SELECT EXISTS (SELECT FROM completed)",
         )
         .bind(format!("{repo}/{pr_number}"))
         .bind(sha)
         .bind(lease_owner_id())
-        .execute(self.pool.as_pg())
+        .bind(published_review_id)
+        .fetch_one(self.pool.as_pg())
         .await?;
-        anyhow::ensure!(
-            result.rows_affected() == 1,
-            "review SHA claim ownership lost"
-        );
+        anyhow::ensure!(completed, "review SHA claim ownership lost");
         Ok(())
     }
 

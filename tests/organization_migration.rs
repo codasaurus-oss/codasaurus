@@ -154,7 +154,7 @@ async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyho
         .await?;
     for migration in FILE_MIGRATOR
         .iter()
-        .filter(|migration| (35..=44).contains(&migration.version))
+        .filter(|migration| (35..=45).contains(&migration.version))
     {
         sqlx::raw_sql(&migration.sql).execute(&mut *tx).await?;
     }
@@ -164,6 +164,10 @@ async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyho
     .fetch_one(&mut *tx)
     .await?;
     assert_eq!(history, (None, "preserve this finding".into()));
+    let pending_checks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_github_checks")
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(pending_checks, 0);
     let legacy_job_repository: Option<i64> = sqlx::query_scalar(
         "SELECT repository_id FROM review_jobs WHERE head_sha = 'after-upgrade'",
     )

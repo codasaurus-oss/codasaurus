@@ -13,11 +13,12 @@ pub(crate) async fn save_review_to_db(
     findings: &Findings,
     has_blocking: bool,
     policy_snapshot: &serde_json::Value,
-) -> bool {
+    pending_check: Option<&serde_json::Value>,
+) -> anyhow::Result<i64> {
     let (Some(pool), Some(repo_id)) = (crate::bot::CONFIG_POOL.get(), repo_id) else {
-        return false;
+        anyhow::bail!("review persistence unavailable");
     };
-    let review_id = match crate::db::reviews::record_completed_review(
+    let review_id = crate::db::reviews::record_completed_review_with_check(
         pool,
         &crate::db::models::ReviewCreate {
             repo_id,
@@ -46,16 +47,14 @@ pub(crate) async fn save_review_to_db(
         },
         policy_snapshot,
         has_blocking,
+        pending_check,
         |review_id| findings_for_review(findings, review_id),
     )
     .await
-    {
-        Ok(id) => id,
-        Err(error) => {
-            tracing::error!(error = %error, repo = repo_name, pr = pr_number, "failed to persist review results");
-            return false;
-        }
-    };
+    .map_err(|error| {
+        tracing::error!(%error, repo = repo_name, pr = pr_number, "failed to persist review results");
+        anyhow::anyhow!("review persistence failed")
+    })?;
     let tier1 = findings
         .findings
         .iter()
@@ -68,7 +67,7 @@ pub(crate) async fn save_review_to_db(
         "review.passed"
     };
     crate::db::audit::log_review_result(pool, review_id, event_type).await;
-    true
+    Ok(review_id)
 }
 
 fn findings_for_review(
