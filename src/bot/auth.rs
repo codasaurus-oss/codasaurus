@@ -29,13 +29,6 @@ pub(super) async fn get_owned_installation_token(
     organization_id: &str,
     installation_id: Option<i64>,
 ) -> Result<String> {
-    let jwt = github_jwt::create_app_jwt(&config.app_id, &config.private_key)?;
-
-    let client = GITHUB_CLIENT
-        .as_ref()
-        .map_err(|e| anyhow::anyhow!("Failed to build GitHub API client: {e}"))?;
-    let jwt_auth = format!("Bearer {jwt}");
-
     let inst_id = installation_id
         .filter(|id| *id > 0)
         .context("Repository has no GitHub App installation")?;
@@ -48,29 +41,49 @@ pub(super) async fn get_owned_installation_token(
         }
     }
 
+    exchange_installation_token(&config.app_id, &config.private_key, inst_id, None).await
+}
+
+/// The caller must establish installation ownership before requesting a repository token.
+pub(crate) async fn exchange_installation_token(
+    app_id: &str,
+    private_key: &str,
+    installation_id: i64,
+    scope: Option<&serde_json::Value>,
+) -> Result<String> {
+    let jwt = github_jwt::create_app_jwt(app_id, private_key)?;
+    let client = GITHUB_CLIENT
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("Failed to build GitHub API client: {e}"))?;
+    let jwt_auth = format!("Bearer {jwt}");
+
     let resp: serde_json::Value = retry_async(
         &RetryConfig::api_default(),
         "get_installation_access_token",
         &is_reqwest_error_retryable,
         || async {
-            let c = &client;
-            let a = &jwt_auth;
-            c.post(format!(
-                "https://api.github.com/app/installations/{inst_id}/access_tokens"
-            ))
-            .header("Authorization", a)
-            .header("Accept", "application/vnd.github+json")
-            .header(
-                "User-Agent",
-                concat!("codasaurus/", env!("CARGO_PKG_VERSION")),
-            )
-            .send()
-            .await
-            .context("Failed to get access token")?
-            .error_for_status()?
-            .json()
-            .await
-            .map_err(Into::into)
+            let request = client
+                .post(format!(
+                    "https://api.github.com/app/installations/{installation_id}/access_tokens"
+                ))
+                .header("Authorization", &jwt_auth)
+                .header("Accept", "application/vnd.github+json")
+                .header(
+                    "User-Agent",
+                    concat!("codasaurus/", env!("CARGO_PKG_VERSION")),
+                );
+            let request = match scope {
+                Some(body) => request.json(body),
+                None => request,
+            };
+            request
+                .send()
+                .await
+                .context("Failed to get access token")?
+                .error_for_status()?
+                .json()
+                .await
+                .map_err(Into::into)
         },
     )
     .await?;

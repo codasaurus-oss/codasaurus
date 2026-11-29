@@ -30,11 +30,15 @@ The completion count measures closed packages. Packages differ in scope and effo
 ## M2 · Onboarding and GitHub
 
 - [ ] **M2-01 · In progress · Platform bootstrap** — Setup checks for GitHub app credentials and a signing secret. Finish production configuration validation, clean startup and restart acceptance.
-- [ ] **M2-02 · In progress · GitHub installation ownership** — Installation ownership, lifecycle webhooks, sync pagination and repository identity checks are implemented. Finish post-install callback binding, rename and transfer handling, and live personal and organization installs.
+- [ ] **M2-02 · In progress · GitHub installation ownership** — Installation ownership, lifecycle webhooks, sync pagination and repository identity checks are implemented. Sync preserves history and settings across renames and transfers within the same workspace. Finish post-install callback binding and live personal and organization installs.
 - [ ] **M2-03 · In progress · Repository policy** — Reviews save a policy revision and effective settings are visible in the dashboard. Finish policy coverage for the remaining settings and migrate raw repository configuration.
 - [ ] **M2-04 · In progress · Resumable onboarding** — First-run setup and owner recovery work locally. Finish organization-first setup, resume behavior and the first-review handoff in live Cloud-like and Compose journeys.
 
 ## M3 · Reviews, evidence and scanners
+
+The [Triage inbox](review-experience.md#pr-triage) groups workspace review records by pull request
+and surfaces failed or errored reviews first. Open a row to check its current GitHub status or
+request a reviewer as a workspace maintainer.
 
 - [ ] **M3-01 · In progress · Durable review execution** — Signed queue admission, leases, supersession, dead letters and GitHub check recovery are implemented. Finish persistent stage tracking, tenant fairness, direct `/review` recovery and replay of other GitHub writes. Verify live crash and partial-publication recovery.
 - [ ] **M3-02 · In progress · Findings and evidence** — Finding rationales and check annotations use redaction, and line numbers are range-checked. Finish normalized provenance, triage, expiring suppression, artifact storage and historical migration.

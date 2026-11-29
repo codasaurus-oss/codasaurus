@@ -1408,6 +1408,109 @@ async fn repo_endpoints_list_detail_update_sync_and_delete() {
 }
 
 #[tokio::test]
+async fn triage_selects_latest_review_before_filtering_and_respects_workspace() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = test_pool().await;
+    let (_, token, _) = seed_user(&pool, "viewer").await;
+    let repo = seed_repo(&pool).await;
+    let old = seed_review(&pool, repo.id).await;
+    let latest = seed_review(&pool, repo.id).await;
+    let failed = seed_review(&pool, repo.id).await;
+    sqlx::query(
+        "UPDATE reviews SET status = CASE WHEN id = $1 THEN 'passed' ELSE 'failed' END,
+            pr_number = CASE WHEN id = $1 THEN $2 ELSE pr_number END
+         WHERE id = ANY($3)",
+    )
+    .bind(latest.id)
+    .bind(old.pr_number)
+    .bind([old.id, latest.id, failed.id])
+    .execute(pool.as_pg())
+    .await
+    .unwrap();
+
+    let app = app(pool.clone()).await;
+    assert_unauthorized(&app, "GET", "/api/triage").await;
+    let github_status = format!("/api/triage/{}/github", latest.id);
+    let reviewers = format!("/api/triage/{}/reviewers", latest.id);
+    let request_body = || serde_json::json!({"login": "reviewer", "head_sha": "current"});
+    assert_unauthorized(&app, "GET", &github_status).await;
+    let anonymous = call(&app, req("POST", &reviewers, None, Some(request_body()))).await;
+    assert_eq!(
+        anonymous.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        anonymous.body
+    );
+    let viewer = call(
+        &app,
+        req("POST", &reviewers, Some(&token), Some(request_body())),
+    )
+    .await;
+    assert_eq!(viewer.status, StatusCode::FORBIDDEN, "{}", viewer.body);
+    let page = |query: &str| {
+        req(
+            "GET",
+            format!("/api/triage?repo_id={}&{query}", repo.id),
+            Some(&token),
+            None,
+        )
+    };
+    let response = call(&app, page("limit=1")).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    let data: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(data["has_more"], true);
+    assert_eq!(data["reviews"].as_array().unwrap().len(), 1);
+    assert_eq!(data["reviews"][0]["id"], failed.id);
+
+    let response = call(&app, page("state=needs_attention")).await;
+    let data: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(data["reviews"].as_array().unwrap().len(), 1);
+    assert_eq!(data["reviews"][0]["id"], failed.id);
+
+    let response = call(&app, page("limit=1&offset=1")).await;
+    let data: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(data["has_more"], false);
+    assert_eq!(data["reviews"][0]["id"], latest.id);
+
+    let created = call(
+        &app,
+        req(
+            "POST",
+            "/api/organizations",
+            Some(&token),
+            Some(serde_json::json!({"slug": unique("triage"), "name": "Triage workspace"})),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let data: serde_json::Value = serde_json::from_str(&created.body).unwrap();
+    let switched = call(
+        &app,
+        req(
+            "PUT",
+            "/api/organizations/active",
+            Some(&token),
+            Some(serde_json::json!({"organization_id": data["organization"]["id"]})),
+        ),
+    )
+    .await;
+    assert_eq!(switched.status, StatusCode::OK, "{}", switched.body);
+
+    let response = call(&app, page("limit=1")).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    let data: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(data["reviews"], serde_json::json!([]));
+    let status = call(&app, req("GET", &github_status, Some(&token), None)).await;
+    assert_eq!(status.status, StatusCode::NOT_FOUND, "{}", status.body);
+    let request = call(
+        &app,
+        req("POST", &reviewers, Some(&token), Some(request_body())),
+    )
+    .await;
+    assert_eq!(request.status, StatusCode::NOT_FOUND, "{}", request.body);
+}
+
+#[tokio::test]
 async fn review_endpoints_list_detail_findings_sarif_and_dismiss() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = test_pool().await;

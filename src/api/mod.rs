@@ -20,6 +20,7 @@ pub mod reviews;
 pub mod settings;
 pub mod setup;
 pub mod stats;
+mod triage;
 pub mod users;
 mod zitadel;
 
@@ -74,6 +75,7 @@ pub fn protected_router() -> Router<AppState> {
         .nest("/api/stats", stats::router())
         .nest("/api/repos", repos::router())
         .nest("/api/reviews", reviews::router())
+        .nest("/api/triage", triage::router())
         .nest("/api/settings", settings::router())
         .nest("/api/learning", learning::router())
         .nest("/api/mcp", mcp::router())

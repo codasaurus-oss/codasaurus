@@ -441,6 +441,21 @@ async fn postgres_migrations_enqueue_and_claim() {
         .await;
 }
 
+async fn sync_github_repositories(
+    pool: &db::DbPool,
+    repos: &[db::models::RepoCreate],
+) -> Result<u64, sqlx::Error> {
+    let started_at = postgres_clock(pool).await;
+    db::repos::upsert_repos(pool, repos, started_at).await
+}
+
+async fn postgres_clock(pool: &db::DbPool) -> chrono::DateTime<chrono::Utc> {
+    sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(pool.as_pg())
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn bulk_repo_upsert_preserves_repository_identity_and_local_config() {
     let _guard = TEST_SERIAL.lock().await;
@@ -477,7 +492,7 @@ async fn bulk_repo_upsert_preserves_repository_identity_and_local_config() {
     .await
     .expect("configure existing repo");
 
-    let affected = db::repos::upsert_repos(
+    let affected = sync_github_repositories(
         &pool,
         &[
             db::models::RepoCreate {
@@ -547,6 +562,233 @@ async fn bulk_repo_upsert_preserves_repository_identity_and_local_config() {
     db::repos::delete_repo(&pool, db::DEFAULT_ORGANIZATION_ID, inserted.id)
         .await
         .expect("cleanup");
+}
+
+#[tokio::test]
+async fn repository_sync_preserves_review_history_across_a_github_rename() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = db::create_pool(&pg_url()).await.expect("pool");
+    let distinct_id = || (uuid::Uuid::new_v4().as_u128() & i64::MAX as u128) as i64;
+    let installation_id = distinct_id();
+    let other_installation = distinct_id();
+    for id in [installation_id, other_installation] {
+        assert!(db::installations::claim_default(&pool, id).await.unwrap());
+    }
+
+    let github_id = distinct_id();
+    let suffix = uuid::Uuid::new_v4().simple();
+    let repo = |name: &str, github_id: i64, installation_id: i64| db::models::RepoCreate {
+        github_id: Some(github_id),
+        full_name: format!("acme/{name}-{suffix}"),
+        owner: "acme".into(),
+        name: format!("{name}-{suffix}"),
+        default_branch: Some("main".into()),
+        installation_id,
+        private: false,
+    };
+    let old = repo("old", github_id, installation_id);
+    let original = db::repos::create_repo(&pool, &old).await.unwrap();
+    let config = r#"{"checks":{"secrets":false}}"#;
+    db::repos::update_repo(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        original.id,
+        Some(config),
+        None,
+        Some("local-branch"),
+    )
+    .await
+    .unwrap();
+    let review = db::reviews::create_review(
+        &pool,
+        &db::models::ReviewCreate {
+            repo_id: original.id,
+            pr_number: 7,
+            pr_title: None,
+            pr_author: None,
+            pr_base_branch: None,
+            pr_head_branch: None,
+            pr_head_sha: Some("rename-fixture".into()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let wrong_installation = repo("new", github_id, other_installation);
+    assert_eq!(
+        sync_github_repositories(&pool, &[wrong_installation])
+            .await
+            .unwrap(),
+        0
+    );
+    let occupied = repo("taken", distinct_id(), installation_id);
+    assert_eq!(
+        sync_github_repositories(&pool, &[occupied]).await.unwrap(),
+        1
+    );
+    let conflicting_rename = repo("taken", github_id, installation_id);
+    assert_eq!(
+        sync_github_repositories(&pool, &[conflicting_rename])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db::repos::get_repo(&pool, original.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .full_name,
+        old.full_name
+    );
+
+    let renamed = repo("new", github_id, installation_id);
+    let replacement = repo("old", distinct_id(), installation_id);
+    let batch = [replacement, renamed];
+    assert_eq!(sync_github_repositories(&pool, &batch).await.unwrap(), 2);
+    assert_eq!(sync_github_repositories(&pool, &batch).await.unwrap(), 2);
+    let current = db::repos::get_repo(&pool, original.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.full_name, batch[1].full_name);
+    assert_eq!(current.name, batch[1].name);
+    assert_eq!(current.github_id, Some(github_id));
+    assert_eq!(current.config_json.as_deref(), Some(config));
+    assert_eq!(current.default_branch.as_deref(), Some("local-branch"));
+    assert!(!current.active);
+    let reused = db::repos::get_repo_by_full_name(&pool, &old.full_name)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(reused.id, original.id);
+    assert_eq!(reused.github_id, batch[0].github_id);
+
+    let history = sqlx::query_scalar::<_, i64>("SELECT repo_id FROM reviews WHERE id = $1")
+        .bind(review.id)
+        .fetch_one(pool.as_pg())
+        .await
+        .unwrap();
+    assert_eq!(history, current.id);
+}
+
+#[tokio::test]
+async fn repository_transfer_stays_in_the_workspace_and_ignores_old_repository_locations() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = db::create_pool(&pg_url()).await.unwrap();
+    let distinct_id = || (uuid::Uuid::new_v4().as_u128() & i64::MAX as u128) as i64;
+    let source = distinct_id();
+    let destination = distinct_id();
+    let external = distinct_id();
+    for id in [source, destination] {
+        assert!(db::installations::claim_default(&pool, id).await.unwrap());
+    }
+    let other: String = sqlx::query_scalar(
+        "INSERT INTO organizations (slug, name) VALUES ($1, 'Transfer fixture') RETURNING id::text",
+    )
+    .bind(format!("transfer-{external}"))
+    .fetch_one(pool.as_pg())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO github_installations (id, organization_id) VALUES ($1, $2::text::uuid)",
+    )
+    .bind(external)
+    .bind(&other)
+    .execute(pool.as_pg())
+    .await
+    .unwrap();
+
+    let github_id = distinct_id();
+    let name = format!("transferred-{github_id}");
+    let listing = |owner: &str, installation_id: i64| db::models::RepoCreate {
+        github_id: Some(github_id),
+        full_name: format!("{owner}/{name}"),
+        owner: owner.into(),
+        name: name.clone(),
+        default_branch: Some("main".into()),
+        installation_id,
+        private: true,
+    };
+    let before = listing("source", source);
+    let original = db::repos::create_repo(&pool, &before).await.unwrap();
+    let policy = r#"{"checks":{"secrets":false}}"#;
+    db::repos::update_repo(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        original.id,
+        Some(policy),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sync_github_repositories(&pool, &[listing("external", external)])
+            .await
+            .unwrap(),
+        0
+    );
+    let stale_sync = postgres_clock(&pool).await;
+    let after = listing("destination", destination);
+    assert_eq!(
+        sync_github_repositories(&pool, std::slice::from_ref(&after))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db::repos::upsert_repos(&pool, std::slice::from_ref(&before), stale_sync)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db::repos::upsert_repos_from_installation(&pool, &[before])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        sync_github_repositories(&pool, std::slice::from_ref(&after))
+            .await
+            .unwrap(),
+        1
+    );
+
+    assert!(
+        !db::repos::get_repo(&pool, original.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .active
+    );
+    db::repos::update_repo(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        original.id,
+        None,
+        Some(true),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db::installations::deactivate_detached_repositories(&pool, source, &[github_id])
+            .await
+            .unwrap(),
+        0
+    );
+    let repo = db::repos::get_repo(&pool, original.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(repo.full_name, after.full_name);
+    assert_eq!(repo.owner, after.owner);
+    assert_eq!(repo.github_id, Some(github_id));
+    assert_eq!(repo.installation_id, destination);
+    assert_eq!(repo.config_json.as_deref(), Some(policy));
+    assert!(repo.active);
 }
 
 #[tokio::test]

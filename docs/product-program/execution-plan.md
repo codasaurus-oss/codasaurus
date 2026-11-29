@@ -180,13 +180,16 @@ Status: installation ownership is enforced during sync and bot token issuance. S
 events record suspension and removal and deactivate repositories detached from an installation.
 The repository dashboard distinguishes GitHub suspension or removal from a local pause.
 The manifest registration callback uses single-use browser-bound state, and the wizard accepts a
-GitHub organization. Post-install callback binding, complete rename/transfer handling, and live
-onboarding remain open.
+GitHub organization. Post-install callback binding and live onboarding remain open.
 
 Repository sync checks GitHub's installation pages and distinguishes empty, unavailable, and
 partially synced installations in the dashboard.
 Repository sync and review intake preserve the stored GitHub repository identity when GitHub
-reuses a name. The worker verifies the fetched pull request's base repository before reviewing.
+reuses a name. Sync reconciles renames and GitHub owner transfers when the destination installation
+is active and both installations belong to the same workspace. It keeps the local repository ID,
+review history, branch override, settings and pause state. An older sync or delayed installation
+webhook cannot move a reconciled repository back to its previous name. The worker verifies the
+fetched pull request's base repository before reviewing.
 
 Dependencies: M1-02, M2-01
 

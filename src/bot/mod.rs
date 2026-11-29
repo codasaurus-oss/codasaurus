@@ -13,6 +13,7 @@ use tracing::Instrument;
 
 pub(crate) mod agent_mode;
 mod auth;
+pub(crate) use auth::exchange_installation_token;
 pub(crate) mod blast;
 mod codeowners;
 mod commands;
@@ -38,8 +39,8 @@ pub(crate) mod repo_context;
 mod review;
 mod threads;
 pub(crate) use review::{
-    effective_policy::EffectiveReviewPolicy, github_api_headers, github_post, next_github_link,
-    GITHUB_CLIENT,
+    effective_policy::EffectiveReviewPolicy, github_api_headers, github_get, github_post,
+    next_github_link, GITHUB_CLIENT,
 };
 pub(crate) mod strictness;
 pub(crate) mod title_fix;

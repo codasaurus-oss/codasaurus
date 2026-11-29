@@ -69,6 +69,7 @@ pub(crate) async fn sync_repos(
     let jwt_auth = format!("Bearer {jwt}");
     let jwt_headers = github_api_headers(&jwt_auth).map_err(ApiError::internal_error)?;
 
+    let sync_started_at = db::repos::sync_started_at(&state.pool).await?;
     let jwt_headers = &jwt_headers;
     let (installations, incomplete) = list_installations(|url| async move {
         github_json_page(client, jwt_headers, &url, "sync_list_installations").await
@@ -91,7 +92,8 @@ pub(crate) async fn sync_repos(
                 reachable_installations += 1;
                 unavailable |= has_more;
                 let (synced, conflict) =
-                    sync_installation_repos(&state, installation.id, &repos).await?;
+                    sync_installation_repos(&state, installation.id, &repos, sync_started_at)
+                        .await?;
                 total += synced;
                 repository_conflict |= conflict;
             }
@@ -162,6 +164,7 @@ async fn sync_installation_repos(
     state: &AppState,
     inst_id: i64,
     repos: &[serde_json::Value],
+    sync_started_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<(usize, bool), ApiError> {
     let creates: Vec<db::models::RepoCreate> = repos
         .iter()
@@ -180,7 +183,7 @@ async fn sync_installation_repos(
             })
         })
         .collect();
-    let synced = db::repos::upsert_repos(&state.pool, &creates)
+    let synced = db::repos::upsert_repos(&state.pool, &creates, sync_started_at)
         .await?
         .try_into()
         .unwrap_or(usize::MAX);

@@ -10,6 +10,79 @@ pub struct ReviewWithRepo {
     pub repo_full_name: String,
 }
 
+#[derive(Clone, Copy, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TriageState {
+    NeedsAttention,
+    InProgress,
+    Reviewed,
+    Other,
+}
+
+impl TriageState {
+    fn rank(self) -> i32 {
+        match self {
+            Self::NeedsAttention => 1,
+            Self::InProgress => 2,
+            Self::Reviewed => 3,
+            Self::Other => 4,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow, serde::Serialize, utoipa::ToSchema)]
+pub(crate) struct TriageReview {
+    id: i64,
+    repo_full_name: String,
+    pr_number: i64,
+    pr_title: Option<String>,
+    pr_author: Option<String>,
+    status: String,
+    #[schema(value_type = String, format = DateTime)]
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+pub(crate) async fn list_triage(
+    pool: &DbPool,
+    organization_id: &str,
+    repo_id: Option<i64>,
+    state: Option<TriageState>,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<TriageReview>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH latest AS (
+            SELECT DISTINCT ON (r.repo_id, r.pr_number)
+                r.id, r.repo_id, r.pr_number, r.pr_title, r.pr_author, r.status, r.created_at
+            FROM reviews r
+            WHERE r.organization_id = $1::text::uuid
+              AND r.created_at >= NOW() - INTERVAL '30 days'
+              AND ($2::bigint IS NULL OR r.repo_id = $2)
+            ORDER BY r.repo_id, r.pr_number, r.created_at DESC, r.id DESC
+         ), ranked AS (
+            SELECT latest.*, CASE
+                WHEN status IN ('failed', 'error') THEN 1
+                WHEN status IN ('pending', 'running') THEN 2
+                WHEN status = 'passed' THEN 3
+                ELSE 4
+            END AS rank
+            FROM latest
+         )
+         SELECT r.id, p.full_name AS repo_full_name,
+                r.pr_number, r.pr_title, r.pr_author, r.status, r.created_at
+         FROM ranked r JOIN repos p ON p.id = r.repo_id AND p.organization_id = $1::text::uuid
+         WHERE ($3::integer IS NULL OR r.rank = $3)
+         ORDER BY r.rank, r.created_at DESC, r.id DESC LIMIT $4 OFFSET $5",
+    )
+    .bind(organization_id)
+    .bind(repo_id)
+    .bind(state.map(TriageState::rank))
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool.as_pg())
+    .await
+}
+
 pub async fn list_reviews(
     pool: &DbPool,
     organization_id: &str,

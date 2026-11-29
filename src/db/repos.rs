@@ -1,5 +1,7 @@
 use crate::db::models::*;
-use crate::db::{db_execute, db_fetch_all, db_fetch_one, db_fetch_optional, DbPool};
+use crate::db::{
+    db_execute, db_fetch_all, db_fetch_one, db_fetch_optional, DbPool, DEFAULT_ORGANIZATION_ID,
+};
 
 pub async fn list_repos(pool: &DbPool, organization_id: &str) -> Result<Vec<Repo>, sqlx::Error> {
     db_fetch_all!(
@@ -146,11 +148,23 @@ async fn create_repo_with_active(
     )
 }
 
-/// Bulk version of [`create_repo`] for installation syncs.
-/// Falls back to per-row writes only if a batch fails, preserving the old
-/// best-effort behavior for malformed or conflicting GitHub rows.
-pub async fn upsert_repos(pool: &DbPool, repos: &[RepoCreate]) -> Result<u64, sqlx::Error> {
-    upsert_repos_with_active(pool, repos, false).await
+/// Compare repository changes with the start of the GitHub read using the database clock.
+pub(crate) async fn sync_started_at(
+    pool: &DbPool,
+) -> Result<chrono::DateTime<chrono::Utc>, sqlx::Error> {
+    sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(pool.as_pg())
+        .await
+}
+
+/// Bulk upsert from a fresh installation sync. Renames and transfers are
+/// reconciled before conflicting rows are retried individually.
+pub async fn upsert_repos(
+    pool: &DbPool,
+    repos: &[RepoCreate],
+    sync_started_at: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, sqlx::Error> {
+    upsert_repos_batch(pool, repos, Some(sync_started_at)).await
 }
 
 /// Bulk registration for installation webhooks, which activate repos by default.
@@ -158,14 +172,15 @@ pub async fn upsert_repos_from_installation(
     pool: &DbPool,
     repos: &[RepoCreate],
 ) -> Result<u64, sqlx::Error> {
-    upsert_repos_with_active(pool, repos, true).await
+    upsert_repos_batch(pool, repos, None).await
 }
 
-async fn upsert_repos_with_active(
+async fn upsert_repos_batch(
     pool: &DbPool,
     repos: &[RepoCreate],
-    active: bool,
+    sync_started_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<u64, sqlx::Error> {
+    let active = sync_started_at.is_none();
     let mut total = 0u64;
     for chunk in repos.chunks(500) {
         let mut query = sqlx::QueryBuilder::new(
@@ -195,7 +210,22 @@ async fn upsert_repos_with_active(
             Ok(result) => total += result.rows_affected(),
             Err(error) => {
                 tracing::warn!(error = %error, "bulk repo upsert failed; retrying rows");
+                // Only the current GitHub sync response can reconcile a rename.
+                // A delayed webhook may still carry the previous name.
+                let reconcile_since = sync_started_at.filter(
+                    |_| matches!(&error, sqlx::Error::Database(db) if db.is_unique_violation()),
+                );
+                let mut remaining = Vec::new();
                 for repo in chunk {
+                    if let Some(started_at) = reconcile_since {
+                        if reconcile_repo_location(pool, repo, started_at).await? {
+                            total += 1;
+                            continue;
+                        }
+                    }
+                    remaining.push(repo);
+                }
+                for repo in remaining {
                     if create_repo_with_active(pool, repo, active).await.is_ok() {
                         total += 1;
                     }
@@ -204,6 +234,56 @@ async fn upsert_repos_with_active(
         }
     }
     Ok(total)
+}
+
+/// Preserve the local row when GitHub reports a new name for the same ID.
+/// A move between installations also requires a new GitHub owner and both
+/// installations to be owned by the same workspace.
+async fn reconcile_repo_location(
+    pool: &DbPool,
+    repo: &RepoCreate,
+    sync_started_at: chrono::DateTime<chrono::Utc>,
+) -> Result<bool, sqlx::Error> {
+    let Some(github_id) = repo.github_id.filter(|id| *id > 0) else {
+        return Ok(false);
+    };
+    let updated = sqlx::query(
+        "UPDATE repos AS r
+         SET full_name = $1, owner = $2, name = $3, private = $4,
+             installation_id = destination.id, updated_at = clock_timestamp()
+         FROM github_installations AS destination
+         WHERE r.github_id = $5 AND destination.id = $6
+           AND destination.organization_id = r.organization_id
+           AND destination.organization_id = $7::text::uuid AND destination.status = 'active'
+           AND r.full_name <> $1 AND r.updated_at <= $8
+           AND (
+               r.installation_id = destination.id OR (
+                   lower(r.owner) <> lower($2)
+                   AND EXISTS (
+                       SELECT 1 FROM github_installations AS source
+                       WHERE source.id = r.installation_id
+                         AND source.organization_id = r.organization_id
+                   )
+               )
+           )
+           AND NOT EXISTS (SELECT 1 FROM repos WHERE full_name = $1)",
+    )
+    .bind(&repo.full_name)
+    .bind(&repo.owner)
+    .bind(&repo.name)
+    .bind(repo.private)
+    .bind(github_id)
+    .bind(repo.installation_id)
+    .bind(DEFAULT_ORGANIZATION_ID)
+    .bind(sync_started_at)
+    .execute(pool.as_pg())
+    .await;
+    match updated {
+        Ok(result) => Ok(result.rows_affected() != 0),
+        // Another sync may have claimed the target name since the update began.
+        Err(sqlx::Error::Database(error)) if error.is_unique_violation() => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 pub async fn update_repo(
