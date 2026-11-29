@@ -252,6 +252,92 @@ fn parse_fingerprint_markers(body: &str) -> Vec<String> {
         .collect()
 }
 
+/// Marker appended to every issue comment owned by this module so a retry can
+/// find the comment a previous run created even when its persisted id is gone.
+const COMMENT_MARKER_PREFIX: &str = "<!-- codasaurus:comment:";
+const COMMENT_MARKER_SUFFIX: &str = " -->";
+/// Bound issue-comment scans: 10 pages of 100 covers an ordinary high-activity
+/// PR, and a deeper miss is cheaper to leave to a safe reconciling retry.
+const MAX_ISSUE_COMMENT_PAGES: usize = 10;
+
+fn comment_marker(kind: &str) -> String {
+    format!("{COMMENT_MARKER_PREFIX}{kind}{COMMENT_MARKER_SUFFIX}")
+}
+
+fn with_comment_marker(body: &str, kind: &str) -> String {
+    let marker = comment_marker(kind);
+    if body.contains(&marker) {
+        body.to_owned()
+    } else {
+        format!("{body}\n{marker}")
+    }
+}
+
+/// PATCH an issue comment with the shared retry policy. `Ok(false)` means the
+/// id is unusable (404, 403, 5xx after retries); the caller reconciles it.
+async fn patch_issue_comment(
+    client: &reqwest::Client,
+    headers: &reqwest::header::HeaderMap,
+    update_url: &str,
+    body: &str,
+) -> Result<bool> {
+    let resp = retry_async(
+        &RetryConfig::api_default(),
+        "update_comment",
+        &is_reqwest_error_retryable,
+        || async {
+            client
+                .patch(update_url)
+                .headers(headers.clone())
+                .json(&serde_json::json!({"body": body}))
+                .send()
+                .await
+                .map_err(Into::into)
+        },
+    )
+    .await?;
+    Ok(resp.status().is_success())
+}
+
+/// Find the newest comment carrying `marker`. Listing errors propagate so the
+/// job retries instead of posting a possible duplicate.
+async fn find_marked_comment(
+    client: &reqwest::Client,
+    headers: &reqwest::header::HeaderMap,
+    api_base: &str,
+    repo_name: &str,
+    pr_number: i64,
+    marker: &str,
+) -> Result<Option<i64>> {
+    let mut comments = Vec::new();
+    for page in 1..=MAX_ISSUE_COMMENT_PAGES {
+        let url = format!(
+            "{api_base}/repos/{repo_name}/issues/{pr_number}/comments?per_page={PER_PAGE}&page={page}"
+        );
+        let page_comments: Vec<serde_json::Value> = github_get(
+            client,
+            headers,
+            &url,
+            "list_issue_comments",
+            &RetryConfig::api_default(),
+        )
+        .await?;
+        let is_last_page = page_comments.len() < PER_PAGE;
+        comments.extend(page_comments);
+        if is_last_page {
+            break;
+        }
+    }
+    // GitHub lists issue comments oldest first; prefer the newest survivor.
+    Ok(comments.iter().rev().find_map(|c| {
+        if c["body"].as_str().is_some_and(|b| b.contains(marker)) {
+            c["id"].as_i64()
+        } else {
+            None
+        }
+    }))
+}
+
 /// Post or update an issue comment using a named slot for idempotency
 /// (`walkthrough`, `llm_summary`, `describe`, …) so slots never overwrite each other.
 #[allow(clippy::too_many_arguments)]
@@ -264,67 +350,85 @@ pub(crate) async fn post_or_update_comment(
     state: &Option<ReviewState>,
     kind: &str,
 ) -> Result<i64> {
-    let url = format!("https://api.github.com/repos/{repo_name}/issues/{pr_number}/comments");
+    let stored = match state {
+        Some(s) => s.get_comment_id_async(repo_name, pr_number, kind).await,
+        None => Ok(None),
+    };
+    let comment_id = post_or_update_comment_inner(
+        client,
+        auth_header,
+        "https://api.github.com",
+        repo_name,
+        pr_number,
+        body,
+        stored,
+        kind,
+    )
+    .await?;
 
-    let headers = github_api_headers(auth_header)?;
-
-    if let Some(ref s) = state {
-        match s.get_comment_id_async(repo_name, pr_number, kind).await {
-            Ok(Some(comment_id)) => {
-                let update_url = format!(
-                    "https://api.github.com/repos/{repo_name}/issues/comments/{comment_id}"
-                );
-                match retry_async(
-                    &RetryConfig::api_default(),
-                    "update_comment",
-                    &is_reqwest_error_retryable,
-                    || async {
-                        client
-                            .patch(&update_url)
-                            .headers(headers.clone())
-                            .json(&serde_json::json!({"body": body}))
-                            .send()
-                            .await
-                            .map_err(Into::into)
-                    },
-                )
+    if comment_id > 0 {
+        if let Some(s) = state {
+            if let Err(e) = s
+                .set_comment_id_async(repo_name, pr_number, kind, comment_id)
                 .await
-                {
-                    Ok(resp) if resp.status().is_success() => {
-                        tracing::info!(%kind, comment_id, "updated existing PR comment in place");
-                        return Ok(comment_id);
-                    }
-                    Ok(resp) => {
-                        tracing::warn!(
-                            %kind,
-                            comment_id,
-                            status = %resp.status(),
-                            "failed to update comment — posting a new one"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            %kind,
-                            comment_id,
-                            error = %e,
-                            "failed to update comment — posting a new one"
-                        );
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                // Do not treat DB failure as "no slot" silently — log so operators notice
-                // duplicate comments when persistence is down.
-                tracing::warn!(
-                    %kind,
-                    error = %e,
-                    "failed to load comment slot; posting a new comment"
-                );
+            {
+                tracing::warn!(%kind, comment_id, error = %e, "failed to store comment ID");
             }
         }
     }
+    Ok(comment_id)
+}
 
+/// Inner implementation with an injectable API base and a pre-resolved stored
+/// id, so the reconciliation paths can be driven against a local stub.
+#[allow(clippy::too_many_arguments)]
+async fn post_or_update_comment_inner(
+    client: &reqwest::Client,
+    auth_header: &str,
+    api_base: &str,
+    repo_name: &str,
+    pr_number: i64,
+    body: &str,
+    stored: Result<Option<i64>>,
+    kind: &str,
+) -> Result<i64> {
+    let headers = github_api_headers(auth_header)?;
+    let body = with_comment_marker(body, kind);
+
+    if let Ok(Some(comment_id)) = stored {
+        let update_url = format!("{api_base}/repos/{repo_name}/issues/comments/{comment_id}");
+        match patch_issue_comment(client, &headers, &update_url, &body).await {
+            Ok(true) => {
+                tracing::info!(%kind, comment_id, "updated existing PR comment in place");
+                return Ok(comment_id);
+            }
+            Ok(false) => {
+                tracing::warn!(%kind, comment_id, "stored comment id failed; reconciling by marker")
+            }
+            Err(e) => {
+                tracing::warn!(%kind, comment_id, error = %e, "stored comment id failed; reconciling by marker")
+            }
+        }
+    } else if let Err(e) = stored {
+        tracing::warn!(%kind, error = %e, "failed to load comment slot; reconciling by marker");
+    }
+
+    // Reconciliation is the only safe way to create: a listing failure must
+    // surface so the at-least-once job retries instead of adding a duplicate.
+    let marker = comment_marker(kind);
+    let found =
+        find_marked_comment(client, &headers, api_base, repo_name, pr_number, &marker).await?;
+
+    if let Some(comment_id) = found {
+        let update_url = format!("{api_base}/repos/{repo_name}/issues/comments/{comment_id}");
+        if !patch_issue_comment(client, &headers, &update_url, &body).await? {
+            anyhow::bail!("reconciled comment {comment_id} for {kind} could not be updated");
+        }
+        tracing::info!(%kind, comment_id, "updated reconciled PR comment in place");
+        return Ok(comment_id);
+    }
+
+    let url = format!("{api_base}/repos/{repo_name}/issues/{pr_number}/comments");
     let resp: serde_json::Value = retry_async(
         &RetryConfig::api_default(),
         "create_comment",
@@ -344,19 +448,7 @@ pub(crate) async fn post_or_update_comment(
     )
     .await?;
 
-    let comment_id = resp["id"].as_i64().unwrap_or(0);
-    if comment_id > 0 {
-        if let Some(ref s) = state {
-            if let Err(e) = s
-                .set_comment_id_async(repo_name, pr_number, kind, comment_id)
-                .await
-            {
-                tracing::warn!(%kind, comment_id, error = %e, "failed to store comment ID");
-            }
-        }
-    }
-
-    Ok(comment_id)
+    Ok(resp["id"].as_i64().unwrap_or(0))
 }
 
 /// Parse GitHub `Link: <url>; rel="next"` header (SSRF-safe: api.github.com only).
@@ -496,5 +588,162 @@ mod tests {
             parse_fingerprint_markers("<code>fingerprint: abc123</code>"),
             vec!["abc123".to_string()]
         );
+    }
+
+    // Local GitHub stub used by the comment-reconciliation tests. The production
+    // function builds api.github.com URLs; the inner seam takes a base so no
+    // network egress or new test dependency is needed.
+    struct CommentStub {
+        base: String,
+        log: std::sync::Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl CommentStub {
+        async fn start(
+            patch_status: u16,
+            list_status: u16,
+            listed: Vec<serde_json::Value>,
+        ) -> Self {
+            use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
+            let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let logged = std::sync::Arc::clone(&log);
+            let app = Router::new().fallback(move |request: Request| {
+                let logged = std::sync::Arc::clone(&logged);
+                let listed = listed.clone();
+                async move {
+                    let (parts, body) = request.into_parts();
+                    let method = parts.method.to_string();
+                    let path = parts.uri.path().to_string();
+                    let bytes = axum::body::to_bytes(body, 1 << 20)
+                        .await
+                        .unwrap_or_default();
+                    let payload = serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .unwrap_or(serde_json::Value::Null);
+                    logged
+                        .lock()
+                        .unwrap()
+                        .push((method.clone(), path.clone(), payload));
+                    if method == "GET" {
+                        if list_status != 200 {
+                            return StatusCode::from_u16(list_status).unwrap().into_response();
+                        }
+                        return Json(listed).into_response();
+                    }
+                    if method == "PATCH" {
+                        // Only the stale stored id fails; the reconciled id succeeds.
+                        if patch_status != 200 && path.ends_with("/issues/comments/101") {
+                            return StatusCode::from_u16(patch_status).unwrap().into_response();
+                        }
+                        return Json(serde_json::json!({"id": 101})).into_response();
+                    }
+                    if method == "POST" {
+                        return Json(serde_json::json!({"id": 900})).into_response();
+                    }
+                    StatusCode::NOT_FOUND.into_response()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self { base, log, server }
+        }
+
+        fn entries(&self) -> Vec<(String, String, serde_json::Value)> {
+            self.log.lock().unwrap().clone()
+        }
+
+        fn methods(&self) -> Vec<String> {
+            self.entries().into_iter().map(|(m, _, _)| m).collect()
+        }
+    }
+
+    impl Drop for CommentStub {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    const MARKER: &str = "<!-- codasaurus:comment:walkthrough -->";
+
+    fn marked_comment(id: i64) -> serde_json::Value {
+        serde_json::json!({"id": id, "body": format!("older walkthrough\n{MARKER}")})
+    }
+
+    async fn post_to_stub(
+        stub: &CommentStub,
+        body: &str,
+        stored: anyhow::Result<Option<i64>>,
+    ) -> anyhow::Result<i64> {
+        super::post_or_update_comment_inner(
+            &reqwest::Client::new(),
+            "Bearer test",
+            &stub.base,
+            "owner/repo",
+            7,
+            body,
+            stored,
+            "walkthrough",
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn failed_stored_patch_reconciles_to_marked_comment_without_creating() {
+        let stub = CommentStub::start(404, 200, vec![marked_comment(777)]).await;
+        let id = post_to_stub(&stub, "new walkthrough", Ok(Some(101)))
+            .await
+            .unwrap();
+        assert_eq!(id, 777);
+        let entries = stub.entries();
+        assert_eq!(entries.iter().filter(|(m, _, _)| m == "PATCH").count(), 2);
+        assert!(entries
+            .iter()
+            .any(|(m, p, _)| m == "PATCH" && p.ends_with("/issues/comments/777")));
+        assert_eq!(entries.iter().filter(|(m, _, _)| m == "POST").count(), 0);
+    }
+
+    #[tokio::test]
+    async fn missing_stored_id_reconciles_to_marked_comment_without_creating() {
+        let stub = CommentStub::start(200, 200, vec![marked_comment(777)]).await;
+        let id = post_to_stub(&stub, "new walkthrough", Ok(None))
+            .await
+            .unwrap();
+        assert_eq!(id, 777);
+        let entries = stub.entries();
+        assert_eq!(entries.iter().filter(|(m, _, _)| m == "PATCH").count(), 1);
+        assert!(entries
+            .iter()
+            .any(|(m, p, _)| m == "PATCH" && p.ends_with("/issues/comments/777")));
+        assert_eq!(entries.iter().filter(|(m, _, _)| m == "POST").count(), 0);
+    }
+
+    #[tokio::test]
+    async fn no_markered_comment_creates_once_with_marker() {
+        let stub = CommentStub::start(
+            200,
+            200,
+            vec![serde_json::json!({"id": 5, "body": "unrelated human comment"})],
+        )
+        .await;
+        let id = post_to_stub(&stub, "new walkthrough", Ok(None))
+            .await
+            .unwrap();
+        assert_eq!(id, 900);
+        let entries = stub.entries();
+        assert_eq!(entries.iter().filter(|(m, _, _)| m == "POST").count(), 1);
+        let posted = entries.iter().find(|(m, _, _)| m == "POST").unwrap().2["body"]
+            .as_str()
+            .unwrap();
+        assert!(posted.contains(MARKER));
+        assert_eq!(posted.matches(MARKER).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_listing_returns_error_and_never_creates() {
+        let stub = CommentStub::start(404, 403, Vec::new()).await;
+        let result = post_to_stub(&stub, "new walkthrough", Ok(Some(101))).await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(stub.methods().iter().filter(|m| *m == "POST").count(), 0);
     }
 }
