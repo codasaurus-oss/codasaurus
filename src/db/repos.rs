@@ -46,6 +46,20 @@ pub async fn get_repo_by_full_name(
     )
 }
 
+pub(crate) async fn get_organization_repo_by_full_name(
+    pool: &DbPool,
+    organization_id: &str,
+    full_name: &str,
+) -> Result<Option<Repo>, sqlx::Error> {
+    db_fetch_optional!(
+        pool,
+        Repo,
+        "SELECT * FROM repos WHERE organization_id = ?::text::uuid AND full_name = ?",
+        organization_id,
+        full_name
+    )
+}
+
 pub async fn create_repo(pool: &DbPool, repo: &RepoCreate) -> Result<Repo, sqlx::Error> {
     create_repo_with_active(pool, repo, false).await
 }

@@ -76,8 +76,10 @@ Goal: make every product action safely organization-owned before commercial or f
 
 Status: expansion implemented with composite foreign keys for repositories, reviews, and findings.
 Sessions bind to an active organization, and organization membership, invitation and audit rows
-support multiple organizations. Repository and worker writes, learning, indexes, MCP credentials
-and other tenant settings still need their ownership cutover.
+support multiple organizations. Migration 0050 scopes review comments and SHA claims, and workers
+carry the job's organization through repository lookup and installation authorization. Signed
+installation status changes use the recorded owner. Repository discovery and admission, learning,
+indexes, MCP credentials and other tenant settings still need their ownership cutover.
 The [organization migration runbook](../operations/organization-migration.md) records the
 compatibility boundary and the work required before enabling a second tenant.
 
@@ -122,8 +124,9 @@ lookup followed by late tenant check; operator permissions cannot be granted by 
 Status: OIDC account resolution uses verified issuer and subject. Verified email invitations enroll
 accounts only in the invited organizations. Multiple outstanding invitations for one workspace
 are consumed together. The [migration runbook](../operations/organization-migration.md) covers
-legacy account linking. Provider deactivation, federated logout and end-to-end ZITADEL verification
-remain open.
+legacy account linking and signed ZITADEL events. Migration 0049 handles provider deactivation,
+reactivation and removal with a persisted event sequence and session revocation. Federated logout
+and live ZITADEL verification remain open.
 
 Dependencies: M1-01, M1-02
 

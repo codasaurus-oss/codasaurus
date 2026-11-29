@@ -21,6 +21,14 @@ pub async fn get_installation_token(
     config: &BotConfig,
     installation_id: Option<i64>,
 ) -> Result<String> {
+    get_owned_installation_token(config, crate::db::DEFAULT_ORGANIZATION_ID, installation_id).await
+}
+
+pub(super) async fn get_owned_installation_token(
+    config: &BotConfig,
+    organization_id: &str,
+    installation_id: Option<i64>,
+) -> Result<String> {
     let jwt = github_jwt::create_app_jwt(&config.app_id, &config.private_key)?;
 
     let client = GITHUB_CLIENT
@@ -33,7 +41,9 @@ pub async fn get_installation_token(
         .context("Repository has no GitHub App installation")?;
 
     if let Some(pool) = super::bot_db_pool() {
-        if !crate::db::installations::claim_default(pool, inst_id).await? {
+        if crate::db::installations::active_for_organization(pool, organization_id, inst_id).await?
+            != Some(true)
+        {
             anyhow::bail!("GitHub installation is unavailable to this organization");
         }
     }

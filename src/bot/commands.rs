@@ -1145,6 +1145,7 @@ async fn spawn_review(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
         let outcome = review_pr_with_options(
             &token,
             &ctx.cfg.app_id,
+            crate::db::DEFAULT_ORGANIZATION_ID,
             &ctx.repo_full_name,
             &wrapped,
             ReviewOptions {
@@ -1177,12 +1178,24 @@ async fn spawn_review(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
         Err(CommandError::Failed(e)) => {
             tracing::error!(pr = pr_number, error = %e, "comment-triggered review failed");
             let sha = head_sha_holder.lock().await.clone();
-            release_claim_best_effort(&repo_name, pr_number, &sha).await;
+            release_claim_best_effort(
+                crate::db::DEFAULT_ORGANIZATION_ID,
+                &repo_name,
+                pr_number,
+                &sha,
+            )
+            .await;
         }
         Err(CommandError::TimedOut) => {
             tracing::error!(pr = pr_number, "comment-triggered review timed out");
             let sha = head_sha_holder.lock().await.clone();
-            release_claim_best_effort(&repo_name, pr_number, &sha).await;
+            release_claim_best_effort(
+                crate::db::DEFAULT_ORGANIZATION_ID,
+                &repo_name,
+                pr_number,
+                &sha,
+            )
+            .await;
         }
     }
 

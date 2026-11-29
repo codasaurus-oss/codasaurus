@@ -48,6 +48,7 @@ pub(crate) enum ReviewRunOutcome {
 pub(crate) async fn review_pr_with_options(
     token: &str,
     app_id: &str,
+    organization_id: &str,
     repo_name: &str,
     payload: &WebhookPayload,
     options: ReviewOptions,
@@ -74,7 +75,7 @@ pub(crate) async fn review_pr_with_options(
     // Honor dashboard active toggle (single fetch; reused for config overlay below).
     let db_repo = if let Some(pool) = pool {
         Some(
-            crate::db::repos::get_repo_by_full_name(pool, repo_name)
+            crate::db::repos::get_organization_repo_by_full_name(pool, organization_id, repo_name)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("Repository is no longer connected"))?,
         )
@@ -97,7 +98,7 @@ pub(crate) async fn review_pr_with_options(
     let policy_snapshot = effective.snapshot();
     let options = &effective.options;
 
-    let state = pool.map(ReviewState::from_pool);
+    let state = pool.map(|pool| ReviewState::for_organization(pool, organization_id));
 
     // Claim SHA at start to close TOCTOU race between concurrent workers
     let claimed_state = if let Some(ref s) = state {

@@ -873,23 +873,12 @@ async fn handle_installation_created(
 }
 
 async fn handle_installation_status(inst_id: i64, status: db::installations::InstallationStatus) {
-    use db::installations::InstallationStatus;
     let Some(pool) = bot_db_pool() else {
         tracing::warn!("Cannot record installation lifecycle event without a database");
         return;
     };
-    match db::installations::record_default_status(pool, inst_id, status).await {
-        Ok(true) => {
-            let event = match status {
-                InstallationStatus::Active => "installation.unsuspended",
-                InstallationStatus::Suspended => "installation.suspended",
-                InstallationStatus::Removed => "installation.deleted",
-            };
-            crate::db::audit::log_event(pool, event, None, Some("installation"), Some(inst_id))
-                .await;
-        }
-        Ok(false) => {}
-        Err(e) => tracing::error!(error = %e, "failed to record installation lifecycle event"),
+    if let Err(error) = db::installations::record_status(pool, inst_id, status).await {
+        tracing::error!(%error, "failed to record installation lifecycle event");
     }
 }
 

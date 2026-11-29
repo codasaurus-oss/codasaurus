@@ -14,6 +14,7 @@ pub struct ReviewJob {
     pub id: i64,
     pub repo: String,
     pub repository_id: Option<i64>,
+    pub organization_id: String,
     pub pr_number: i64,
     pub head_sha: String,
     pub installation_id: Option<i64>,
@@ -237,6 +238,7 @@ pub async fn claim_batch(pool: &DbPool, stale_secs: i64, limit: i64) -> Result<V
             i32,
             Option<String>,
             bool,
+            String,
         ),
     >(
         "WITH picked AS (
@@ -266,7 +268,7 @@ pub async fn claim_batch(pool: &DbPool, stale_secs: i64, limit: i64) -> Result<V
          FROM picked
          WHERE review_jobs.id = picked.id
          RETURNING review_jobs.id, repo, repository_id, pr_number, head_sha, installation_id, action,
-                   attempts, priority, max_attempts, lease_id::text, picked.reclaimed",
+                   attempts, priority, max_attempts, lease_id::text, picked.reclaimed, review_jobs.organization_id::text",
     )
     .bind(lease_id.to_string())
     .bind(stale_secs)
@@ -291,6 +293,7 @@ pub async fn claim_batch(pool: &DbPool, stale_secs: i64, limit: i64) -> Result<V
                 max_attempts,
                 lease,
                 reclaimed,
+                organization_id,
             )| {
                 let Some(lease_id) = lease else {
                     crate::metrics::record_queue_dead();
@@ -303,6 +306,7 @@ pub async fn claim_batch(pool: &DbPool, stale_secs: i64, limit: i64) -> Result<V
                     id,
                     repo,
                     repository_id,
+                    organization_id,
                     pr_number,
                     head_sha,
                     installation_id,
@@ -331,6 +335,7 @@ pub(crate) struct ConnectedRepository {
 
 pub(crate) async fn connected_repository(
     pool: &DbPool,
+    organization_id: &str,
     repository_id: i64,
 ) -> Result<Option<ConnectedRepository>, sqlx::Error> {
     sqlx::query_as(
@@ -340,7 +345,7 @@ pub(crate) async fn connected_repository(
          WHERE r.organization_id = $1::text::uuid AND r.id = $2
            AND r.active AND r.github_id > 0 AND i.status = 'active'",
     )
-    .bind(crate::db::DEFAULT_ORGANIZATION_ID)
+    .bind(organization_id)
     .bind(repository_id)
     .fetch_optional(pool.as_pg())
     .await
@@ -595,7 +600,7 @@ mod admission_tests {
             .await
             .unwrap();
 
-        let target = connected_repository(&pool, original.id)
+        let target = connected_repository(&pool, org, original.id)
             .await
             .unwrap()
             .unwrap();

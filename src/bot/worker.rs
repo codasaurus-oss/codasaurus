@@ -5,7 +5,6 @@ use std::time::Duration;
 use tokio::time::timeout;
 use tracing::Instrument;
 
-use super::auth::get_installation_token;
 use super::queue;
 use super::review::{fetch_pull_request, review_pr_with_options, ReviewOptions, ReviewRunOutcome};
 use super::{
@@ -192,7 +191,7 @@ async fn process_claimed_job(pool: crate::db::DbPool, job: queue::ReviewJob, tim
         return;
     }
     let connected = if let Some(repository_id) = job.repository_id {
-        match queue::connected_repository(&pool, repository_id).await {
+        match queue::connected_repository(&pool, &job.organization_id, repository_id).await {
             Ok(Some(repository)) => Some(repository),
             Ok(None) => {
                 if let Some(task) = heartbeat {
@@ -233,6 +232,7 @@ async fn process_claimed_job(pool: crate::db::DbPool, job: queue::ReviewJob, tim
     process_queued_review(
         &cfg,
         job.id,
+        &job.organization_id,
         repo,
         job.pr_number,
         &job.head_sha,
@@ -251,6 +251,7 @@ async fn process_claimed_job(pool: crate::db::DbPool, job: queue::ReviewJob, tim
 async fn process_queued_review(
     cfg: &BotConfig,
     job_id: i64,
+    organization_id: &str,
     repo: &str,
     pr_number: i64,
     head_sha: &str,
@@ -288,13 +289,13 @@ async fn process_queued_review(
                     i64,
                     "SELECT installation_id FROM repos
                      WHERE organization_id = ?::text::uuid AND full_name = ? AND installation_id > 0",
-                    crate::db::DEFAULT_ORGANIZATION_ID,
+                    organization_id,
                     repo
                 )?,
                 None => None,
             },
         };
-        let token = get_installation_token(cfg, inst_id).await?;
+        let token = super::auth::get_owned_installation_token(cfg, organization_id, inst_id).await?;
         let pr_data = fetch_pull_request(&token, repo, pr_number).await?;
         if expected_repository_id.is_some_and(|id| pr_data["base"]["repo"]["id"].as_i64() != Some(id)) {
             anyhow::bail!("GitHub returned a different repository for the queued review");
@@ -303,7 +304,7 @@ async fn process_queued_review(
             return Ok(ReviewRunOutcome::Superseded);
         }
         let wrapped = WebhookPayload::for_pull_request(Some(pr_data));
-        review_pr_with_options(&token, &cfg.app_id, repo, &wrapped, opts).await
+        review_pr_with_options(&token, &cfg.app_id, organization_id, repo, &wrapped, opts).await
     })
     .await;
 
@@ -342,7 +343,7 @@ async fn process_queued_review(
         Ok(Err(e)) => {
             crate::metrics::record_review_failed();
             tracing::error!(job_id, error = %e, "queued review failed");
-            release_claim_best_effort(repo, pr_number, head_sha).await;
+            release_claim_best_effort(organization_id, repo, pr_number, head_sha).await;
             if let Some(pool) = pool {
                 match queue::mark_failed(
                     pool,
@@ -367,7 +368,7 @@ async fn process_queued_review(
         Err(_) => {
             crate::metrics::record_review_timeout();
             tracing::error!(job_id, "queued review timed out");
-            release_claim_best_effort(repo, pr_number, head_sha).await;
+            release_claim_best_effort(organization_id, repo, pr_number, head_sha).await;
             if let Some(pool) = pool {
                 match queue::mark_failed(pool, job_id, lease_id, "timeout", attempts, max_attempts)
                     .await
@@ -398,14 +399,19 @@ fn is_queued_head_current(pr: &serde_json::Value, queued_sha: &str) -> anyhow::R
     Ok(super::review::github::pull_request_head(pr)?.eq_ignore_ascii_case(queued_sha))
 }
 
-pub(crate) async fn release_claim_best_effort(repo: &str, pr_number: i64, head_sha: &str) {
+pub(crate) async fn release_claim_best_effort(
+    organization_id: &str,
+    repo: &str,
+    pr_number: i64,
+    head_sha: &str,
+) {
     if head_sha.is_empty() {
         return;
     }
     let Some(pool) = bot_db_pool() else {
         return;
     };
-    let state = crate::state::ReviewState::from_pool(pool);
+    let state = crate::state::ReviewState::for_organization(pool, organization_id);
     if let Err(e) = state.release_sha_claim(repo, pr_number, head_sha).await {
         tracing::warn!(error = %e, "failed to release SHA claim");
     }

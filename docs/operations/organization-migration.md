@@ -94,6 +94,22 @@ owners must invite the address the provider verifies. The user signs in through 
 using that address. An already linked account can gain an additional membership this way.
 An unlinked identity with the same email as an existing account requires a verified account link.
 
+Migration 0049 records provider deactivation, reactivation and removal by verified issuer and
+subject. Configure a ZITADEL Actions v2 JSON event target at
+`https://<codasaurus-host>/api/auth/zitadel/events`. Store its signing key in
+`CODASAURUS_ZITADEL_EVENT_KEY` and register the target for `user.deactivated`,
+`user.reactivated` and `user.removed` in the same ZITADEL instance as the configured OIDC
+issuer. A deactivation or removal revokes the affected provider sessions and blocks further
+sign-in. Session rows that lack provider attribution are revoked for the linked account too.
+Reactivation requires signing in again. Delivery uses the event sequence to handle
+duplicates and delayed events. The event endpoint accepts signatures within five minutes.
+[ZITADEL Actions event setup](https://zitadel.com/docs/guides/integrate/actions/testing-event)
+
+Migration 0050 keys review comment IDs and SHA claims by organization. Queued workers carry
+the job's organization through repository lookup, installation authorization and claim release.
+GitHub installation status changes are applied and audited under the recorded installation owner.
+Repository discovery and review admission still use the instance workspace during the ownership cutover.
+
 ## Deploy and verify
 
 Take a database snapshot before deploying. SQLx applies the migration in one transaction. The
