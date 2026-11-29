@@ -240,3 +240,44 @@ Keep existing `dashboard` job and existing mocked e2e as-is.
 - Mocked tests are not replaced; real-backend E2E is additive.
 - No fake session is proposed as a substitute for the real auth path. DB seeding is allowed for prerequisites; journeys that claim to test auth use login/invite/setup flows.
 - Every claim above cites file:line evidence.
+
+## Final gate
+
+Date: 2026-11-30. Branch: `hardening/2026-11-29`. Base: `9703a30344130bb69c463b4ccbbf7f6bee069526`; dependency fix: `d0a6b616b02a9398a1a4f832d79ff0e0f5ba8840`.
+
+This gate verifies the release blocker `RUSTSEC-2026-0620` (Scalar Multiplication Arithmetic Bug in the AVX-512 backend of `curve25519-dalek` 5.0.0). The fix is a lockfile-only bump to patched `curve25519-dalek` 5.1.0: `ed25519-dalek` 3.0.0 already accepts 5.1.x, so no `Cargo.toml` or source change was needed. No RUSTSEC ignore was added and `.github/workflows/ci.yml` was not touched. The resolver also retargeted `tempfile` 3.27.0's `getrandom` dependency edge from 0.4.3 to 0.3.4; no crate version other than `curve25519-dalek` changed, and all three `getrandom` versions remain in the lockfile.
+
+Environment: fresh disposable database `codasaurus_finalgate_rustsec0620` on `127.0.0.1:55432` (password from ignored `.env`, not recorded here), `REDIS_URL=redis://127.0.0.1:6379`. Node v26.13.1, npm 11.20.0, cargo 1.90.0, cargo-audit 0.23.0.
+
+| Command | Exit code | Key output | Result |
+| --- | ---: | --- | --- |
+| `cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0387` | 0 | 1589 advisories loaded, 410 crate dependencies scanned; only `warning: 1 allowed warning found` — chrono 0.4.45 unmaintained (RUSTSEC-2026-0543). RUSTSEC-2026-0620 absent. | PASS |
+| `cargo fmt --check` | 0 | No output. | PASS |
+| `cargo check --all-targets --locked` | 0 | `Finished dev profile ... in 27.65s`, compiling `curve25519-dalek v5.1.0`. | PASS |
+| `cargo clippy --locked --all-targets -- -D warnings` | 0 | `Finished dev profile ... in 41.23s`, no warnings. | PASS |
+| `cargo test --locked` | 0 | 12 `test result:` lines, 554 tests passed, 0 failed (all lines below). | PASS |
+| `cargo build --release --locked` | 0 | `Finished release profile [optimized] ... in 4m 51s`. | PASS |
+| `npm test` (in `codasaurus-frontend`) | 0 | Vitest v5.1.1: `Test Files 15 passed (15)`, `Tests 155 passed (155)`. | PASS |
+| `npm run build` (in `codasaurus-frontend`) | 0 | `built in 787ms`. | PASS |
+| `cargo-deny check licenses bans sources` | 127 | `zsh:1: command not found: cargo-deny`; `command -v cargo-deny` empty. CI installs it via `taiki-e/install-action`; it is not installed on this host. | BLOCKED |
+
+Full `cargo test --locked` results:
+
+```
+test result: ok. 445 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.06s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.15s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 50.85s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.72s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.24s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.84s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+Crypto verification: the JWT signing path exercised by the crypto dependency is `github_jwt::tests::creates_a_signed_jwt_with_a_valid_key` (`src/github_jwt.rs:71-83`), which generates an RSA key at test time, calls `create_app_jwt`, and asserts a three-part JWT. It ran in the full suite as `test github_jwt::tests::creates_a_signed_jwt_with_a_valid_key ... ok`. Negative cases `rejects_invalid_pem` and `rejects_placeholder_pem` also ran green in the same lib target.
+
+Only gate not executable here is `cargo-deny`: the binary is absent, so licenses/bans/sources policy was not checked locally. This is a tooling gap, not a policy violation; CI installs `cargo-deny` in its own job.
