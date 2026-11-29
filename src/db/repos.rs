@@ -84,6 +84,37 @@ pub async fn create_repo(pool: &DbPool, repo: &RepoCreate) -> Result<Repo, sqlx:
     create_repo_with_active(pool, repo, false).await
 }
 
+/// Discover a paused repository from a signed PR delivery. Only an already
+/// active installation in the selected workspace can introduce a repository.
+/// Installation sync owns updates to existing connections.
+pub(crate) async fn discover_from_pull_request(
+    pool: &DbPool,
+    organization_id: &str,
+    repo: &RepoCreate,
+) -> Result<bool, sqlx::Error> {
+    let inserted = sqlx::query(
+        "INSERT INTO repos (
+            organization_id, github_id, full_name, owner, name, default_branch, installation_id, private
+         )
+         SELECT organization_id, $2, $3, $4, $5, $6, id, $7
+         FROM github_installations
+         WHERE organization_id = $1::text::uuid AND id = $8 AND status = 'active'
+         FOR SHARE
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(organization_id)
+    .bind(repo.github_id)
+    .bind(&repo.full_name)
+    .bind(&repo.owner)
+    .bind(&repo.name)
+    .bind(&repo.default_branch)
+    .bind(repo.private)
+    .bind(repo.installation_id)
+    .execute(pool.as_pg())
+    .await?;
+    Ok(inserted.rows_affected() != 0)
+}
+
 async fn create_repo_with_active(
     pool: &DbPool,
     repo: &RepoCreate,

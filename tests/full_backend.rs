@@ -2813,6 +2813,71 @@ async fn webhook_acknowledges_review_only_after_atomic_enqueue() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn signed_pull_request_discovers_only_repositories_from_owned_installations() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = test_pool().await;
+    let slug = unique("provider-ownership");
+    let installation_id = || (uuid::Uuid::new_v4().as_u128() & i64::MAX as u128) as i64;
+    let foreign = installation_id();
+    let owned = installation_id();
+    sqlx::query(
+        "WITH workspace AS (
+            INSERT INTO organizations (slug, name) VALUES ($1, $1) RETURNING id
+         )
+         INSERT INTO github_installations (id, organization_id)
+         SELECT $2, id FROM workspace",
+    )
+    .bind(slug)
+    .bind(foreign)
+    .execute(pool.as_pg())
+    .await
+    .unwrap();
+    assert!(db::installations::claim_default(&pool, owned)
+        .await
+        .unwrap());
+    let app = app(pool.clone()).await;
+    let name = format!("acme/{}", unique("discovered"));
+    let github_id = (uuid::Uuid::new_v4().as_u128() & i64::MAX as u128) as i64;
+    let request = |installation| {
+        let body = serde_json::json!({
+            "action": "opened",
+            "repository": {"id": github_id, "full_name": name, "private": true},
+            "installation": {"id": installation},
+            "pull_request": {"number": 1, "head": {"sha": "first"}},
+        })
+        .to_string();
+        webhook_request(&body, "pull_request", &sign(&body))
+    };
+
+    let declined = call(&app, request(foreign)).await;
+    assert_eq!(declined.status, StatusCode::OK, "{}", declined.body);
+    assert!(
+        declined.body.contains("connection_unavailable"),
+        "{}",
+        declined.body
+    );
+    assert!(db::repos::get_repo_by_full_name(&pool, &name)
+        .await
+        .unwrap()
+        .is_none());
+
+    let discovered = call(&app, request(owned)).await;
+    assert_eq!(discovered.status, StatusCode::OK, "{}", discovered.body);
+    assert!(
+        discovered.body.contains("repository_paused"),
+        "{}",
+        discovered.body
+    );
+    let repo = db::repos::get_repo_by_full_name(&pool, &name)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!repo.active);
+    assert!(repo.private);
+    assert_eq!(repo.installation_id, owned);
+}
+
 #[test]
 fn cli_smoke_version_and_health() {
     let binary = env!("CARGO_BIN_EXE_codasaurus");

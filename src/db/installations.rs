@@ -61,7 +61,7 @@ pub(crate) async fn active_for_organization(
 }
 
 /// Stop reviewing repositories that GitHub detached from an owned installation.
-pub async fn deactivate_default_repositories(
+pub async fn deactivate_detached_repositories(
     pool: &DbPool,
     installation_id: i64,
     repo_ids: &[i64],
@@ -69,12 +69,11 @@ pub async fn deactivate_default_repositories(
     let result = sqlx::query(
         "UPDATE repos AS r SET active = FALSE, updated_at = NOW()
          FROM github_installations AS i
-         WHERE i.id = $1 AND i.organization_id = $2::text::uuid
+         WHERE i.id = $1
            AND r.installation_id = i.id AND r.organization_id = i.organization_id
-           AND r.active AND r.github_id = ANY($3)",
+           AND r.active AND r.github_id = ANY($2)",
     )
     .bind(installation_id)
-    .bind(DEFAULT_ORGANIZATION_ID)
     .bind(repo_ids)
     .execute(pool.as_pg())
     .await?;

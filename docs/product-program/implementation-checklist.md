@@ -69,7 +69,8 @@ The completion count measures closed packages. Packages differ in scope and effo
 - **M1 workspace isolation** · Fresh PostgreSQL through 0048 and the populated-schema upgrade passed. A real Chromium journey verified bootstrap, sign-in, workspace creation and switching, and secondary workspace access boundaries. The OIDC enrollment regression exercised a verified identity fixture.
 - **M1 provider and worker isolation** · Fresh PostgreSQL through 0051 and the populated-schema upgrade passed. Signed ZITADEL fixtures verified issuer isolation, session revocation, and event ordering. OIDC logout fixtures verified token signature, issuer, audience and delayed callback rejection. Two-organization fixtures verified review state isolation and installation audit ownership.
 - **M1 learning isolation** · A fresh PostgreSQL install and a populated version 32 upgrade passed through 0052. The HTTP suite confirmed that workspaces can share a rule ID or dismissal fingerprint while keeping approval and dismissal state independent.
-- **Backend and frontend** · 513 Rust tests, strict Clippy, the locked release build, 151 frontend tests, the SPA build, and eight browser journeys with mocked APIs passed.
+- **M1 repository discovery** · The signed webhook regression confirmed that an active installation can discover a paused repository for its workspace. A detach delivery leaves a mismatched legacy repository untouched.
+- **Backend and frontend** · 514 Rust tests, strict Clippy, 151 frontend tests, the SPA build, and eight browser journeys with mocked APIs passed.
 - **Deployment** · The earlier Compose image served the dashboard and a ready backend. Live GitHub and ZITADEL acceptance remains pending.
 
 Pricing, payments and billing are deferred. Post-GA expansion is tracked separately in the [execution plan](execution-plan.md#post-ga-expansion-p3).

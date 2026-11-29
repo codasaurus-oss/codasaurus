@@ -52,7 +52,9 @@ it under the organization that owns the repositories.
 Migration 0040 records whether each installation is active, suspended, or removed. A suspended app
 cannot be used to mint new review tokens. Removing an installation disables its connected
 repositories and makes that installation ID terminal locally. Reinstall the app to connect again.
-Repository-level detach events disable only the affected repositories.
+Repository-level detach events disable only repositories under the recorded installation owner.
+PR deliveries can discover a paused repository through an already active installation.
+Discovering a repository through a PR leaves existing connections intact.
 Sync preserves the original repository ID when a different GitHub repository reuses its name.
 Resync legacy entries that lack a GitHub repository ID before starting reviews.
 

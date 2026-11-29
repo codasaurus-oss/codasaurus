@@ -803,7 +803,7 @@ pub(crate) async fn handle_webhook(
                     .filter_map(|repo| repo["id"].as_i64())
                     .collect();
                 if let Err(error) =
-                    db::installations::deactivate_default_repositories(pool, inst.id, &ids).await
+                    db::installations::deactivate_detached_repositories(pool, inst.id, &ids).await
                 {
                     tracing::warn!(%error, "failed to deactivate removed repositories");
                 }
@@ -983,23 +983,27 @@ async fn ingest_review_delivery(
                 full_name
             )?;
             let Some((active, stored_installation, stored_github_id)) = existing else {
-                // Preserve opt-in: discovery alone never enables reviews.
-                db::repos::create_repo(
+                let Some(installation_id) = installation else {
+                    return Ok::<_, anyhow::Error>(
+                        serde_json::json!({"status": "ok", "skipped": "installation_unavailable"}),
+                    );
+                };
+                let discovered = db::repos::discover_from_pull_request(
                     pool,
+                    db::DEFAULT_ORGANIZATION_ID,
                     &RepoCreate {
                         github_id: Some(github_id),
                         full_name: full_name.into(),
                         owner: owner.into(),
                         name: name.into(),
                         default_branch: repo["default_branch"].as_str().map(String::from),
-                        installation_id: installation.unwrap_or(0),
+                        installation_id,
                         private: repo["private"].as_bool().unwrap_or(false),
                     },
                 )
                 .await?;
-                return Ok::<_, anyhow::Error>(
-                    serde_json::json!({"status": "ok", "skipped": "repository_paused"}),
-                );
+                let reason = if discovered { "repository_paused" } else { "connection_unavailable" };
+                return Ok(serde_json::json!({"status": "ok", "skipped": reason}));
             };
             if stored_github_id != Some(github_id) {
                 return Ok(serde_json::json!({"status": "ok", "skipped": "repository_identity_unverified"}));

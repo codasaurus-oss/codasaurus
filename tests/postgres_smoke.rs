@@ -584,13 +584,13 @@ async fn bulk_installation_upsert_activates_new_repos() {
         .expect("repo");
     assert!(repo.active);
     assert_eq!(
-        db::installations::deactivate_default_repositories(&pool, installation_id, &[])
+        db::installations::deactivate_detached_repositories(&pool, installation_id, &[])
             .await
             .unwrap(),
         0
     );
     assert_eq!(
-        db::installations::deactivate_default_repositories(
+        db::installations::deactivate_detached_repositories(
             &pool,
             installation_id,
             &[repo.github_id.unwrap()],
@@ -641,12 +641,36 @@ async fn installation_claim_cannot_replace_the_existing_organization() {
             .await
             .unwrap();
     assert_eq!(owner, other);
+    // A legacy row can reference an installation owned by a different
+    // workspace. A signed detach must still leave that row alone.
+    let github_id = (uuid::Uuid::new_v4().as_u128() & i64::MAX as u128) as i64;
+    let name = format!("mismatched-{github_id}");
+    let repo_id: i64 = sqlx::query_scalar(
+        "INSERT INTO repos (github_id, full_name, owner, name, installation_id, active)
+         VALUES ($1, 'acme/' || $2, 'acme', $2, $3, TRUE) RETURNING id",
+    )
+    .bind(github_id)
+    .bind(name)
+    .bind(installation_id)
+    .fetch_one(pool.as_pg())
+    .await
+    .unwrap();
     assert_eq!(
-        db::installations::deactivate_default_repositories(&pool, installation_id, &[1])
+        db::installations::deactivate_detached_repositories(&pool, installation_id, &[github_id])
             .await
             .unwrap(),
         0
     );
+    assert!(
+        db::repos::get_repo(&pool, repo_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .active
+    );
+    db::repos::delete_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo_id)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
