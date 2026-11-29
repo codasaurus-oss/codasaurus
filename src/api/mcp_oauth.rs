@@ -130,10 +130,17 @@ pub struct CallbackQuery {
 async fn callback(
     State(state): State<AppState>,
     Query(query): Query<CallbackQuery>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let pending = db::mcp_oauth::consume_state(&state.pool, &query.state)
         .await?
         .ok_or_else(|| ApiError::bad_request("Invalid or expired OAuth state"))?;
+    let current_owner = owner_id(&state, &headers).await?;
+    if current_owner != pending.owner_id {
+        return Err(ApiError::forbidden(
+            "OAuth state belongs to a different user",
+        ));
+    }
     let server = crate::mcp::list_servers(&state.pool)
         .await
         .into_iter()

@@ -3189,3 +3189,35 @@ async fn full_user_journey_bootstrap_auth_config_sync_review_teardown() {
         .await
         .expect("teardown configuration");
 }
+
+#[tokio::test]
+async fn mcp_oauth_callback_rejects_another_users_pending_state() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = test_pool().await;
+    let app = app(pool.clone()).await;
+
+    let (_owner_email, _owner_token, owner_id) = seed_user(&pool, "owner").await;
+    let (_other_email, other_token, _) = seed_user(&pool, "owner").await;
+    let state_value = unique("oauth-state");
+    let server_id = unique("mcp-server");
+    db::mcp_oauth::save_state(&pool, &state_value, owner_id, &server_id, "verifier")
+        .await
+        .unwrap();
+
+    let uri = format!("/api/mcp/oauth/callback?code=c&state={state_value}");
+    let resp = call(&app, req("GET", &uri, Some(&other_token), None)).await;
+    assert_eq!(resp.status, StatusCode::FORBIDDEN, "{}", resp.body);
+    assert!(
+        resp.body
+            .contains("OAuth state belongs to a different user"),
+        "{}",
+        resp.body
+    );
+    assert!(
+        db::mcp_oauth::get_token(&pool, &server_id, owner_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "no token may be written for the initiator"
+    );
+}
