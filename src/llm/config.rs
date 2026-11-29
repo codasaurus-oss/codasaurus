@@ -108,10 +108,27 @@ fn llm_disabled(provider: Option<&str>) -> bool {
     provider.is_some_and(|p| p.eq_ignore_ascii_case("disabled"))
 }
 
-enum LlmBlock {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LlmBlock {
     Offline,
     Disabled,
 }
+
+impl std::fmt::Display for LlmBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Offline => {
+                write!(
+                    f,
+                    "offline / air-gap mode is on; LLM connections are disabled"
+                )
+            }
+            Self::Disabled => write!(f, "LLM provider is disabled"),
+        }
+    }
+}
+
+impl std::error::Error for LlmBlock {}
 
 /// Fail-closed reason for skipping LLM config. Reads the dashboard config once
 /// instead of three sequential `get_config` calls; the read is cached, so the

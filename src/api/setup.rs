@@ -938,9 +938,21 @@ pub(crate) async fn setup_llm(
         None
     };
 
+    let offline_probe_blocked = test_passed == Some(false)
+        && provider != "disabled"
+        && crate::bot::offline::offline_mode_from_env_and_db(None);
+    let message = if offline_probe_blocked {
+        Some(
+            "LLM configuration saved, but offline / air-gap mode is on; the gateway probe was not run."
+                .into(),
+        )
+    } else {
+        llm_saved_message(test_passed)
+    };
+
     Ok(Json(SetupResponse {
         status: "ok".into(),
-        message: llm_saved_message(test_passed),
+        message,
         test_passed,
     }))
 }
@@ -963,6 +975,9 @@ fn llm_saved_message(test_passed: Option<bool>) -> Option<String> {
 async fn test_llm_connection(provider: &str) -> Result<Option<bool>, ApiError> {
     if provider == "disabled" {
         return Ok(Some(true));
+    }
+    if crate::bot::offline::offline_mode_from_env_and_db(None) {
+        return Ok(Some(false));
     }
     let Some(config) = crate::llm::LlmConfig::from_env() else {
         return Ok(Some(false));
