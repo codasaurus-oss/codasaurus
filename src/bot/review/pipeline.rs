@@ -1409,7 +1409,10 @@ async fn post_pr_review(
     pr_number: i64,
     body: &serde_json::Value,
 ) -> Result<()> {
-    let url = format!("https://api.github.com/repos/{repo_name}/pulls/{pr_number}/reviews");
+    let url = format!(
+        "{}/repos/{repo_name}/pulls/{pr_number}/reviews",
+        super::github::github_api_base(),
+    );
     client
         .post(&url)
         .header("Authorization", auth_header)

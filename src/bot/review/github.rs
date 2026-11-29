@@ -10,6 +10,29 @@ const PER_PAGE: usize = crate::util::github::PR_FILES_PER_PAGE;
 /// GitHub exposes at most 3,000 PR files (30 pages of 100).
 const MAX_PR_FILE_PAGES: usize = crate::util::github::MAX_PR_FILE_PAGES;
 
+/// Test-only base override for the review-publish path. It does not exist in
+/// production builds: a user-settable GitHub base URL is an SSRF foot-gun.
+#[cfg(test)]
+static GITHUB_API_BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn set_github_api_base_for_tests(base: &str) {
+    GITHUB_API_BASE
+        .set(base.to_owned())
+        .expect("GitHub API base test override may only be set once");
+}
+
+/// Base URL used by review publication and its idempotency listing only.
+pub(crate) fn github_api_base() -> &'static str {
+    #[cfg(test)]
+    {
+        if let Some(base) = GITHUB_API_BASE.get() {
+            return base.as_str();
+        }
+    }
+    "https://api.github.com"
+}
+
 /// Build a production-configured GitHub API client with timeouts and pooling.
 pub(crate) static GITHUB_CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
     match reqwest::Client::builder()
@@ -522,7 +545,8 @@ pub(crate) async fn review_exists(
     let headers = github_api_headers(auth_header)?;
     for page in 1..=MAX_REVIEW_PAGES {
         let url = format!(
-            "https://api.github.com/repos/{repo_name}/pulls/{pr_number}/reviews?per_page=100&page={page}"
+            "{}/repos/{repo_name}/pulls/{pr_number}/reviews?per_page=100&page={page}",
+            github_api_base(),
         );
         let reviews: Vec<serde_json::Value> = github_get(
             client,
