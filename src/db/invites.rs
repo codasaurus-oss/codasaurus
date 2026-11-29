@@ -12,6 +12,8 @@ use crate::db::{db_execute, db_fetch_all, db_fetch_one, db_fetch_optional, DbPoo
 #[derive(Serialize, Deserialize, Debug, Clone, FromRow)]
 pub struct Invite {
     pub id: i64,
+    #[serde(skip)]
+    pub organization_scope: String,
     pub token_hash: String,
     pub email: Option<String>,
     pub role: String,
@@ -43,6 +45,27 @@ pub async fn create_invite(
     days_valid: i64,
     capabilities: &str,
 ) -> Result<(Invite, String), sqlx::Error> {
+    create_for_organization(
+        pool,
+        super::DEFAULT_ORGANIZATION_ID,
+        email,
+        role,
+        created_by,
+        days_valid,
+        capabilities,
+    )
+    .await
+}
+
+pub(crate) async fn create_for_organization(
+    pool: &DbPool,
+    organization_id: &str,
+    email: Option<&str>,
+    role: &str,
+    created_by: &str,
+    days_valid: i64,
+    capabilities: &str,
+) -> Result<(Invite, String), sqlx::Error> {
     let raw = generate_raw_token();
     let token_hash = hash_token(&raw);
     let days = days_valid.clamp(1, 30);
@@ -50,26 +73,31 @@ pub async fn create_invite(
     let invite = db_fetch_one!(
         pool,
         Invite,
-        "INSERT INTO invites (token_hash, email, role, created_by, expires_at, capabilities)
-         VALUES (?, ?, ?, ?, ?, ?)
-         RETURNING *",
+        "INSERT INTO invites (token_hash, email, role, created_by, expires_at, capabilities, organization_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?::text::uuid)
+         RETURNING *, organization_id::text AS organization_scope",
         &token_hash,
         email,
         role,
         created_by,
         expires_at,
-        capabilities
+        capabilities,
+        organization_id
     )?;
     Ok((invite, raw))
 }
 
-pub async fn list_pending(pool: &DbPool) -> Result<Vec<Invite>, sqlx::Error> {
+pub async fn list_pending(
+    pool: &DbPool,
+    organization_id: &str,
+) -> Result<Vec<Invite>, sqlx::Error> {
     db_fetch_all!(
         pool,
         Invite,
-        "SELECT * FROM invites
-         WHERE accepted_at IS NULL AND expires_at > NOW()
-         ORDER BY created_at DESC"
+        "SELECT *, organization_id::text AS organization_scope FROM invites
+         WHERE organization_id = ?::text::uuid AND accepted_at IS NULL AND expires_at > NOW()
+         ORDER BY created_at DESC",
+        organization_id
     )
 }
 
@@ -81,16 +109,17 @@ pub async fn get_pending_by_token(
     db_fetch_optional!(
         pool,
         Invite,
-        "SELECT * FROM invites
+        "SELECT *, organization_id::text AS organization_scope FROM invites
          WHERE token_hash = ? AND accepted_at IS NULL AND expires_at > NOW()",
         &token_hash
     )
 }
 
-pub async fn revoke(pool: &DbPool, id: i64) -> Result<bool, sqlx::Error> {
+pub async fn revoke(pool: &DbPool, organization_id: &str, id: i64) -> Result<bool, sqlx::Error> {
     let n = db_execute!(
         pool,
-        "DELETE FROM invites WHERE id = ? AND accepted_at IS NULL",
+        "DELETE FROM invites WHERE organization_id = ?::text::uuid AND id = ? AND accepted_at IS NULL",
+        organization_id,
         id
     )?;
     Ok(n > 0)
@@ -102,16 +131,22 @@ pub async fn accept_local(
     invite: &Invite,
     email: &str,
     password: &str,
+    existing: Option<&User>,
 ) -> Result<User, sqlx::Error> {
-    let password_hash = crate::db::users::hash_password(password)?;
+    let new_password_hash = existing
+        .is_none()
+        .then(|| crate::db::users::hash_password(password))
+        .transpose()?;
     let mut tx = pool.as_pg().begin().await?;
 
     let claimed: Option<Invite> = sqlx::query_as(
         "UPDATE invites SET accepted_at = NOW()
          WHERE id = $1 AND accepted_at IS NULL AND expires_at > NOW()
-         RETURNING *",
+           AND organization_id = $2::text::uuid
+         RETURNING *, organization_id::text AS organization_scope",
     )
     .bind(invite.id)
+    .bind(super::DEFAULT_ORGANIZATION_ID)
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -119,17 +154,47 @@ pub async fn accept_local(
         sqlx::Error::Protocol("Invite not found, expired, or already accepted".into())
     })?;
 
-    let user: User = sqlx::query_as(
+    let user: User = if let Some(existing) = existing {
+        let account = sqlx::query_as(
+            "UPDATE users SET role = $3, capabilities = $4
+             WHERE id = $1 AND password_hash = $2 AND auth_provider = 'local'
+               AND NOT is_bootstrap RETURNING *",
+        )
+        .bind(existing.id)
+        .bind(&existing.password_hash)
+        .bind(&claimed.role)
+        .bind(&claimed.capabilities)
+        .fetch_one(&mut *tx)
+        .await?;
+        let inserted = sqlx::query(
+            "INSERT INTO organization_memberships (organization_id, user_id, role, capabilities)
+             VALUES ($1::text::uuid, $2, $3, $4) ON CONFLICT DO NOTHING",
+        )
+        .bind(super::DEFAULT_ORGANIZATION_ID)
+        .bind(existing.id)
+        .bind(&claimed.role)
+        .bind(&claimed.capabilities)
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() != 1 {
+            return Err(sqlx::Error::Protocol(
+                "Account already belongs to the organization".into(),
+            ));
+        }
+        account
+    } else {
+        sqlx::query_as(
         "INSERT INTO users (email, password_hash, role, auth_provider, is_bootstrap, capabilities)
          VALUES ($1, $2, $3, 'local', false, $4)
          RETURNING *",
     )
     .bind(email)
-    .bind(&password_hash)
+    .bind(new_password_hash.as_deref())
     .bind(&claimed.role)
     .bind(&claimed.capabilities)
     .fetch_one(&mut *tx)
-    .await?;
+    .await?
+    };
 
     tx.commit().await?;
     Ok(user)

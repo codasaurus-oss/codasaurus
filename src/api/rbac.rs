@@ -78,13 +78,27 @@ pub struct OrganizationAccess {
     pub(crate) organization_id: String,
 }
 
-/// Require the session user to have at least `min` role.
+/// Restrict instance-wide compatibility routes to the bootstrap organization.
 pub async fn require_role(
     pool: &db::DbPool,
     headers: &HeaderMap,
     min: MinRole,
 ) -> Result<UserView, ApiError> {
-    Ok(require_organization(pool, headers, min).await?.user)
+    Ok(require_default_organization(pool, headers, min).await?.user)
+}
+
+pub(crate) async fn require_default_organization(
+    pool: &db::DbPool,
+    headers: &HeaderMap,
+    min: MinRole,
+) -> Result<OrganizationAccess, ApiError> {
+    let access = require_organization(pool, headers, min).await?;
+    if access.organization_id != db::DEFAULT_ORGANIZATION_ID {
+        return Err(ApiError::forbidden(
+            "This operation requires the instance workspace",
+        ));
+    }
+    Ok(access)
 }
 
 pub(crate) async fn require_organization(

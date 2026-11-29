@@ -34,6 +34,7 @@ scale, security, compliance, ownership or blast-radius needs justify the operati
 | [System design](system-design.md) | target architecture, ownership, data, security and scale decisions |
 | [Capability specifications](capability-specifications.md) | testable product requirements for every major capability |
 | [Execution plan](execution-plan.md) | dependency-ordered work packages, milestones and release gates |
+| [Implementation checklist](implementation-checklist.md) | package status, remaining work and verification |
 | [Product and launch plan](commercial-launch-plan.md) | customer discovery, positioning and launch operations; monetization deferred |
 | [Assurance plan](assurance-plan.md) | testing, SLOs, security, compliance, observability and risk controls |
 | [Traceability matrix](traceability.md) | mapping from outcomes and requirements to work and evidence |

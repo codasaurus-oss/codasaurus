@@ -89,6 +89,30 @@ pub(crate) async fn log_review_result(pool: &DbPool, review_id: i64, event_type:
     }
 }
 
+pub(crate) async fn log_organization_event(
+    pool: &DbPool,
+    organization_id: &str,
+    event: &str,
+    actor: &str,
+    target_type: &str,
+    target_id: Option<i64>,
+) {
+    if let Err(error) = sqlx::query(
+        "INSERT INTO audit_log (organization_id, event_type, actor, target_type, target_id)
+         VALUES ($1::text::uuid, $2, $3, $4, $5)",
+    )
+    .bind(organization_id)
+    .bind(event)
+    .bind(actor)
+    .bind(target_type)
+    .bind(target_id)
+    .execute(pool.as_pg())
+    .await
+    {
+        tracing::warn!(%error, event, "failed to write organization audit event");
+    }
+}
+
 pub(crate) async fn log_organization_setting(
     pool: &DbPool,
     organization_id: &str,

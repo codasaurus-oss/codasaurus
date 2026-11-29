@@ -450,9 +450,13 @@ pub(crate) async fn setup_status(
         .map(|slug| format!("https://github.com/apps/{slug}/installations/new"));
     if !github
         || (admin
-            && super::rbac::current_user(&state.pool, &headers)
-                .await
-                .is_err())
+            && super::rbac::require_default_organization(
+                &state.pool,
+                &headers,
+                super::rbac::MinRole::Viewer,
+            )
+            .await
+            .is_err())
     {
         github_install_url = None;
     }

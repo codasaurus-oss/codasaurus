@@ -146,9 +146,12 @@ pub(crate) async fn get_settings(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let access =
-        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Maintainer)
-            .await?;
+    let access = super::rbac::require_default_organization(
+        &state.pool,
+        &headers,
+        super::rbac::MinRole::Maintainer,
+    )
+    .await?;
     let actor = access.user;
     let entries = db::config::get_all_config(&state.pool).await?;
 

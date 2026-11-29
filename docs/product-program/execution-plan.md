@@ -1,5 +1,7 @@
 # Execution Plan
 
+See the [implementation checklist](implementation-checklist.md) for package status and remaining work.
+
 ## How to execute
 
 Work is organized into milestones and work packages. IDs are stable for issues, commits and release
@@ -73,6 +75,9 @@ Goal: make every product action safely organization-owned before commercial or f
 ### M1-01 — Organization schema and migration (P0)
 
 Status: expansion implemented with composite foreign keys for repositories, reviews, and findings.
+Sessions bind to an active organization, and organization membership, invitation and audit rows
+support multiple organizations. Repository and worker writes, learning, indexes, MCP credentials
+and other tenant settings still need their ownership cutover.
 The [organization migration runbook](../operations/organization-migration.md) records the
 compatibility boundary and the work required before enabling a second tenant.
 
@@ -89,12 +94,17 @@ cross-tenant fixture data can coexist without uniqueness collisions.
 
 ### M1-02 — Membership authorization (P0)
 
-Status: dashboard sessions resolve the default organization membership and its role. Repository
+Status: dashboard sessions resolve the selected organization membership and its role. Members can
+create and switch workspaces from the dashboard. Roster reads, role changes and removal use the
+active organization. Removing membership revokes that workspace's sessions. A Chromium journey
+against the real backend and fresh PostgreSQL verified workspace creation, switching and denial
+of instance settings from a secondary workspace. Repository
 reads, updates and deletion, review reads, finding exports, audit reads and dashboard rollups use
 that organization in their SQL predicates. New invites can delegate repository editing and finding
 moderation, with matching controls in the dashboard. The instance operator grant controls OIDC
-settings, setup admin and operator transfer. Remaining work includes repository sync, team/repository
-assignments, other protected resources and organization selection.
+settings, setup admin and operator transfer. Compatibility routes for global settings, GitHub,
+learning and MCP require the instance workspace. Remaining work includes repository sync,
+team/repository assignments and tenant ownership for those compatibility routes.
 
 Dependencies: M1-01
 
@@ -109,10 +119,11 @@ lookup followed by late tenant check; operator permissions cannot be granted by 
 
 ### M1-03 — ZITADEL identity lifecycle (P0)
 
-Status: OIDC account resolution uses verified issuer and subject. Local membership removal revokes
-dashboard sessions. The [migration runbook](../operations/organization-migration.md) covers legacy
-account linking. Organization lifecycle, provider deactivation, and end-to-end ZITADEL
-verification remain open.
+Status: OIDC account resolution uses verified issuer and subject. Verified email invitations enroll
+accounts only in the invited organizations. Multiple outstanding invitations for one workspace
+are consumed together. The [migration runbook](../operations/organization-migration.md) covers
+legacy account linking. Provider deactivation, federated logout and end-to-end ZITADEL verification
+remain open.
 
 Dependencies: M1-01, M1-02
 
@@ -318,6 +329,9 @@ Goal: make AI useful and agentic without transferring authorization or truth to 
 
 ### M4-01 — LiteLLM contract consolidation (P0)
 
+Status: the LiteLLM gateway uses model-scoped virtual keys for gateway-managed inference.
+Model-policy coverage, retry ownership, usage metadata, and the package acceptance tests remain open.
+
 Dependencies: M3-01, M3-02
 
 - Remove provider-specific/dead paths and enforce one gateway boundary.
@@ -341,6 +355,9 @@ Exit evidence: regression report shows precision/location/cost/latency; invalid 
 AI outage preserves deterministic review.
 
 ### M4-03 — MCP connection platform (P1)
+
+Status: the MCP API exposes server management and OAuth discovery, callback, and token storage.
+The complete token lifecycle, tool capability and audit policies, and cross-tenant acceptance remain open.
 
 Dependencies: M1-02, M4-01
 

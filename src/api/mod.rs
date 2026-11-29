@@ -12,6 +12,7 @@ pub mod learning;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod openapi;
+mod organizations;
 pub mod rate_limit;
 pub mod rbac;
 pub mod repos;
@@ -79,6 +80,7 @@ pub fn protected_router() -> Router<AppState> {
         .nest("/api/github", github::router())
         .nest("/api/audit", audit::router())
         .nest("/api/users", users::router())
+        .nest("/api/organizations", organizations::router())
 }
 
 /// Build the full API route tree. Prefer [`build_router`] when you have state

@@ -2316,13 +2316,267 @@ async fn users_endpoints_team_and_invites() {
     assert!(db::users::get_user_by_id(&pool, removable.id)
         .await
         .unwrap()
-        .is_none());
+        .is_some());
     let roster_after = call(&app, req("GET", "/api/users", Some(&actor_token), None)).await;
     assert!(
         !roster_after.body.contains(&removable_email),
         "{}",
         roster_after.body
     );
+    let invite = call(
+        &app,
+        req(
+            "POST",
+            "/api/users/invites",
+            Some(&actor_token),
+            Some(serde_json::json!({ "email": removable_email, "role": "viewer" })),
+        ),
+    )
+    .await;
+    assert_eq!(invite.status, StatusCode::OK, "{}", invite.body);
+    let info: serde_json::Value = serde_json::from_str(&invite.body).unwrap();
+    let token = info["token"].as_str().unwrap();
+    let path = format!("/api/auth/invite/{token}/accept");
+    let reject = call(
+        &app,
+        req(
+            "POST",
+            &path,
+            None,
+            Some(serde_json::json!({"password": "unrelated-password"})),
+        ),
+    )
+    .await;
+    assert_eq!(reject.status, StatusCode::UNAUTHORIZED);
+    let accepted = call(
+        &app,
+        req(
+            "POST",
+            &path,
+            None,
+            Some(serde_json::json!({"password": PASSWORD})),
+        ),
+    )
+    .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
+    let restored = call(&app, req("GET", "/api/users", Some(&actor_token), None)).await;
+    let roster: serde_json::Value = serde_json::from_str(&restored.body).unwrap();
+    assert!(roster["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|member| { member["id"] == removable.id && member["email"] == removable_email }));
+}
+
+#[tokio::test]
+async fn organization_switch_scopes_roster_and_revokes_only_removed_memberships() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = test_pool().await;
+    let (_, owner_token, owner_id) = seed_user(&pool, "viewer").await;
+    let (member_email, member_token, member_id) = seed_user(&pool, "viewer").await;
+    let (unrelated_email, unrelated_token, unrelated_id) = seed_user(&pool, "viewer").await;
+    let app = app(pool.clone()).await;
+    let slug = format!("workspace-{}", uuid::Uuid::new_v4().simple());
+    let created = call(
+        &app,
+        req(
+            "POST",
+            "/api/organizations",
+            Some(&owner_token),
+            Some(serde_json::json!({"slug": slug, "name": "Private workspace"})),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let data: serde_json::Value = serde_json::from_str(&created.body).unwrap();
+    let org = data["organization"]["id"].as_str().unwrap();
+    let select = |token: &str| {
+        req(
+            "PUT",
+            "/api/organizations/active",
+            Some(token),
+            Some(serde_json::json!({"organization_id": org})),
+        )
+    };
+    let unlisted = call(
+        &app,
+        req("GET", "/api/organizations", Some(&unrelated_token), None),
+    )
+    .await;
+    assert!(!unlisted.body.contains(org));
+    assert_eq!(
+        call(&app, select(&unrelated_token)).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&app, select(&owner_token)).await.status,
+        StatusCode::OK
+    );
+    let me = call(&app, req("GET", "/api/auth/me", Some(&owner_token), None)).await;
+    assert!(me.body.contains("\"role\":\"owner\""), "{}", me.body);
+    for path in [
+        "/api/settings",
+        "/api/mcp/servers",
+        "/api/github/install-url",
+    ] {
+        let response = call(&app, req("GET", path, Some(&owner_token), None)).await;
+        assert_eq!(
+            response.status,
+            StatusCode::FORBIDDEN,
+            "{path}: {}",
+            response.body
+        );
+    }
+    assert_eq!(
+        call(
+            &app,
+            req(
+                "DELETE",
+                format!("/api/users/{unrelated_id}"),
+                Some(&owner_token),
+                None
+            )
+        )
+        .await
+        .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &app,
+            req(
+                "DELETE",
+                format!("/api/users/{owner_id}"),
+                Some(&owner_token),
+                None
+            )
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+
+    sqlx::query(
+        "INSERT INTO organization_memberships (organization_id, user_id, role)
+                 VALUES ($1::text::uuid, $2, 'viewer')",
+    )
+    .bind(org)
+    .bind(member_id)
+    .execute(pool.as_pg())
+    .await
+    .unwrap();
+    let separate_session = db::sessions::create_session(&pool, &member_email)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&app, select(&member_token)).await.status,
+        StatusCode::OK
+    );
+    let roster = call(&app, req("GET", "/api/users", Some(&owner_token), None)).await;
+    assert!(roster.body.contains(&member_email));
+    assert!(!roster.body.contains(&unrelated_email));
+    let remove = call(
+        &app,
+        req(
+            "DELETE",
+            format!("/api/users/{member_id}"),
+            Some(&owner_token),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(remove.status, StatusCode::OK, "{}", remove.body);
+    assert_eq!(
+        db::sessions::get_session(&pool, &member_token)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        db::sessions::get_session(&pool, &separate_session)
+            .await
+            .unwrap(),
+        Some(member_email)
+    );
+    let invited_email = format!("{slug}@example.test");
+    for role in ["viewer", "maintainer"] {
+        sqlx::query(
+            "INSERT INTO invites (organization_id, token_hash, email, role, created_by, expires_at)
+             VALUES ($1::text::uuid, $2, $3, $4, 'fixture', NOW() + INTERVAL '1 day')",
+        )
+        .bind(org)
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&invited_email)
+        .bind(role)
+        .execute(pool.as_pg())
+        .await
+        .unwrap();
+    }
+    let default_invites = call(
+        &app,
+        req("GET", "/api/users/invites", Some(&unrelated_token), None),
+    )
+    .await;
+    assert_eq!(default_invites.status, StatusCode::FORBIDDEN);
+    let org_invites = call(
+        &app,
+        req("GET", "/api/users/invites", Some(&owner_token), None),
+    )
+    .await;
+    assert!(org_invites.body.contains(&invited_email));
+    assert_eq!(
+        db::identities::resolve_oidc_sign_in(
+            &pool,
+            "https://identity.example",
+            &slug,
+            Some(&invited_email),
+            false
+        )
+        .await
+        .unwrap(),
+        Some(invited_email.clone())
+    );
+    let invited_session = db::sessions::create_session(&pool, &invited_email)
+        .await
+        .unwrap();
+    let who = call(
+        &app,
+        req("GET", "/api/organizations", Some(&invited_session), None),
+    )
+    .await;
+    let membership: serde_json::Value = serde_json::from_str(&who.body).unwrap();
+    assert_eq!(membership["active_organization_id"], org);
+    assert_eq!(membership["organizations"].as_array().unwrap().len(), 1);
+    assert_eq!(membership["organizations"][0]["role"], "maintainer");
+    let invited_user = db::users::get_user_by_email(&pool, &invited_email)
+        .await
+        .unwrap()
+        .unwrap();
+    let remove = call(
+        &app,
+        req(
+            "DELETE",
+            format!("/api/users/{}", invited_user.id),
+            Some(&owner_token),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(remove.status, StatusCode::OK, "{}", remove.body);
+    assert_eq!(
+        db::identities::resolve_oidc_sign_in(
+            &pool,
+            "https://identity.example",
+            &slug,
+            Some(&invited_email),
+            false
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    let audit = call(&app, req("GET", "/api/audit", Some(&owner_token), None)).await;
+    assert!(audit.body.contains("user.remove"), "{}", audit.body);
 }
 
 #[tokio::test]

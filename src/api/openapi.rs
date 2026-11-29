@@ -23,6 +23,7 @@ use utoipa::OpenApi;
         (name = "settings", description = "Instance and integration settings"),
         (name = "learning", description = "Learned rules and dismissals"),
         (name = "users", description = "Users and invites"),
+        (name = "organizations", description = "Organization memberships and workspace selection"),
         (name = "github", description = "GitHub App installation links"),
         (name = "mcp", description = "MCP tool servers"),
         (name = "audit", description = "Audit log")
@@ -82,6 +83,9 @@ use utoipa::OpenApi;
         crate::api::users::remove_user,
         crate::api::users::transfer_bootstrap,
         crate::api::users::change_my_password,
+        crate::api::organizations::list,
+        crate::api::organizations::create,
+        crate::api::organizations::switch,
         crate::api::github::install_url,
         crate::api::github::manage_url,
         crate::api::github::resolve_slug,

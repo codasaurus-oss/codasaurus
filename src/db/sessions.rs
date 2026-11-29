@@ -35,11 +35,12 @@ pub async fn create_session(pool: &DbPool, email: &str) -> Result<String, sqlx::
         "WITH account AS MATERIALIZED (
              SELECT id, email FROM users WHERE email = ? FOR KEY SHARE
          )
-         INSERT INTO sessions (token, email, expires_at)
-         SELECT ?, u.email, NOW() + (?::bigint * INTERVAL '1 second')
+         INSERT INTO sessions (token, email, expires_at, organization_id)
+         SELECT ?, u.email, NOW() + (?::bigint * INTERVAL '1 second'), m.organization_id
          FROM account AS u
          JOIN organization_memberships AS m ON m.user_id = u.id
-         WHERE m.organization_id = ?::text::uuid
+         ORDER BY (m.organization_id = ?::text::uuid) DESC, m.created_at, m.organization_id
+         LIMIT 1
          FOR KEY SHARE OF m",
         email,
         &token_hash,
@@ -53,7 +54,7 @@ pub async fn create_session(pool: &DbPool, email: &str) -> Result<String, sqlx::
     Ok(token)
 }
 
-/// Resolve a valid session with access to the default dashboard organization.
+/// Resolve a valid session with access to its active organization.
 /// Expired rows are pruned by periodic maintenance — not on the hot auth path.
 pub async fn get_session(pool: &DbPool, token: &str) -> Result<Option<String>, sqlx::Error> {
     let token_hash = hash_token(token);
@@ -63,6 +64,31 @@ pub async fn get_session(pool: &DbPool, token: &str) -> Result<Option<String>, s
         "SELECT email FROM dashboard_session_memberships WHERE token = ? AND expires_at > NOW()",
         &token_hash
     )
+}
+
+pub(crate) async fn switch_organization(
+    pool: &DbPool,
+    token: &str,
+    organization_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "WITH authorized AS MATERIALIZED (
+             SELECT m.organization_id
+             FROM dashboard_session_memberships current_session
+             JOIN users u ON u.email = current_session.email
+             JOIN organization_memberships m ON m.user_id = u.id
+             WHERE current_session.token = $1 AND current_session.expires_at > NOW()
+               AND m.organization_id = $2::text::uuid
+             FOR KEY SHARE OF m
+         )
+         UPDATE sessions s SET organization_id = authorized.organization_id
+         FROM authorized WHERE s.token = $1 AND s.expires_at > NOW()",
+    )
+    .bind(hash_token(token))
+    .bind(organization_id)
+    .execute(pool.as_pg())
+    .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 /// Resolve dashboard identity and its membership role in one round-trip.

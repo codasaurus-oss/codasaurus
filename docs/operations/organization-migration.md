@@ -79,6 +79,21 @@ Migration 0045 adds a GitHub check checkpoint when a review finishes. If GitHub 
 queued check, the review result stays available and the queue retries the saved check. After
 the retry limit, operators can replay the dead-lettered job.
 
+## Workspace sessions and enrollment
+
+Migration 0046 selects an active organization on each dashboard session. When an account has
+memberships in multiple workspaces, use the organization selector in the dashboard header.
+Removing a membership revokes sessions active in that workspace. The member's account and
+sessions in other workspaces are preserved.
+
+Migration 0047 scopes member administration and its audit entries to the active workspace.
+Administer instance settings, the GitHub App and legacy integrations from the instance workspace.
+
+Migration 0048 adds workspace invitations. Secondary workspaces use an identity provider, and
+owners must invite the address the provider verifies. The user signs in through the provider
+using that address. An already linked account can gain an additional membership this way.
+An unlinked identity with the same email as an existing account requires a verified account link.
+
 ## Deploy and verify
 
 Take a database snapshot before deploying. SQLx applies the migration in one transaction. The

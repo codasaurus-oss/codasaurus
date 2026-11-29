@@ -52,10 +52,6 @@ async fn audit_user(pool: &db::DbPool, event: &str, actor: &str, id: i64) {
     db::audit::log_event(pool, event, Some(actor), Some("user"), Some(id)).await;
 }
 
-async fn audit_invite(pool: &db::DbPool, event: &str, actor: &str, id: i64) {
-    db::audit::log_event(pool, event, Some(actor), Some("invite"), Some(id)).await;
-}
-
 #[derive(Deserialize)]
 pub struct CreateInviteBody {
     pub email: Option<String>,
@@ -81,23 +77,9 @@ pub(crate) async fn list_users(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    // Any signed-in member can see the roster; mutations stay owner-only.
-    rbac::require_role(&state.pool, &headers, rbac::MinRole::Viewer).await?;
-    let users = db::users::list_users(&state.pool).await?;
-    let items: Vec<serde_json::Value> = users
-        .into_iter()
-        .map(|u| {
-            json!({
-                "id": u.id,
-                "email": u.email,
-                "role": rbac::normalize_role(&u.role),
-                "auth_provider": u.auth_provider,
-                "is_bootstrap": u.is_bootstrap,
-                "created_at": u.created_at,
-            })
-        })
-        .collect();
-    Ok(Json(json!({ "users": items })))
+    let access = rbac::require_organization(&state.pool, &headers, rbac::MinRole::Viewer).await?;
+    let users = db::organizations::list_members(&state.pool, &access.organization_id).await?;
+    Ok(Json(json!({ "users": users })))
 }
 
 /// Owner role check shared by invite and role-change handlers.
@@ -113,41 +95,61 @@ pub(crate) async fn create_invite(
     headers: HeaderMap,
     Json(body): Json<CreateInviteBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let actor = rbac::require_owner(&state, &headers).await?;
+    let access = rbac::require_organization(&state.pool, &headers, rbac::MinRole::Owner).await?;
     require_valid_role(&body.role)?;
     let email = body
         .email
         .as_ref()
         .map(|e| e.trim().to_lowercase())
         .filter(|e| !e.is_empty());
+    let use_oidc = super::auth::invite_requires_oidc(&access.organization_id);
+    if use_oidc && (!crate::oidc::OidcConfig::enabled() || email.is_none()) {
+        return Err(ApiError::bad_request(
+            "An identity provider and an invite email are required",
+        ));
+    }
     if let Some(ref e) = email {
         if !e.contains('@') {
             return Err(ApiError::bad_request("Invalid email address"));
         }
-        if db::users::get_user_by_email(&state.pool, e)
-            .await?
-            .is_some()
-        {
+        let member: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM organization_memberships m JOIN users u ON u.id = m.user_id
+             WHERE m.organization_id = $1::text::uuid AND lower(u.email) = $2)",
+        )
+        .bind(&access.organization_id)
+        .bind(e)
+        .fetch_one(state.pool.as_pg())
+        .await?;
+        if member {
             return Err(ApiError::bad_request(
-                "A user with that email already exists",
+                "A member with that email already exists",
             ));
         }
     }
 
     let grants = serde_json::to_string(&rbac::ExplicitGrants::new(&body.capabilities))
         .map_err(ApiError::internal_error)?;
-    let (invite, raw) = db::invites::create_invite(
+    let (invite, raw) = db::invites::create_for_organization(
         &state.pool,
+        &access.organization_id,
         email.as_deref(),
         &body.role,
-        &actor.email,
+        &access.user.email,
         7,
         &grants,
     )
     .await
     .map_err(ApiError::internal_error)?;
 
-    audit_invite(&state.pool, "user.invite", &actor.email, invite.id).await;
+    db::audit::log_organization_event(
+        &state.pool,
+        &access.organization_id,
+        "user.invite",
+        &access.user.email,
+        "invite",
+        Some(invite.id),
+    )
+    .await;
 
     Ok(Json(json!({
         "id": invite.id,
@@ -165,8 +167,8 @@ pub(crate) async fn list_invites(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    rbac::require_owner(&state, &headers).await?;
-    let invites = db::invites::list_pending(&state.pool).await?;
+    let access = rbac::require_organization(&state.pool, &headers, rbac::MinRole::Owner).await?;
+    let invites = db::invites::list_pending(&state.pool, &access.organization_id).await?;
     let items: Vec<serde_json::Value> = invites
         .into_iter()
         .map(|i| {
@@ -190,12 +192,20 @@ pub(crate) async fn revoke_invite(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let actor = rbac::require_owner(&state, &headers).await?;
-    let ok = db::invites::revoke(&state.pool, id).await?;
+    let access = rbac::require_organization(&state.pool, &headers, rbac::MinRole::Owner).await?;
+    let ok = db::invites::revoke(&state.pool, &access.organization_id, id).await?;
     if !ok {
         return Err(ApiError::not_found("Invite not found"));
     }
-    audit_invite(&state.pool, "user.invite_revoke", &actor.email, id).await;
+    db::audit::log_organization_event(
+        &state.pool,
+        &access.organization_id,
+        "user.invite_revoke",
+        &access.user.email,
+        "invite",
+        Some(id),
+    )
+    .await;
     Ok(Json(json!({ "status": "ok" })))
 }
 
@@ -207,27 +217,7 @@ pub(crate) async fn update_user(
     Path(id): Path<i64>,
     Json(body): Json<UpdateUserBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let actor = rbac::require_owner(&state, &headers).await?;
-    require_valid_role(&body.role)?;
-    let target = db::users::get_user_by_id(&state.pool, id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("User not found"))?;
-    if target.is_bootstrap && body.role != "owner" {
-        return Err(ApiError::bad_request(
-            "Cannot demote the bootstrap owner. Transfer bootstrap to another owner first.",
-        ));
-    }
-    let was_owner = rbac::role_rank(&target.role) >= rbac::role_rank("owner");
-    let will_be_owner = body.role == "owner";
-    if was_owner && !will_be_owner {
-        let owners = db::users::owner_count(&state.pool).await?;
-        if owners <= 1 {
-            return Err(ApiError::bad_request("Cannot demote the last owner"));
-        }
-    }
-    let updated = db::users::update_user_role(&state.pool, id, &body.role).await?;
-    audit_user(&state.pool, "user.role_change", &actor.email, id).await;
-    Ok(Json(user_json(&updated)))
+    change_member(&state, &headers, id, Some(&body.role)).await
 }
 
 /// DELETE /api/users/:id
@@ -237,27 +227,42 @@ pub(crate) async fn remove_user(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let actor = rbac::require_owner(&state, &headers).await?;
-    let target = db::users::get_user_by_id(&state.pool, id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("User not found"))?;
-    if target.is_bootstrap {
-        return Err(ApiError::bad_request(
-            "Cannot remove the bootstrap owner. Transfer bootstrap to another owner first.",
-        ));
+    change_member(&state, &headers, id, None).await
+}
+
+async fn change_member(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: i64,
+    role: Option<&str>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use db::organizations::MemberChange;
+    let access = rbac::require_organization(&state.pool, headers, rbac::MinRole::Owner).await?;
+    if let Some(role) = role {
+        require_valid_role(role)?;
     }
-    if rbac::role_rank(&target.role) >= rbac::role_rank("owner") {
-        let owners = db::users::owner_count(&state.pool).await?;
-        if owners <= 1 {
-            return Err(ApiError::bad_request("Cannot remove the last owner"));
+    match db::organizations::change_member(
+        &state.pool,
+        &access.organization_id,
+        &access.user.email,
+        id,
+        role,
+    )
+    .await?
+    {
+        MemberChange::Updated(user) => Ok(Json(json!(user))),
+        MemberChange::Removed => Ok(Json(json!({ "status": "ok" }))),
+        MemberChange::Missing => Err(ApiError::not_found("User not found")),
+        MemberChange::LastOwner => Err(ApiError::bad_request(
+            "This organization requires at least one owner",
+        )),
+        MemberChange::InstanceOperator => Err(ApiError::bad_request(
+            "Transfer instance operator access before changing this membership",
+        )),
+        MemberChange::Unauthorized => {
+            Err(ApiError::forbidden("Organization owner access required"))
         }
     }
-    let ok = db::users::delete_user(&state.pool, id).await?;
-    if !ok {
-        return Err(ApiError::not_found("User not found"));
-    }
-    audit_user(&state.pool, "user.remove", &actor.email, id).await;
-    Ok(Json(json!({ "status": "ok" })))
 }
 
 /// POST /api/users/:id/transfer-bootstrap — hand the instance superuser flag to another owner.
@@ -293,6 +298,11 @@ pub(crate) async fn change_my_password(
     headers: HeaderMap,
     Json(body): Json<ChangePasswordBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if super::auth::provider_managed() {
+        return Err(ApiError::gone(
+            "Change your password through the configured identity provider",
+        ));
+    }
     let actor = rbac::current_user(&state.pool, &headers).await?;
     if let Err(msg) = db::users::validate_password_policy(&body.new_password, &actor.email) {
         return Err(ApiError::bad_request(msg));

@@ -28,7 +28,7 @@ fn zitadel_managed() -> bool {
 /// Provider-managed auth is only active once the provider can actually start
 /// an OIDC flow. This keeps a fresh/local install recoverable when the
 /// optional ZITADEL mode is selected before its client credentials exist.
-fn provider_managed() -> bool {
+pub(super) fn provider_managed() -> bool {
     zitadel_managed() && crate::oidc::OidcConfig::enabled()
 }
 
@@ -230,11 +230,12 @@ pub(crate) async fn login(
         .await
         .map_err(ApiError::internal_error)?
         .ok_or_else(|| ApiError::unauthorized("Authentication required"))?;
-    db::audit::log_event(
+    db::audit::log_organization_event(
         &state.pool,
+        &user.organization_id,
         "user.login",
-        Some(&user.email),
-        Some("user"),
+        &user.email,
+        "user",
         None,
     )
     .await;
@@ -367,7 +368,18 @@ pub(crate) async fn oidc_callback(
     let token = db::sessions::create_session(&state.pool, &email)
         .await
         .map_err(session_error)?;
-    db::audit::log_event(&state.pool, "user.login", Some(&email), Some("user"), None).await;
+    let session_user = db::sessions::get_session_user(&state.pool, &token)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("Authentication required"))?;
+    db::audit::log_organization_event(
+        &state.pool,
+        &session_user.organization_id,
+        "user.login",
+        &email,
+        "user",
+        None,
+    )
+    .await;
     let cookie = set_cookie(&token);
     Ok((
         StatusCode::SEE_OTHER,
@@ -376,6 +388,10 @@ pub(crate) async fn oidc_callback(
             (header::LOCATION, "/#/app/dashboard".into()),
         ],
     ))
+}
+
+pub(super) fn invite_requires_oidc(organization_id: &str) -> bool {
+    organization_id != db::DEFAULT_ORGANIZATION_ID || provider_managed()
 }
 
 /// GET /api/auth/invite/:token
@@ -392,6 +408,7 @@ pub(crate) async fn invite_info(
         "role": invite.role,
         "expires_at": invite.expires_at,
         "email_locked": invite.email.is_some(),
+        "requires_oidc": invite_requires_oidc(&invite.organization_scope),
     })))
 }
 
@@ -404,14 +421,14 @@ pub(crate) async fn accept_invite(
     Path(token): Path<String>,
     Json(body): Json<AcceptInviteBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if provider_managed() {
-        return Err(ApiError::gone(
-            "Local invites are disabled; manage organization invitations in ZITADEL",
-        ));
-    }
     let invite = db::invites::get_pending_by_token(&state.pool, &token)
         .await?
         .ok_or_else(|| ApiError::not_found("Invite not found or expired"))?;
+    if invite_requires_oidc(&invite.organization_scope) {
+        return Err(ApiError::gone(
+            "Sign in with the identity provider using the invited email",
+        ));
+    }
 
     let email = if let Some(locked) = &invite.email {
         if let Some(provided) = body.email.as_ref().map(|e| e.trim().to_lowercase()) {
@@ -437,34 +454,40 @@ pub(crate) async fn accept_invite(
 
     check_auth_rate_limit(&state.redis, peer.ip(), &headers, &email).await?;
 
-    if let Err(msg) = db::users::validate_password_policy(&body.password, &email) {
-        return Err(ApiError::bad_request(msg));
-    }
-
-    if db::users::get_user_by_email(&state.pool, &email)
+    let existing = if db::users::get_user_by_email(&state.pool, &email)
         .await?
         .is_some()
     {
-        return Err(ApiError::bad_request(
-            "A user with that email already exists",
-        ));
-    }
-
-    let user = db::invites::accept_local(&state.pool, &invite, &email, &body.password)
-        .await
-        .map_err(|e| {
-            if let sqlx::Error::Database(ref db_err) = e {
-                if db_err.message().contains("UNIQUE") {
-                    return ApiError::bad_request("A user with that email already exists");
-                }
+        let account = db::users::verify_local_account(&state.pool, &email, &body.password)
+            .await?
+            .ok_or_else(|| ApiError::unauthorized("Sign in with the account's current password"))?;
+        Some(account)
+    } else {
+        db::users::validate_password_policy(&body.password, &email)
+            .map_err(ApiError::bad_request)?;
+        None
+    };
+    let user = db::invites::accept_local(
+        &state.pool,
+        &invite,
+        &email,
+        &body.password,
+        existing.as_ref(),
+    )
+    .await
+    .map_err(|e| {
+        if let sqlx::Error::Database(ref db_err) = e {
+            if db_err.message().contains("UNIQUE") {
+                return ApiError::bad_request("A user with that email already exists");
             }
-            if let sqlx::Error::Protocol(ref msg) = e {
-                if msg.contains("Invite not found") {
-                    return ApiError::bad_request(msg.clone());
-                }
+        }
+        if let sqlx::Error::Protocol(ref msg) = e {
+            if msg.starts_with("Invite not found") || msg.starts_with("Account already belongs") {
+                return ApiError::bad_request(msg.clone());
             }
-            ApiError::internal_error(e)
-        })?;
+        }
+        ApiError::internal_error(e)
+    })?;
 
     let session = db::sessions::create_session(&state.pool, &user.email)
         .await

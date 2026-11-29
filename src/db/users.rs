@@ -135,35 +135,37 @@ pub async fn verify_password(
     email: &str,
     password: &str,
 ) -> Result<Option<UserView>, sqlx::Error> {
-    let user: Option<User> =
-        db_fetch_optional!(pool, User, "SELECT * FROM users WHERE email = ?", email)?;
+    Ok(verify_local_account(pool, email, password)
+        .await?
+        .map(|u| UserView {
+            email: u.email,
+            role: u.role,
+            is_bootstrap: u.is_bootstrap,
+        }))
+}
 
-    let (expected_hash, user_view) = match user {
-        Some(u) if u.password_hash.is_empty() => {
-            return Ok(None); // OIDC-only user
-        }
-        Some(User {
-            email,
-            role,
-            is_bootstrap,
-            password_hash,
-            ..
-        }) => (
-            password_hash,
-            Some(UserView {
-                email,
-                role,
-                is_bootstrap,
-            }),
-        ),
-        None => (DUMMY_PASSWORD_HASH.clone(), None),
-    };
-
+/// Return the exact credential record checked by Argon2, for callers that must
+/// compare the verified hash again when making a transactional change.
+pub(crate) async fn verify_local_account(
+    pool: &DbPool,
+    email: &str,
+    password: &str,
+) -> Result<Option<User>, sqlx::Error> {
+    let user = get_user_by_email(pool, email)
+        .await?
+        .filter(|u| u.auth_provider == "local" && !u.password_hash.is_empty());
+    let expected_hash = user
+        .as_ref()
+        .map_or(DUMMY_PASSWORD_HASH.as_str(), |u| &u.password_hash);
     let parsed_hash =
-        PasswordHash::new(&expected_hash).map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-    match argon2id().verify_password(password.as_bytes(), &parsed_hash) {
-        Ok(_) => Ok(user_view),
-        Err(_) => Ok(None),
+        PasswordHash::new(expected_hash).map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+    if argon2id()
+        .verify_password(password.as_bytes(), &parsed_hash)
+        .is_ok()
+    {
+        Ok(user)
+    } else {
+        Ok(None)
     }
 }
 
@@ -219,6 +221,12 @@ pub async fn transfer_bootstrap(
     to_user_id: i64,
 ) -> Result<Option<User>, sqlx::Error> {
     let mut tx = pool.as_pg().begin().await?;
+    // Share the organization lock used by member administration so the
+    // recipient cannot lose ownership while the operator grant transfers.
+    sqlx::query("SELECT id FROM organizations WHERE id = $1::text::uuid FOR UPDATE")
+        .bind(super::DEFAULT_ORGANIZATION_ID)
+        .fetch_one(&mut *tx)
+        .await?;
     let cleared =
         sqlx::query("UPDATE users SET is_bootstrap = FALSE WHERE email = $1 AND is_bootstrap")
             .bind(from_email)
@@ -228,11 +236,15 @@ pub async fn transfer_bootstrap(
         return Ok(None);
     }
     let target = sqlx::query_as(
-        "UPDATE users SET is_bootstrap = TRUE
-         WHERE id = $1 AND role = 'owner' AND email <> $2 RETURNING *",
+        "UPDATE users u SET is_bootstrap = TRUE
+         WHERE u.id = $1 AND u.email <> $2 AND EXISTS (
+             SELECT FROM organization_memberships m WHERE m.user_id = u.id
+               AND m.organization_id = $3::text::uuid AND m.role = 'owner'
+         ) RETURNING u.*",
     )
     .bind(to_user_id)
     .bind(from_email)
+    .bind(super::DEFAULT_ORGANIZATION_ID)
     .fetch_optional(&mut *tx)
     .await?;
     if target.is_some() {
