@@ -4,6 +4,7 @@
 //! comment rendering. Persistence remains in [`crate::db`], while pure finding
 //! generation stays in [`crate::detectors`].
 
+use axum::response::{IntoResponse, Response};
 use axum::{http::StatusCode, Json};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -556,10 +557,47 @@ fn pr_author_login(payload: &WebhookPayload) -> &str {
         .unwrap_or("")
 }
 
+/// Webhook errors are part of the HTTP contract: GitHub retries 503s, and a
+/// backpressure 503 carries `Retry-After` so retries are paced.
+#[derive(Debug)]
+pub(crate) enum WebhookError {
+    Status(StatusCode),
+    Backpressure,
+}
+
+impl From<StatusCode> for WebhookError {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}
+
+impl IntoResponse for WebhookError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(status) => status.into_response(),
+            Self::Backpressure => {
+                let mut response = (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "status": "unavailable",
+                        "reason": "queue_backpressure"
+                    })),
+                )
+                    .into_response();
+                response.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static("30"),
+                );
+                response
+            }
+        }
+    }
+}
+
 pub(crate) async fn handle_webhook(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, WebhookError> {
     let mut config = BOT_CONFIG.read().expect("BOT_CONFIG lock poisoned").clone();
 
     if config
@@ -582,7 +620,7 @@ pub(crate) async fn handle_webhook(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if !verify::verify_signature(&config.webhook_secret, &body, sig) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(StatusCode::UNAUTHORIZED.into());
     }
 
     let delivery_id = headers
@@ -591,7 +629,7 @@ pub(crate) async fn handle_webhook(
         .unwrap_or("");
     if delivery_id.is_empty() {
         tracing::warn!("rejecting webhook without X-GitHub-Delivery");
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     let event = headers
         .get("x-github-event")
@@ -1012,7 +1050,26 @@ async fn handle_repos_added(installation: Option<InstallationInfo>, repos: Vec<s
 async fn ingest_review_delivery(
     payload: &WebhookPayload,
     delivery_id: &str,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, WebhookError> {
+    let Some(pool) = bot_db_pool() else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE.into());
+    };
+    ingest_review_delivery_with_pool(
+        pool,
+        payload,
+        delivery_id,
+        crate::env::u64("CODASAURUS_QUEUE_MAX_READY", 10_000).max(1),
+    )
+    .await
+}
+
+/// Admission path. `max_ready` is injected so the shedding decision is testable.
+async fn ingest_review_delivery_with_pool(
+    pool: &db::DbPool,
+    payload: &WebhookPayload,
+    delivery_id: &str,
+    max_ready: u64,
+) -> Result<Json<serde_json::Value>, WebhookError> {
     let repo = payload.repo.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
     let github_id = repo["id"]
         .as_i64()
@@ -1021,7 +1078,7 @@ async fn ingest_review_delivery(
     let full_name = repo["full_name"].as_str().ok_or(StatusCode::BAD_REQUEST)?;
     let (owner, name) = full_name.split_once('/').ok_or(StatusCode::BAD_REQUEST)?;
     if owner.is_empty() || name.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     let pr = payload
         .pull_request
@@ -1035,11 +1092,41 @@ async fn ingest_review_delivery(
         .as_str()
         .filter(|sha| !sha.is_empty())
         .ok_or(StatusCode::BAD_REQUEST)?;
-    let pool = bot_db_pool().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let installation = payload
         .installation
         .as_ref()
         .map(|installation| installation.id);
+
+    // Shed load before the enqueue CTE can record the delivery receipt: GitHub
+    // must retry rather than treat a shed delivery as accepted.
+    let depth = match tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        queue::runnable_depth(pool),
+    )
+    .await
+    {
+        Ok(Ok(depth)) => depth,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, %delivery_id, "queue depth check failed");
+            return Err(StatusCode::SERVICE_UNAVAILABLE.into());
+        }
+        Err(_) => {
+            tracing::warn!(%delivery_id, "queue depth check timed out");
+            return Err(StatusCode::SERVICE_UNAVAILABLE.into());
+        }
+    };
+    if depth >= max_ready as i64 {
+        tracing::warn!(
+            %delivery_id,
+            repo = %full_name,
+            pr = pr_number,
+            depth,
+            limit = max_ready,
+            "queue admission backpressure"
+        );
+        return Err(WebhookError::Backpressure);
+    }
+
     let span = tracing::info_span!(
         target: crate::telemetry::OTEL_TARGET,
         "webhook.pull_request",
@@ -1125,9 +1212,9 @@ async fn ingest_review_delivery(
         Ok(Ok(body)) => Ok(Json(body)),
         Ok(Err(error)) => {
             tracing::warn!(%error, "failed to persist pull request delivery");
-            Err(StatusCode::SERVICE_UNAVAILABLE)
+            Err(StatusCode::SERVICE_UNAVAILABLE.into())
         }
-        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE.into()),
     }
 }
 
@@ -1270,5 +1357,209 @@ mod author_acl_tests {
             serde_json::from_str(r#"{"zen":"Keep it simple.","hook_id":1}"#)
                 .expect("ping payload must parse");
         assert!(payload.action.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod ingress_backpressure_tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::http::header::RETRY_AFTER;
+
+    async fn pool() -> db::DbPool {
+        db::create_pool(&db::test_database_url()).await.unwrap()
+    }
+
+    fn pr_payload(repo: &db::models::Repo, sha: &str) -> WebhookPayload {
+        WebhookPayload {
+            action: "opened".into(),
+            pull_request: Some(serde_json::json!({"number": 7, "head": {"sha": sha}})),
+            repo: Some(serde_json::json!({
+                "id": repo.github_id.unwrap(),
+                "full_name": repo.full_name,
+            })),
+            installation: Some(InstallationInfo {
+                id: repo.installation_id,
+            }),
+            comment: None,
+            issue: None,
+            reaction: None,
+            thread: None,
+            sender: None,
+            repositories: None,
+            repositories_added: None,
+            repositories_removed: None,
+            after: None,
+            commits: None,
+        }
+    }
+
+    async fn seed_repo(pool: &db::DbPool) -> db::models::Repo {
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let github_id = (uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64;
+        assert!(db::installations::claim_default(pool, github_id)
+            .await
+            .unwrap());
+        let repo = db::repos::create_repo(
+            pool,
+            &db::models::RepoCreate {
+                github_id: Some(github_id),
+                full_name: format!("fixture/{unique}"),
+                owner: "fixture".into(),
+                name: unique,
+                default_branch: None,
+                installation_id: github_id,
+                private: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(db::repos::update_repo(
+            pool,
+            db::DEFAULT_ORGANIZATION_ID,
+            repo.id,
+            None,
+            Some(true),
+            None,
+        )
+        .await
+        .unwrap());
+        repo
+    }
+
+    async fn cleanup(pool: &db::DbPool, repo: &db::models::Repo, delivery_id: &str) {
+        sqlx::query("DELETE FROM webhook_deliveries WHERE delivery_id = $1")
+            .bind(delivery_id)
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+        db::repos::delete_repo(pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM github_installations WHERE id = $1")
+            .bind(repo.installation_id)
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn over_limit_rejects_without_enqueueing_or_consuming_receipt() {
+        let _guard = db::TEST_POOL_LOCK.lock().await;
+        let pool = pool().await;
+        let repo = seed_repo(&pool).await;
+        let filler = format!("fixture/filler-{}", uuid::Uuid::new_v4().simple());
+        // `running` with a live lease: runnable, and not reclaimable by workers.
+        sqlx::query(
+            "INSERT INTO review_jobs (repo, pr_number, head_sha, status, queue_name, run_at,
+                                       lease_id, leased_until)
+             VALUES ($1, 1, $2, 'running', 'reviews', NOW(), gen_random_uuid(),
+                     NOW() + INTERVAL '1 hour')",
+        )
+        .bind(&filler)
+        .bind(format!("sha-{filler}"))
+        .execute(pool.as_pg())
+        .await
+        .unwrap();
+
+        let delivery_id = format!("backpressure-{}", uuid::Uuid::new_v4().simple());
+        let sha = format!("over-limit-{}", uuid::Uuid::new_v4().simple());
+        let payload = pr_payload(&repo, &sha);
+        let response = ingest_review_delivery_with_pool(&pool, &payload, &delivery_id, 1)
+            .await
+            .unwrap_err()
+            .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get(RETRY_AFTER).unwrap(),
+            axum::http::HeaderValue::from_static("30")
+        );
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("queue_backpressure"));
+
+        let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_jobs WHERE head_sha = $1")
+            .bind(&sha)
+            .fetch_one(pool.as_pg())
+            .await
+            .unwrap();
+        assert_eq!(jobs, 0, "a shed delivery must not enqueue work");
+        let receipt: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM webhook_deliveries WHERE delivery_id = $1)",
+        )
+        .bind(&delivery_id)
+        .fetch_one(pool.as_pg())
+        .await
+        .unwrap();
+        assert!(!receipt, "a shed delivery must not consume its receipt");
+
+        sqlx::query("DELETE FROM review_jobs WHERE repo = $1")
+            .bind(&filler)
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+        cleanup(&pool, &repo, &delivery_id).await;
+    }
+
+    #[tokio::test]
+    async fn under_limit_enqueues_and_consumes_receipt() {
+        let _guard = db::TEST_POOL_LOCK.lock().await;
+        let pool = pool().await;
+        let repo = seed_repo(&pool).await;
+        let delivery_id = format!("admitted-{}", uuid::Uuid::new_v4().simple());
+        let sha = format!("under-limit-{}", uuid::Uuid::new_v4().simple());
+        let payload = pr_payload(&repo, &sha);
+        let body = ingest_review_delivery_with_pool(&pool, &payload, &delivery_id, 10_000)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(body["status"], "ok");
+        assert!(body["job_id"].is_i64(), "{body}");
+
+        let (jobs, receipt): (i64, bool) = sqlx::query_as(
+            "SELECT
+               (SELECT COUNT(*) FROM review_jobs WHERE head_sha = $1),
+               EXISTS(SELECT FROM webhook_deliveries WHERE delivery_id = $2)",
+        )
+        .bind(&sha)
+        .bind(&delivery_id)
+        .fetch_one(pool.as_pg())
+        .await
+        .unwrap();
+        assert_eq!(jobs, 1);
+        assert!(receipt);
+        cleanup(&pool, &repo, &delivery_id).await;
+    }
+
+    #[tokio::test]
+    async fn depth_check_failure_fails_closed() {
+        let pool = pool().await;
+        pool.close().await;
+        let repo = db::models::Repo {
+            id: 0,
+            github_id: Some(1),
+            full_name: "fixture/closed".into(),
+            owner: "fixture".into(),
+            name: "closed".into(),
+            default_branch: None,
+            installation_id: 1,
+            installation_status: None,
+            private: true,
+            active: true,
+            config_json: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let err = ingest_review_delivery_with_pool(
+            &pool,
+            &pr_payload(&repo, "closed-sha"),
+            "closed-delivery",
+            10_000,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            WebhookError::Status(StatusCode::SERVICE_UNAVAILABLE)
+        ));
     }
 }

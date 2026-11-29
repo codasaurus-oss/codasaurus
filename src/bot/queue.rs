@@ -518,6 +518,23 @@ pub async fn replay_dead_job(pool: &DbPool, id: i64) -> Result<bool> {
     Ok(n > 0)
 }
 
+/// Runnable backlog used by webhook admission control. History (`done`, `dead`,
+/// `superseded`) and jobs scheduled in the future are deliberately excluded.
+const RUNNABLE_DEPTH_SQL: &str = "SELECT COUNT(*)::bigint FROM review_jobs
+ WHERE queue_name = $1
+   AND (status = 'running'
+        OR (status IN ('pending', 'failed') AND run_at <= NOW()))";
+
+/// Count runnable work for ingress backpressure. The existing partial indexes
+/// (`idx_review_jobs_ready`, `idx_review_jobs_running_updated`) keep this cheap
+/// even when the table holds a large finished-job history.
+pub async fn runnable_depth(pool: &DbPool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(RUNNABLE_DEPTH_SQL)
+        .bind(QUEUE_NAME)
+        .fetch_one(pool.as_pg())
+        .await
+}
+
 pub async fn queue_depth(pool: &DbPool) -> Result<QueueStats, sqlx::Error> {
     let row: (i64, i64, i64, i64, Option<i64>) = sqlx::query_as(
         "SELECT
@@ -543,6 +560,99 @@ pub async fn queue_depth(pool: &DbPool) -> Result<QueueStats, sqlx::Error> {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
+    use sqlx::Row;
+
+    #[tokio::test]
+    async fn runnable_depth_counts_only_due_and_running_jobs() {
+        let _guard = crate::db::TEST_POOL_LOCK.lock().await;
+        let pool = crate::db::create_pool(&crate::db::test_database_url())
+            .await
+            .unwrap();
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let baseline = runnable_depth(&pool).await.unwrap();
+        let rows = [
+            ("pending", -60_i64),
+            ("pending", 3_600),
+            ("failed", -60),
+            ("failed", 3_600),
+            ("running", 3_600),
+            ("done", -60),
+            ("dead", -60),
+            ("superseded", -60),
+        ];
+        for (i, (status, offset)) in rows.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO review_jobs (repo, pr_number, head_sha, status, queue_name, run_at)
+                 VALUES ($1, $2, $3, $4, 'reviews', NOW() + ($5 * INTERVAL '1 second'))",
+            )
+            .bind(format!("fixture/depth-{unique}-{i}"))
+            .bind(i as i64 + 1)
+            .bind(format!("sha-{unique}-{i}"))
+            .bind(*status)
+            .bind(*offset)
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+        }
+        assert_eq!(runnable_depth(&pool).await.unwrap(), baseline + 3);
+
+        sqlx::query("DELETE FROM review_jobs WHERE repo LIKE $1")
+            .bind(format!("fixture/depth-{unique}-%"))
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn runnable_depth_query_does_not_seq_scan_populated_table() {
+        let _guard = crate::db::TEST_POOL_LOCK.lock().await;
+        let pool = crate::db::create_pool(&crate::db::test_database_url())
+            .await
+            .unwrap();
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        sqlx::query(
+            "INSERT INTO review_jobs (repo, pr_number, head_sha, status, queue_name, run_at)
+             SELECT $1 || '-' || g, g, $2 || '-' || g,
+                    CASE WHEN g <= 25 THEN 'pending'
+                         WHEN g <= 50 THEN 'failed'
+                         WHEN g <= 75 THEN 'running' ELSE 'done' END,
+                    'reviews',
+                    CASE WHEN g > 75 THEN NOW() + INTERVAL '1 day'
+                         ELSE NOW() - INTERVAL '1 minute' END
+             FROM generate_series(1, 10000) g",
+        )
+        .bind(format!("fixture/depth-bulk-{unique}"))
+        .bind(&unique)
+        .execute(pool.as_pg())
+        .await
+        .unwrap();
+        sqlx::query("ANALYZE review_jobs")
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+
+        let plan: Vec<String> = sqlx::query(&format!("EXPLAIN {RUNNABLE_DEPTH_SQL}"))
+            .bind(QUEUE_NAME)
+            .fetch_all(pool.as_pg())
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<String, _>(0))
+            .collect();
+        let plan = plan.join("\n");
+        assert!(!plan.contains("Seq Scan"), "depth query plan: {plan}");
+        assert!(plan.contains("idx_review_jobs"), "depth query plan: {plan}");
+
+        sqlx::query("DELETE FROM review_jobs WHERE repo LIKE $1")
+            .bind(format!("fixture/depth-bulk-{unique}-%"))
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+        sqlx::query("ANALYZE review_jobs")
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn a_queued_repository_keeps_its_identity_through_a_rename_and_name_reuse() {
