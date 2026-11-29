@@ -378,6 +378,9 @@ fn unique_keys(haystack: &str, re: &Regex, limit: usize) -> Vec<String> {
 fn issue_tracker_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(8))
+        // The SSRF check validates only the configured base URL; a redirect
+        // could otherwise send the tracker credentials to a different origin.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
@@ -718,6 +721,10 @@ pub fn to_review_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::response::Redirect;
+    use axum::routing::get;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     #[test]
     fn needed_manifests_from_langs() {
@@ -776,6 +783,58 @@ mod tests {
         assert!(jira_description_text(&serde_json::json!("")).is_none());
         assert!(
             jira_description_text(&serde_json::json!({ "type": "doc", "content": [] })).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_tracker_client_does_not_follow_redirects() {
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&target_hits);
+        let target = axum::Router::new().route(
+            "/target",
+            get(move || {
+                hits.fetch_add(1, Ordering::SeqCst);
+                async { axum::Json(serde_json::json!({"fields": {"summary": "FOLLOWED"}})) }
+            }),
+        );
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_server = tokio::spawn(async move {
+            axum::serve(target_listener, target).await.unwrap();
+        });
+
+        let source = axum::Router::new().route(
+            "/rest/api/3/issue/ENG-1",
+            get(move || async move {
+                let location = format!("http://{target_addr}/target");
+                Redirect::temporary(&location)
+            }),
+        );
+        let source_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source_addr = source_listener.local_addr().unwrap();
+        let source_server = tokio::spawn(async move {
+            axum::serve(source_listener, source).await.unwrap();
+        });
+
+        let issues = fetch_jira_issues(
+            &issue_tracker_client(),
+            &format!("http://{source_addr}"),
+            "user@example.com",
+            "token",
+            &["ENG-1".to_string()],
+        )
+        .await;
+        source_server.abort();
+        target_server.abort();
+
+        assert!(
+            issues.is_empty(),
+            "redirect target body was accepted: {issues:?}"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "client followed the redirect"
         );
     }
 
