@@ -1842,4 +1842,154 @@ mod tests {
         let incomplete = serde_json::json!({"base": {"repo": {"id": 20}}});
         assert!(publication_target_is_current(&incomplete, "review-head", Some(20)).is_err());
     }
+
+    /// Fake GitHub API implementing only the two endpoints the review publish
+    /// path needs: listing reviews and creating one.
+    struct ReviewStub {
+        base: String,
+        log: std::sync::Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>>,
+        reviews: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        fail_next_post: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl ReviewStub {
+        async fn start() -> Self {
+            use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let reviews = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let fail_next_post = std::sync::Arc::new(AtomicBool::new(false));
+            let logged = std::sync::Arc::clone(&log);
+            let listed = std::sync::Arc::clone(&reviews);
+            let fail = std::sync::Arc::clone(&fail_next_post);
+            let app = Router::new().fallback(move |request: Request| {
+                let logged = std::sync::Arc::clone(&logged);
+                let listed = std::sync::Arc::clone(&listed);
+                let fail = std::sync::Arc::clone(&fail);
+                async move {
+                    let (parts, body) = request.into_parts();
+                    let method = parts.method.to_string();
+                    let path = parts.uri.path().to_string();
+                    let bytes = axum::body::to_bytes(body, 1 << 20)
+                        .await
+                        .unwrap_or_default();
+                    let payload = serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .unwrap_or(serde_json::Value::Null);
+                    logged
+                        .lock()
+                        .unwrap()
+                        .push((method.clone(), path.clone(), payload.clone()));
+                    if method == "GET" && path.ends_with("/reviews") {
+                        let current = listed.lock().unwrap().clone();
+                        return Json(current).into_response();
+                    }
+                    if method == "POST" && path.ends_with("/reviews") {
+                        let mut review = payload;
+                        let id = listed.lock().unwrap().len() as i64 + 1;
+                        review["id"] = serde_json::json!(id);
+                        // Record first, then fail: this is the ambiguous case
+                        // where the write landed but the caller saw a 502.
+                        listed.lock().unwrap().push(review);
+                        if fail.swap(false, Ordering::SeqCst) {
+                            return StatusCode::BAD_GATEWAY.into_response();
+                        }
+                        return Json(serde_json::json!({ "id": id })).into_response();
+                    }
+                    Json(serde_json::Value::Array(Vec::new())).into_response()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self {
+                base,
+                log,
+                reviews,
+                fail_next_post,
+                server,
+            }
+        }
+
+        fn review_posts(&self) -> Vec<serde_json::Value> {
+            self.log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(method, path, _)| method == "POST" && path.ends_with("/reviews"))
+                .map(|(_, _, body)| body.clone())
+                .collect()
+        }
+
+        fn reset(&self) {
+            self.log.lock().unwrap().clear();
+            self.reviews.lock().unwrap().clear();
+            self.fail_next_post
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for ReviewStub {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn review_publish_posts_once_and_reconciles_after_ambiguous_failure() {
+        use std::sync::atomic::Ordering;
+
+        let stub = ReviewStub::start().await;
+        crate::bot::review::github::set_github_api_base_for_tests(&stub.base);
+        let client = reqwest::Client::new();
+        let body = serde_json::json!({
+            "commit_id": "review-head",
+            "body": "### Codasaurus\n\nplease fix the findings",
+            "event": "COMMENT",
+        });
+        let publish = || {
+            super::publish_pr_review(
+                &client,
+                "Bearer test",
+                "acme/repo",
+                7,
+                "review-head",
+                "findings",
+                &body,
+            )
+        };
+        let marker = crate::bot::review::github::review_marker("review-head", "findings");
+
+        // Happy path: one create, carrying the deterministic marker.
+        assert!(publish().await.unwrap());
+        assert_eq!(stub.review_posts().len(), 1);
+        let posts = stub.review_posts();
+        let posted = &posts[0];
+        assert!(posted["body"].as_str().is_some_and(|b| b.contains(&marker)));
+        assert_eq!(posted["commit_id"].as_str(), Some("review-head"));
+
+        // Ambiguous failure: the fake records the create then returns 502.
+        // Reconciliation must find that review instead of posting a second one.
+        stub.reset();
+        stub.fail_next_post.store(true, Ordering::SeqCst);
+        assert!(!publish().await.unwrap(), "failed POST must be reconciled");
+        assert_eq!(
+            stub.review_posts().len(),
+            1,
+            "create must not be blind-retried"
+        );
+
+        // Run the publish path again: the pre-check finds the marker and skips.
+        assert!(!publish().await.unwrap(), "second attempt must skip");
+        assert_eq!(stub.review_posts().len(), 1, "no duplicate review on rerun");
+
+        // Marker wins even when GitHub reports a different commit id.
+        stub.reviews.lock().unwrap()[0]["commit_id"] = serde_json::json!("normalised-sha");
+        assert!(
+            !publish().await.unwrap(),
+            "marker must outrank SHA matching"
+        );
+        assert_eq!(stub.review_posts().len(), 1);
+    }
 }
