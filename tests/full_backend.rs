@@ -3248,4 +3248,14 @@ async fn mcp_oauth_callback_rejects_another_users_pending_state() {
             .is_none(),
         "no token may be written for the initiator"
     );
+    assert!(
+        db::mcp_oauth::peek_state(&pool, &state_value)
+            .await
+            .unwrap()
+            .is_some(),
+        "a wrong user must not burn another user's pending flow"
+    );
+    db::mcp_oauth::consume_state(&pool, &state_value)
+        .await
+        .unwrap();
 }

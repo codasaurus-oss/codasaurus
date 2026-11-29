@@ -132,7 +132,9 @@ async fn callback(
     Query(query): Query<CallbackQuery>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let pending = db::mcp_oauth::consume_state(&state.pool, &query.state)
+    // Read before consuming: a mismatched user must get 403 without burning
+    // the initiator's pending flow.
+    let pending = db::mcp_oauth::peek_state(&state.pool, &query.state)
         .await?
         .ok_or_else(|| ApiError::bad_request("Invalid or expired OAuth state"))?;
     let current_owner = owner_id(&state, &headers).await?;
@@ -141,6 +143,9 @@ async fn callback(
             "OAuth state belongs to a different user",
         ));
     }
+    let pending = db::mcp_oauth::consume_state(&state.pool, &query.state)
+        .await?
+        .ok_or_else(|| ApiError::bad_request("Invalid or expired OAuth state"))?;
     let server = crate::mcp::list_servers(&state.pool)
         .await
         .into_iter()

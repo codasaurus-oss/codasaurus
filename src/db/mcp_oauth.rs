@@ -46,6 +46,18 @@ pub async fn save_state(
     Ok(())
 }
 
+/// Non-destructive read of a pending state, used to check ownership before
+/// consuming it. A wrong user must not burn another user's flow.
+pub async fn peek_state(pool: &DbPool, state: &str) -> Result<Option<OAuthState>, sqlx::Error> {
+    sqlx::query_as::<_, OAuthState>(
+        "SELECT * FROM mcp_oauth_states WHERE state = $1
+         AND created_at > now() - interval '10 minutes'",
+    )
+    .bind(state)
+    .fetch_optional(pool.as_pg())
+    .await
+}
+
 /// Single-use state consumption; states older than ten minutes are ignored.
 pub async fn consume_state(pool: &DbPool, state: &str) -> Result<Option<OAuthState>, sqlx::Error> {
     sqlx::query_as::<_, OAuthState>(
