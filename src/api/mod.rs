@@ -25,7 +25,10 @@ pub mod users;
 mod zitadel;
 
 use axum::middleware;
+use axum::routing::any;
 use axum::Router;
+
+use self::errors::ApiError;
 
 use crate::db::DbPool;
 use crate::redis::StateStore;
@@ -84,6 +87,12 @@ pub fn protected_router() -> Router<AppState> {
         .nest("/api/audit", audit::router())
         .nest("/api/users", users::router())
         .nest("/api/organizations", organizations::router())
+        .route("/api/{*rest}", any(api_not_found))
+}
+
+/// Unmatched API paths still pass through the protected router's layers.
+async fn api_not_found() -> ApiError {
+    ApiError::not_found("not_found")
 }
 
 /// Build the full API route tree. Prefer [`build_router`] when you have state

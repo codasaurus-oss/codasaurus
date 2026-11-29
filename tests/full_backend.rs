@@ -443,17 +443,40 @@ async fn public_endpoints_health_docs_branding() {
 async fn public_endpoints_spa_fallback_and_api_404() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = test_pool().await;
-    let app = app(pool).await;
+    let app = app(pool.clone()).await;
 
     let spa = call(&app, req("GET", "/some/unknown/path", None, None)).await;
     assert_eq!(spa.status, StatusCode::NOT_FOUND, "{}", spa.body);
 
-    let api_404 = call(&app, req("GET", "/api/some/unknown/path", None, None)).await;
-    assert_eq!(api_404.status, StatusCode::NOT_FOUND, "{}", api_404.body);
-    assert!(
-        api_404.body.contains("\"error\":\"not_found\""),
+    let unauthenticated = call(&app, req("GET", "/api/some/unknown/path", None, None)).await;
+    assert_eq!(
+        unauthenticated.status,
+        StatusCode::UNAUTHORIZED,
         "{}",
-        api_404.body
+        unauthenticated.body
+    );
+    assert!(
+        unauthenticated.body.contains("Authentication required"),
+        "{}",
+        unauthenticated.body
+    );
+
+    let (_email, token, _id) = seed_user(&pool, "viewer").await;
+    let authenticated = call(
+        &app,
+        req("GET", "/api/some/unknown/path", Some(&token), None),
+    )
+    .await;
+    assert_eq!(
+        authenticated.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        authenticated.body
+    );
+    assert!(
+        authenticated.body.contains("\"error\":\"not_found\""),
+        "{}",
+        authenticated.body
     );
 }
 
@@ -487,6 +510,11 @@ async fn public_endpoints_metrics_token_gate() {
 async fn public_endpoints_setup_status_and_github_manifest() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = test_pool().await;
+    // Other serialized tests seed owners; this case needs the pre-owner wizard path.
+    sqlx::query("DELETE FROM users WHERE role IN ('owner', 'admin')")
+        .execute(pool.as_pg())
+        .await
+        .unwrap();
     let app = app(pool.clone()).await;
 
     let status = call(&app, req("GET", "/api/setup/status", None, None)).await;
