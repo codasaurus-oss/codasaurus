@@ -110,6 +110,15 @@ the job's organization through repository lookup, installation authorization and
 GitHub installation status changes are applied and audited under the recorded installation owner.
 Repository discovery and review admission still use the instance workspace during the ownership cutover.
 
+Migration 0051 adds OIDC back-channel logout. Register
+`https://<codasaurus-host>/api/auth/oidc/backchannel-logout` on the OIDC application.
+After sign-in, sessions store the provider's session ID when the ID token includes one.
+A signed logout for that ID revokes the matching session. A signed subject-only logout
+revokes the account's provider sessions for that issuer. PostgreSQL records a cutoff so
+a delayed sign-in callback cannot recreate a session the provider has already ended.
+Existing sessions gain a provider session ID on their next sign-in.
+[ZITADEL back-channel logout setup](https://zitadel.com/docs/guides/integrate/back-channel-logout)
+
 ## Deploy and verify
 
 Take a database snapshot before deploying. SQLx applies the migration in one transaction. The

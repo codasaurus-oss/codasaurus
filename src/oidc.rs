@@ -115,6 +115,8 @@ fn id_token_from_response(response: &TokenResponse) -> Result<&str> {
 #[derive(Debug, Deserialize)]
 struct IdClaims {
     sub: String,
+    sid: Option<String>,
+    iat: i64,
     aud: serde_json::Value,
     azp: Option<String>,
     email: Option<String>,
@@ -131,7 +133,18 @@ struct UserInfoClaims {
 pub(crate) struct VerifiedIdentity {
     pub issuer: String,
     pub subject: String,
+    pub session_id: Option<String>,
+    pub issued_at: i64,
     pub verified_email: Option<String>,
+}
+
+pub(crate) const MAX_SIGN_IN_TOKEN_AGE_SECS: i64 = 900;
+const LOGOUT_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
+
+pub(crate) struct VerifiedLogout {
+    pub subject: Option<String>,
+    pub session_id: Option<String>,
+    pub issued_at: i64,
 }
 
 fn generate_pkce() -> (String, String) {
@@ -258,6 +271,31 @@ async fn identity_from_verified_jwt(
     token: &str,
     jwks_uri: &str,
 ) -> Result<VerifiedIdentity> {
+    let claims = verify_provider_jwt(cfg, token, jwks_uri).await?;
+    if claims.get("events").is_some() {
+        bail!("OIDC security event token cannot be used for sign-in");
+    }
+    identity_from_claims(cfg, serde_json::from_value(claims)?)
+}
+
+pub(crate) async fn verify_logout_token(cfg: &OidcConfig, token: &str) -> Result<VerifiedLogout> {
+    if decode_header(token)?.alg != jsonwebtoken::Algorithm::RS256 {
+        bail!("unsupported OIDC logout signing algorithm");
+    }
+    let discovery = discover(cfg).await?;
+    let jwks_uri = discovery
+        .jwks_uri
+        .as_deref()
+        .context("OIDC discovery missing jwks_uri")?;
+    let claims = verify_provider_jwt(cfg, token, jwks_uri).await?;
+    logout_from_claims(&claims, chrono::Utc::now().timestamp())
+}
+
+async fn verify_provider_jwt(
+    cfg: &OidcConfig,
+    token: &str,
+    jwks_uri: &str,
+) -> Result<serde_json::Value> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()?;
@@ -282,14 +320,71 @@ async fn identity_from_verified_jwt(
     let mut validation = Validation::new(alg);
     validation.set_issuer(std::slice::from_ref(&cfg.issuer));
     validation.set_audience(std::slice::from_ref(&cfg.client_id));
-    validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+    validation.set_required_spec_claims(&["exp", "iss", "aud"]);
 
-    let data = decode::<IdClaims>(token, &key, &validation).context("JWT signature verify")?;
-    identity_from_claims(cfg, data.claims)
+    let data =
+        decode::<serde_json::Value>(token, &key, &validation).context("JWT signature verify")?;
+    Ok(data.claims)
+}
+
+fn logout_from_claims(claims: &serde_json::Value, now: i64) -> Result<VerifiedLogout> {
+    if claims.get("nonce").is_some()
+        || !claims["events"][LOGOUT_EVENT].is_object()
+        || !claims["jti"].as_str().is_some_and(valid_identifier)
+    {
+        bail!("invalid OIDC logout claims");
+    }
+    let issued_at = claims["iat"]
+        .as_i64()
+        .context("OIDC logout is missing its issuance time")?;
+    validate_issuance_time(issued_at, now)?;
+    let subject = optional_identifier(claims, "sub")?;
+    let session_id = optional_identifier(claims, "sid")?;
+    if subject.is_none() && session_id.is_none() {
+        bail!("OIDC logout requires sub or sid");
+    }
+    Ok(VerifiedLogout {
+        subject,
+        session_id,
+        issued_at,
+    })
+}
+
+fn optional_identifier(claims: &serde_json::Value, key: &str) -> Result<Option<String>> {
+    claims
+        .get(key)
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|value| valid_identifier(value))
+                .map(str::to_owned)
+                .context("invalid OIDC identifier")
+        })
+        .transpose()
+}
+
+fn valid_identifier(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 255
+}
+
+fn validate_issuance_time(issued_at: i64, now: i64) -> Result<()> {
+    if issued_at <= 0
+        || issued_at > now.saturating_add(60)
+        || issued_at < now.saturating_sub(MAX_SIGN_IN_TOKEN_AGE_SECS)
+    {
+        bail!("invalid OIDC token issuance time");
+    }
+    Ok(())
 }
 
 fn identity_from_claims(cfg: &OidcConfig, claims: IdClaims) -> Result<VerifiedIdentity> {
-    if claims.sub.trim().is_empty() || claims.sub.len() > 255 {
+    validate_issuance_time(claims.iat, chrono::Utc::now().timestamp())?;
+    if !valid_identifier(&claims.sub)
+        || claims
+            .sid
+            .as_deref()
+            .is_some_and(|sid| !valid_identifier(sid))
+    {
         bail!("invalid OIDC subject");
     }
     let multiple_audiences = claims.aud.as_array().is_some_and(|values| values.len() > 1);
@@ -304,6 +399,8 @@ fn identity_from_claims(cfg: &OidcConfig, claims: IdClaims) -> Result<VerifiedId
     Ok(VerifiedIdentity {
         issuer: cfg.issuer.clone(),
         subject: claims.sub,
+        session_id: claims.sid,
+        issued_at: claims.iat,
         verified_email: verified_email(claims.email, claims.email_verified),
     })
 }
@@ -360,6 +457,8 @@ mod tests {
     fn subject_is_required_and_enrollment_email_must_be_verified() {
         let claims = |sub: &str, email_verified| IdClaims {
             sub: sub.into(),
+            sid: None,
+            iat: chrono::Utc::now().timestamp(),
             aud: serde_json::json!(["client", "project"]),
             azp: Some("client".into()),
             email: Some("Member@Example.Test".into()),
@@ -377,5 +476,110 @@ mod tests {
         let mut wrong_client = claims("subject", Some(true));
         wrong_client.azp = None;
         assert!(identity_from_claims(&config(), wrong_client).is_err());
+    }
+
+    #[test]
+    fn logout_claims_require_event_purpose_freshness_and_session_or_subject() {
+        let now = 1800000000;
+        let mut claims = serde_json::json!({
+            "sid": "provider-session", "iat": now, "jti": "event-id",
+            "events": { (LOGOUT_EVENT): {} }
+        });
+        let logout = logout_from_claims(&claims, now).unwrap();
+        assert_eq!(logout.session_id.as_deref(), Some("provider-session"));
+        assert!(logout.subject.is_none());
+        assert!(logout_from_claims(&claims, now + MAX_SIGN_IN_TOKEN_AGE_SECS + 1).is_err());
+        claims["nonce"] = serde_json::Value::Null;
+        assert!(logout_from_claims(&claims, now).is_err());
+        claims.as_object_mut().unwrap().remove("nonce");
+        claims.as_object_mut().unwrap().remove("sid");
+        assert!(logout_from_claims(&claims, now).is_err());
+        claims["sub"] = serde_json::json!("provider-account");
+        assert!(logout_from_claims(&claims, now).is_ok());
+        claims["events"][LOGOUT_EVENT] = serde_json::json!(true);
+        assert!(logout_from_claims(&claims, now).is_err());
+    }
+
+    #[tokio::test]
+    async fn logout_token_verifies_signature_issuer_and_audience() -> anyhow::Result<()> {
+        use axum::{routing::get, Json, Router};
+        use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+        use rsa::{
+            pkcs1::{EncodeRsaPrivateKey, LineEnding},
+            traits::PublicKeyParts,
+        };
+
+        let mut rng = rand10::rngs::SysRng;
+        let key = rsa::PrivateKey::new(&mut rng, 2048)?;
+        let pem = key.to_pkcs1_pem(LineEnding::LF)?;
+        let encoder = EncodingKey::from_rsa_pem(pem.as_bytes())?;
+        let base64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let keyset = serde_json::json!({"keys": [{
+            "kty": "RSA", "kid": "logout-fixture", "alg": "RS256",
+            "n": base64.encode(key.n().to_be_bytes_trimmed_vartime()), "e": base64.encode(key.e().to_be_bytes_trimmed_vartime())
+        }]});
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let issuer = format!("http://{}", listener.local_addr()?);
+        let metadata = serde_json::json!({
+            "authorization_endpoint": format!("{issuer}/authorize"),
+            "token_endpoint": format!("{issuer}/token"),
+            "jwks_uri": format!("{issuer}/keys"),
+        });
+        let server = tokio::spawn(async move {
+            let router = Router::new()
+                .route(
+                    "/.well-known/openid-configuration",
+                    get(move || {
+                        let metadata = metadata.clone();
+                        async move { Json(metadata) }
+                    }),
+                )
+                .route(
+                    "/keys",
+                    get(move || {
+                        let keyset = keyset.clone();
+                        async move { Json(keyset) }
+                    }),
+                );
+            axum::serve(listener, router).await
+        });
+
+        let mut cfg = config();
+        cfg.issuer = issuer.clone();
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("logout-fixture".into());
+        let now = chrono::Utc::now().timestamp();
+        let mut claims = serde_json::json!({
+            "iss": issuer, "aud": cfg.client_id, "iat": now, "exp": now + 300,
+            "jti": "logout-event", "sid": "one-session", "events": { (LOGOUT_EVENT): {} },
+        });
+        let valid = encode(&header, &claims, &encoder)?;
+        let verified = verify_logout_token(&cfg, &valid).await?;
+        assert_eq!(verified.session_id.as_deref(), Some("one-session"));
+        let wrong_signature = encode(
+            &header,
+            &claims,
+            &EncodingKey::from_rsa_pem(
+                rsa::PrivateKey::new(&mut rng, 2048)?
+                    .to_pkcs1_pem(LineEnding::LF)?
+                    .as_bytes(),
+            )?,
+        )?;
+        assert!(verify_logout_token(&cfg, &wrong_signature).await.is_err());
+        claims["iss"] = serde_json::json!("https://unrelated.example.test");
+        assert!(
+            verify_logout_token(&cfg, &encode(&header, &claims, &encoder)?)
+                .await
+                .is_err()
+        );
+        claims["iss"] = serde_json::json!(issuer);
+        claims["aud"] = serde_json::json!("another-client");
+        assert!(
+            verify_logout_token(&cfg, &encode(&header, &claims, &encoder)?)
+                .await
+                .is_err()
+        );
+        server.abort();
+        Ok(())
     }
 }

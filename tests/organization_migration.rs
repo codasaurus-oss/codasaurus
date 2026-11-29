@@ -154,7 +154,7 @@ async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyho
         .await?;
     for migration in FILE_MIGRATOR
         .iter()
-        .filter(|migration| (35..=50).contains(&migration.version))
+        .filter(|migration| (35..=51).contains(&migration.version))
     {
         sqlx::raw_sql(&migration.sql).execute(&mut *tx).await?;
     }

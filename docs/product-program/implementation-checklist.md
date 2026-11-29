@@ -24,7 +24,7 @@ The completion count measures closed packages. Packages differ in scope and effo
 
 - [ ] **M1-01 · In progress · Organization schema** — Core records have ownership constraints. Sessions, invitations, audit, review comments and SHA claims support multiple organizations. Workers resolve repositories and installation authorization in the job's organization. Finish repository discovery, review admission and the remaining tenant stores.
 - [ ] **M1-02 · In progress · Membership authorization** — Members can create and switch workspaces. Roster changes use the selected organization and retain the account's other memberships. Finish scoped repository sync, team/repository assignments and the remaining protected resources.
-- [ ] **M1-03 · In progress · ZITADEL lifecycle** — Verified email invitations enroll users in the invited workspace. Signed provider events handle deactivation, reactivation and removal, with durable session revocation. Finish federated logout and live ZITADEL journeys.
+- [ ] **M1-03 · In progress · ZITADEL lifecycle** — Verified email invitations enroll users in the invited workspace. Signed provider events handle deactivation, reactivation and removal. Signed back-channel logout targets the provider session or subject. Verify the live ZITADEL journeys.
 - [ ] **M1-04 · Pending · Tenant defense in depth** — Add transaction-scoped RLS and separate database roles. Prove isolation independently at the application and database layers.
 
 ## M2 · Onboarding and GitHub
@@ -67,8 +67,8 @@ The completion count measures closed packages. Packages differ in scope and effo
 
 - **GitHub check recovery** · Migration 0045 checkpoints check output with the review and lets queued retries publish from that snapshot. The fresh PostgreSQL test and populated-schema upgrade passed. [Migration runbook](../operations/organization-migration.md)
 - **M1 workspace isolation** · Fresh PostgreSQL through 0048 and the populated-schema upgrade passed. A real Chromium journey verified bootstrap, sign-in, workspace creation and switching, and secondary workspace access boundaries. The OIDC enrollment regression exercised a verified identity fixture.
-- **M1 provider and worker isolation** · Fresh PostgreSQL through 0050 and the populated-schema upgrade passed. Signed ZITADEL fixtures verified issuer isolation, session revocation, and event ordering. Two-organization fixtures verified review state isolation and installation audit ownership.
-- **Backend and frontend** · 510 Rust tests, strict Clippy, 151 frontend tests, the SPA build, and eight browser journeys with mocked APIs passed.
+- **M1 provider and worker isolation** · Fresh PostgreSQL through 0051 and the populated-schema upgrade passed. Signed ZITADEL fixtures verified issuer isolation, session revocation, and event ordering. OIDC logout fixtures verified token signature, issuer, audience and delayed callback rejection. Two-organization fixtures verified review state isolation and installation audit ownership.
+- **Backend and frontend** · 513 Rust tests, strict Clippy, the locked release build, 151 frontend tests, the SPA build, and eight browser journeys with mocked APIs passed.
 - **Deployment** · The earlier Compose image served the dashboard and a ready backend. Live GitHub and ZITADEL acceptance remains pending.
 
 Pricing, payments and billing are deferred. Post-GA expansion is tracked separately in the [execution plan](execution-plan.md#post-ga-expansion-p3).

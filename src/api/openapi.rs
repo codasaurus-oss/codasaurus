@@ -48,6 +48,7 @@ use utoipa::OpenApi;
         crate::api::auth::oidc_status,
         crate::api::auth::oidc_login,
         crate::api::auth::oidc_callback,
+        crate::api::auth::oidc_backchannel_logout,
         crate::api::zitadel::receive_event,
         crate::api::auth::invite_info,
         crate::api::auth::accept_invite,

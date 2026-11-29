@@ -125,8 +125,9 @@ Status: OIDC account resolution uses verified issuer and subject. Verified email
 accounts only in the invited organizations. Multiple outstanding invitations for one workspace
 are consumed together. The [migration runbook](../operations/organization-migration.md) covers
 legacy account linking and signed ZITADEL events. Migration 0049 handles provider deactivation,
-reactivation and removal with a persisted event sequence and session revocation. Federated logout
-and live ZITADEL verification remain open.
+reactivation and removal with a persisted event sequence and session revocation. Migration 0051
+handles signed OIDC back-channel logout by provider session or subject and blocks delayed
+callbacks from recreating revoked sessions. Live ZITADEL verification remains open.
 
 Dependencies: M1-01, M1-02
 

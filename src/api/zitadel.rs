@@ -152,10 +152,19 @@ mod tests {
                 Some(email.clone())
             );
         }
-        let first_session = sessions::create_oidc_session(&pool, &email, issuer, &subject).await?;
+        let first_session =
+            sessions::create_oidc_session(&pool, &email, issuer, &subject, None, 1800000000)
+                .await?;
         let unattributed_session = sessions::create_session(&pool, &email).await?;
-        let other_session =
-            sessions::create_oidc_session(&pool, &other_email, other_issuer, &subject).await?;
+        let other_session = sessions::create_oidc_session(
+            &pool,
+            &other_email,
+            other_issuer,
+            &subject,
+            None,
+            1800000000,
+        )
+        .await?;
         let now = 1800000000;
         let send = async |name: &str, sequence, timestamp| {
             let (headers, body) = event(&subject, name, sequence, timestamp);
@@ -190,13 +199,15 @@ mod tests {
             None
         );
         assert!(
-            sessions::create_oidc_session(&pool, &email, issuer, &subject)
+            sessions::create_oidc_session(&pool, &email, issuer, &subject, None, 1800000000)
                 .await
                 .is_err()
         );
 
         assert!(send("user.reactivated", 3, now).await.is_ok());
-        let new_session = sessions::create_oidc_session(&pool, &email, issuer, &subject).await?;
+        let new_session =
+            sessions::create_oidc_session(&pool, &email, issuer, &subject, None, 1800000000)
+                .await?;
         assert!(send("user.deactivated", 2, now).await.is_ok());
         assert_eq!(
             sessions::get_session(&pool, &new_session).await?,
@@ -206,7 +217,7 @@ mod tests {
         assert!(send("user.reactivated", 5, now).await.is_ok());
         assert_eq!(sessions::get_session(&pool, &new_session).await?, None);
         assert!(
-            sessions::create_oidc_session(&pool, &email, issuer, &subject)
+            sessions::create_oidc_session(&pool, &email, issuer, &subject, None, 1800000000)
                 .await
                 .is_err()
         );

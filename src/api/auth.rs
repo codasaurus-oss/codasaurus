@@ -83,6 +83,10 @@ pub fn router() -> Router<AppState> {
         .route("/oidc/login", get(oidc_login))
         .route("/oidc/callback", get(oidc_callback))
         .route(
+            "/oidc/backchannel-logout",
+            post(oidc_backchannel_logout).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
             "/zitadel/events",
             post(super::zitadel::receive_event)
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
@@ -370,10 +374,16 @@ pub(crate) async fn oidc_callback(
     .ok_or_else(|| {
         ApiError::forbidden("Sign-in requires a linked account or a verified invited email")
     })?;
-    let token =
-        db::sessions::create_oidc_session(&state.pool, &email, &identity.issuer, &identity.subject)
-            .await
-            .map_err(session_error)?;
+    let token = db::sessions::create_oidc_session(
+        &state.pool,
+        &email,
+        &identity.issuer,
+        &identity.subject,
+        identity.session_id.as_deref(),
+        identity.issued_at,
+    )
+    .await
+    .map_err(session_error)?;
     let session_user = db::sessions::get_session_user(&state.pool, &token)
         .await?
         .ok_or_else(|| ApiError::unauthorized("Authentication required"))?;
@@ -394,6 +404,30 @@ pub(crate) async fn oidc_callback(
             (header::LOCATION, "/#/app/dashboard".into()),
         ],
     ))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct BackchannelLogoutBody {
+    logout_token: String,
+}
+
+#[utoipa::path(post, path = "/api/auth/oidc/backchannel-logout", tag = "auth",
+    responses((status = 200, description = "Provider session signed out"),
+              (status = 400, description = "Invalid logout token")))]
+pub(crate) async fn oidc_backchannel_logout(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
+    axum::Form(body): axum::Form<BackchannelLogoutBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let config = crate::oidc::OidcConfig::from_env()
+        .ok_or_else(|| ApiError::not_found("OIDC is not configured"))?;
+    super::rate_limit::check_webhook_rate_limit(&state.redis, peer.ip(), &headers).await?;
+    let logout = crate::oidc::verify_logout_token(&config, &body.logout_token)
+        .await
+        .map_err(|_| ApiError::bad_request("Invalid OIDC logout token"))?;
+    db::sessions::revoke_oidc_sessions(&state.pool, &config.issuer, &logout).await?;
+    Ok((StatusCode::OK, [(header::CACHE_CONTROL, "no-store")]))
 }
 
 pub(super) fn invite_requires_oidc(organization_id: &str) -> bool {
