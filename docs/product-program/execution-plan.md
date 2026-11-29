@@ -128,7 +128,9 @@ are consumed together. The [migration runbook](../operations/organization-migrat
 legacy account linking and signed ZITADEL events. Migration 0049 handles provider deactivation,
 reactivation and removal with a persisted event sequence and session revocation. Migration 0051
 handles signed OIDC back-channel logout by provider session or subject and blocks delayed
-callbacks from recreating revoked sessions. Live ZITADEL verification remains open.
+callbacks from recreating revoked sessions. Chromium with ZITADEL v4.20.2 verified sign-in,
+workspace creation and switching, verified invite enrollment, and session revocation on local
+membership removal. Live provider-initiated revocation remains open.
 
 Dependencies: M1-01, M1-02
 

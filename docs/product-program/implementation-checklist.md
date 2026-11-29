@@ -24,7 +24,7 @@ The completion count measures closed packages. Packages differ in scope and effo
 
 - [ ] **M1-01 · In progress · Organization schema** — Core records have ownership constraints. Sessions, invitations, audit, review comments, SHA claims and learning feedback support multiple organizations. Workers resolve repositories, installation authorization and learning rules in the job's organization. Finish repository discovery, review admission and the remaining tenant stores.
 - [ ] **M1-02 · In progress · Membership authorization** — Members can create and switch workspaces. Roster changes use the selected organization and retain the account's other memberships. Finish scoped repository sync, team/repository assignments and the remaining protected resources.
-- [ ] **M1-03 · In progress · ZITADEL lifecycle** — Verified email invitations enroll users in the invited workspace. Signed provider events handle deactivation, reactivation and removal. Signed back-channel logout targets the provider session or subject. Verify the live ZITADEL journeys.
+- [ ] **M1-03 · In progress · ZITADEL lifecycle** — Real ZITADEL sign-in, workspace creation, invitation enrollment and Codasaurus membership revocation passed. Signed provider events handle deactivation, reactivation and removal. Signed back-channel logout targets the provider session or subject. Verify live provider-initiated revocation.
 - [ ] **M1-04 · Pending · Tenant defense in depth** — Add transaction-scoped RLS and separate database roles. Prove isolation independently at the application and database layers.
 
 ## M2 · Onboarding and GitHub
@@ -70,6 +70,7 @@ The completion count measures closed packages. Packages differ in scope and effo
 - **M1 provider and worker isolation** · Fresh PostgreSQL through 0051 and the populated-schema upgrade passed. Signed ZITADEL fixtures verified issuer isolation, session revocation, and event ordering. OIDC logout fixtures verified token signature, issuer, audience and delayed callback rejection. Two-organization fixtures verified review state isolation and installation audit ownership.
 - **M1 learning isolation** · A fresh PostgreSQL install and a populated version 32 upgrade passed through 0052. The HTTP suite confirmed that workspaces can share a rule ID or dismissal fingerprint while keeping approval and dismissal state independent.
 - **M1 repository discovery** · The signed webhook regression confirmed that an active installation can discover a paused repository for its workspace. A detach delivery leaves a mismatched legacy repository untouched.
+- **M1 live identity** · Chromium completed the authorization code flow with ZITADEL v4.20.2. A signed-in user created and selected a workspace, a verified invitee gained only that membership, and workspace removal revoked the invitee's session.
 - **Backend and frontend** · 514 Rust tests, strict Clippy, 151 frontend tests, the SPA build, and eight browser journeys with mocked APIs passed.
 - **Deployment** · The earlier Compose image served the dashboard and a ready backend. Live GitHub and ZITADEL acceptance remains pending.
 
