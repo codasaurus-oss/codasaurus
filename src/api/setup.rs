@@ -1313,7 +1313,7 @@ pub(crate) async fn setup_github(
         host,
         port,
     });
-    bot::ensure_review_worker(state.pool.clone());
+    bot::ensure_review_worker(state.pool.clone(), bot::shutdown_receiver());
 
     Ok(Json(SetupResponse {
         status: "ok".into(),
@@ -1565,7 +1565,7 @@ pub(crate) async fn github_callback(
         port,
     });
     // Wizard-first installs often boot without credentials; start workers now if not yet running.
-    bot::ensure_review_worker(state.pool.clone());
+    bot::ensure_review_worker(state.pool.clone(), bot::shutdown_receiver());
 
     let install_url = format!("https://github.com/apps/{slug}/installations/new");
 

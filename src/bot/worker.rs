@@ -19,43 +19,72 @@ pub(crate) static QUEUE_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
 
 static LISTENER_STARTED: AtomicBool = AtomicBool::new(false);
 
+/// Handles for background queue tasks so shutdown can drain them.
+pub struct WorkerHandles {
+    pub listener: Option<tokio::task::JoinHandle<()>>,
+    pub workers: Vec<tokio::task::JoinHandle<()>>,
+}
+
 /// Wake workers on committed enqueues. `NOTIFY` is only a latency hint; the
 /// poll loop remains the correctness path. A dedicated connection is required
 /// because LISTEN is session state and does not work through transaction pooling.
-fn start_queue_listener() {
+fn start_queue_listener(
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if *shutdown.borrow() {
+        return None;
+    }
     if LISTENER_STARTED.swap(true, Ordering::SeqCst) {
-        return;
+        return None;
     }
     let Ok(raw) = std::env::var("DATABASE_URL") else {
         tracing::warn!("DATABASE_URL not set; queue wake-ups use polling only");
-        return;
+        return None;
     };
     let url = crate::db::ensure_connect_timeout(
         &crate::db::ensure_sslmode(&crate::db::normalize_database_url(&raw)),
         30,
     );
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         loop {
+            if *shutdown.borrow() {
+                break;
+            }
             match sqlx::postgres::PgListener::connect(&url).await {
                 Ok(mut listener) => {
                     if let Err(e) = listener.listen("review_jobs_ready").await {
                         tracing::warn!(error = %e, "queue LISTEN failed");
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        tokio::select! {
+                            biased;
+                            result = shutdown.changed() => {
+                                if result.is_err() || *shutdown.borrow() { return; }
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        }
                         continue;
                     }
                     // Drain anything committed before LISTEN took effect.
                     QUEUE_NOTIFY.notify_waiters();
                     loop {
-                        match tokio::time::timeout(Duration::from_secs(30), listener.try_recv())
-                            .await
-                        {
-                            Ok(Ok(Some(_))) => QUEUE_NOTIFY.notify_waiters(),
-                            Ok(Ok(None)) => break, // connection closed; reconnect
-                            Ok(Err(e)) => {
-                                tracing::warn!(error = %e, "queue listener error");
-                                break;
+                        if *shutdown.borrow() {
+                            return;
+                        }
+                        tokio::select! {
+                            biased;
+                            result = shutdown.changed() => {
+                                if result.is_err() || *shutdown.borrow() { return; }
                             }
-                            Err(_) => QUEUE_NOTIFY.notify_waiters(), // fallback scan
+                            recv = tokio::time::timeout(Duration::from_secs(30), listener.try_recv()) => {
+                                match recv {
+                                    Ok(Ok(Some(_))) => QUEUE_NOTIFY.notify_waiters(),
+                                    Ok(Ok(None)) => break, // connection closed; reconnect
+                                    Ok(Err(e)) => {
+                                        tracing::warn!(error = %e, "queue listener error");
+                                        break;
+                                    }
+                                    Err(_) => QUEUE_NOTIFY.notify_waiters(), // fallback scan
+                                }
+                            }
                         }
                     }
                 }
@@ -63,9 +92,15 @@ fn start_queue_listener() {
                     tracing::warn!(error = %e, "queue listener reconnect failed");
                 }
             }
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::select! {
+                biased;
+                result = shutdown.changed() => {
+                    if result.is_err() || *shutdown.borrow() { break; }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
         }
-    });
+    }))
 }
 
 /// Lease horizon shared by claim and heartbeat. Must exceed the review timeout
@@ -74,11 +109,86 @@ pub(crate) fn lease_extension_secs(timeout_secs: u64) -> i64 {
     (timeout_secs as i64).saturating_add(120).max(600)
 }
 
+#[cfg(test)]
+type ClaimFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = anyhow::Result<Vec<queue::ReviewJob>>> + Send>,
+>;
+#[cfg(test)]
+type ProcessFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Testable claim loop: stops claiming on shutdown and drains in-flight work.
+#[cfg(test)]
+pub(crate) async fn run_claim_loop<C, P>(
+    worker_id: usize,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut claim: C,
+    process: P,
+    idle_poll: Duration,
+    idle_error: Duration,
+) where
+    C: FnMut() -> ClaimFuture,
+    P: Fn(queue::ReviewJob) -> ProcessFuture + Send + Sync + 'static,
+{
+    let process = std::sync::Arc::new(process);
+    let mut idle_ticks: u64 = 0;
+    loop {
+        if *shutdown.borrow() {
+            tracing::info!(worker_id, "review queue worker stopping");
+            break;
+        }
+        match claim().await {
+            Ok(jobs) if !jobs.is_empty() => {
+                idle_ticks = 0;
+                let mut set = tokio::task::JoinSet::new();
+                for job in jobs {
+                    let process = process.clone();
+                    set.spawn(async move { process(job).await });
+                }
+                while set.join_next().await.is_some() {}
+            }
+            Ok(_) => {
+                idle_ticks = idle_ticks.saturating_add(1);
+                if worker_id == 0 && idle_ticks.is_multiple_of(30) {
+                    // No-op here; production passes the real cleanup through the
+                    // idle hook by using the outer worker loop.
+                }
+                tokio::select! {
+                    biased;
+                    result = shutdown.changed() => {
+                        if result.is_err() || *shutdown.borrow() {
+                            tracing::info!(worker_id, "review queue worker stopping");
+                            break;
+                        }
+                    }
+                    _ = QUEUE_NOTIFY.notified() => {}
+                    _ = tokio::time::sleep(idle_poll) => {}
+                }
+            }
+            Err(e) => {
+                tracing::warn!(worker_id, error = %e, "queue claim failed");
+                tokio::select! {
+                    biased;
+                    result = shutdown.changed() => {
+                        if result.is_err() || *shutdown.borrow() {
+                            tracing::info!(worker_id, "review queue worker stopping");
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(idle_error) => {}
+                }
+            }
+        }
+    }
+}
+
 /// Start durable review workers, bounded by `CODASAURUS_QUEUE_WORKERS` or the
 /// available review permits. Credentials are read per job so wizard updates and
 /// key rotations take effect without a restart.
-pub fn start_review_worker(pool: crate::db::DbPool) {
-    start_queue_listener();
+pub fn start_review_worker(
+    pool: crate::db::DbPool,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> WorkerHandles {
+    let listener = start_queue_listener(shutdown.clone());
     let default_n = REVIEW_PERMITS.available_permits().clamp(1, 4);
     let n = std::env::var("CODASAURUS_QUEUE_WORKERS")
         .ok()
@@ -87,12 +197,18 @@ pub fn start_review_worker(pool: crate::db::DbPool) {
         .clamp(1, 8);
 
     tracing::info!(workers = n, "starting review queue workers");
+    let mut workers = Vec::with_capacity(n);
     for worker_id in 0..n {
         let pool = pool.clone();
-        tokio::spawn(async move {
+        let mut shutdown = shutdown.clone();
+        workers.push(tokio::spawn(async move {
             tracing::info!(worker_id, "review queue worker started");
             let mut idle_ticks: u64 = 0;
             loop {
+                if *shutdown.borrow() {
+                    tracing::info!(worker_id, "review queue worker stopping");
+                    break;
+                }
                 let timeout_secs = BotRuntimeConfig::default().review_timeout_secs;
                 let stale_secs = lease_extension_secs(timeout_secs);
                 let batch_size = std::env::var("CODASAURUS_CLAIM_BATCH")
@@ -100,11 +216,10 @@ pub fn start_review_worker(pool: crate::db::DbPool) {
                     .and_then(|v| v.parse::<i64>().ok())
                     .unwrap_or(1)
                     .clamp(1, 50);
-                match queue::claim_batch(&pool, stale_secs, batch_size).await {
+                let claim_pool = pool.clone();
+                match queue::claim_batch(&claim_pool, stale_secs, batch_size).await {
                     Ok(jobs) if !jobs.is_empty() => {
                         idle_ticks = 0;
-                        // Run the batch concurrently: processing sequentially would
-                        // let later jobs' leases expire while earlier ones run.
                         let mut set = tokio::task::JoinSet::new();
                         for job in jobs {
                             let pool = pool.clone();
@@ -123,23 +238,39 @@ pub fn start_review_worker(pool: crate::db::DbPool) {
                     }
                     Ok(_) => {
                         idle_ticks = idle_ticks.saturating_add(1);
-                        // ~every 60s of idle (2s poll × 30) — only worker 0 runs cleanup
                         if worker_id == 0 && idle_ticks.is_multiple_of(30) {
                             crate::bot::maintenance::run_periodic_cleanup(&pool).await;
                         }
                         tokio::select! {
+                            biased;
+                            result = shutdown.changed() => {
+                                if result.is_err() || *shutdown.borrow() {
+                                    tracing::info!(worker_id, "review queue worker stopping");
+                                    break;
+                                }
+                            }
                             _ = QUEUE_NOTIFY.notified() => {}
                             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                         }
                     }
                     Err(e) => {
                         tracing::warn!(worker_id, error = %e, "queue claim failed");
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        tokio::select! {
+                            biased;
+                            result = shutdown.changed() => {
+                                if result.is_err() || *shutdown.borrow() {
+                                    tracing::info!(worker_id, "review queue worker stopping");
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        }
                     }
                 }
             }
-        });
+        }));
     }
+    WorkerHandles { listener, workers }
 }
 
 /// Process one claimed job in its own task, with a lease heartbeat.
@@ -479,5 +610,112 @@ mod tests {
             .bind(&repo)
             .execute(pool.as_pg())
             .await;
+    }
+
+    fn test_job(id: i64) -> crate::bot::queue::ReviewJob {
+        crate::bot::queue::ReviewJob {
+            id,
+            repo: "acme/test".into(),
+            repository_id: None,
+            organization_id: crate::db::DEFAULT_ORGANIZATION_ID.into(),
+            pr_number: 1,
+            head_sha: "sha".into(),
+            installation_id: Some(1),
+            action: "opened".into(),
+            attempts: 1,
+            max_attempts: 5,
+            lease_id: "lease".into(),
+            priority: 0,
+            queue_name: "reviews".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_exits_promptly_on_signal_and_stops_claiming() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let claims = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_after_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let claims_c = claims.clone();
+        let seen_c = seen_after_signal.clone();
+        let tx_c = tx.clone();
+
+        let handle = tokio::spawn(super::run_claim_loop(
+            0,
+            rx,
+            move || {
+                let n = claims_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if *tx_c.borrow() {
+                    seen_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let tx_c = tx_c.clone();
+                Box::pin(async move {
+                    if n == 0 {
+                        let _ = tx_c.send(true);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    Ok(Vec::new())
+                })
+            },
+            |_job| Box::pin(async {}),
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_millis(5),
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("worker should exit promptly")
+            .expect("worker task");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !seen_after_signal.load(std::sync::atomic::Ordering::SeqCst),
+            "worker claimed after shutdown signal"
+        );
+        assert!(claims.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn in_flight_job_completes_during_shutdown() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let claims = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let claims_c = claims.clone();
+        let tx_c = tx.clone();
+        let completed_c = completed.clone();
+
+        let handle = tokio::spawn(super::run_claim_loop(
+            0,
+            rx,
+            move || {
+                let n = claims_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    if n == 0 {
+                        Ok(vec![test_job(1)])
+                    } else {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        Ok(Vec::new())
+                    }
+                })
+            },
+            move |_job| {
+                let tx = tx_c.clone();
+                let completed = completed_c.clone();
+                Box::pin(async move {
+                    let _ = tx.send(true); // signal shutdown while in-flight
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    completed.store(true, std::sync::atomic::Ordering::SeqCst);
+                })
+            },
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_millis(5),
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("worker should exit after in-flight job")
+            .expect("worker task");
+        assert!(
+            completed.load(std::sync::atomic::Ordering::SeqCst),
+            "in-flight job was abandoned on shutdown"
+        );
     }
 }

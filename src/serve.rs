@@ -136,7 +136,9 @@ pub async fn serve(
         .await?;
     }
 
-    let app = build_router(pool.clone(), redis, bot_config);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    bot::install_shutdown_receiver(shutdown_rx.clone());
+    let app = build_router_with_shutdown(pool.clone(), redis, bot_config, shutdown_rx);
 
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     println!("  Codasaurus server listening on http://{addr}");
@@ -149,7 +151,10 @@ pub async fn serve(
     .with_graceful_shutdown(shutdown_signal())
     .await?;
 
-    // Drain the pool so Postgres sees clean disconnects on deploy/restart.
+    // HTTP drained. Stop claiming new jobs, let in-flight work finish, then close pool.
+    let _ = shutdown_tx.send(true);
+    let drain_secs = crate::env::u64("CODASAURUS_SHUTDOWN_DRAIN_SECS", 120).max(1);
+    bot::drain_workers(&pool, Duration::from_secs(drain_secs)).await;
     pool.close().await;
     tracing::info!("database pool closed");
     telemetry.shutdown();
@@ -160,6 +165,15 @@ pub fn build_router(
     pool: crate::db::DbPool,
     redis: StateStore,
     bot_config: Option<bot::BotConfig>,
+) -> Router {
+    build_router_with_shutdown(pool, redis, bot_config, bot::shutdown_receiver())
+}
+
+pub fn build_router_with_shutdown(
+    pool: crate::db::DbPool,
+    redis: StateStore,
+    bot_config: Option<bot::BotConfig>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Router {
     let state = AppState {
         pool: pool.clone(),
@@ -190,7 +204,7 @@ pub fn build_router(
     bot::set_bot_config(bot_cfg.clone());
     // Always start workers so wizard-first deploys drain the queue after GitHub setup
     // without requiring a process restart. Workers reload credentials per job.
-    bot::ensure_review_worker(pool);
+    bot::ensure_review_worker(pool, shutdown);
     println!("  Review queue worker started");
 
     // Direct POST route — no .nest(), no State/Extension, no state-laden routers.

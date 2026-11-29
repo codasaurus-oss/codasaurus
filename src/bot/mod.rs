@@ -140,6 +140,10 @@ impl WebhookContext {
 static BOT_CONFIG: std::sync::RwLock<Option<BotConfig>> = std::sync::RwLock::new(None);
 pub(crate) static CONFIG_POOL: std::sync::OnceLock<crate::db::DbPool> = std::sync::OnceLock::new();
 static WORKER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WORKER_HANDLES: std::sync::OnceLock<tokio::sync::Mutex<Option<worker::WorkerHandles>>> =
+    std::sync::OnceLock::new();
+static SHUTDOWN_RX: std::sync::OnceLock<tokio::sync::watch::Receiver<bool>> =
+    std::sync::OnceLock::new();
 
 pub fn set_bot_config(config: BotConfig) {
     *BOT_CONFIG.write().expect("BOT_CONFIG lock poisoned") = Some(config);
@@ -155,12 +159,76 @@ pub(crate) fn current_bot_config() -> Option<BotConfig> {
     BOT_CONFIG.read().expect("BOT_CONFIG lock poisoned").clone()
 }
 
+/// Store the process shutdown receiver so late-started workers (setup wizard)
+/// observe the same signal as serve-started workers.
+pub fn install_shutdown_receiver(rx: tokio::sync::watch::Receiver<bool>) {
+    let _ = SHUTDOWN_RX.set(rx);
+}
+
+/// Shutdown receiver for worker startup. Defaults to pre-shut-down so test
+/// routers never spawn unstoppable loops.
+pub fn shutdown_receiver() -> tokio::sync::watch::Receiver<bool> {
+    SHUTDOWN_RX
+        .get()
+        .cloned()
+        .unwrap_or_else(|| tokio::sync::watch::channel(true).1)
+}
+
 /// Start durable queue workers once. Safe to call after wizard GitHub setup.
-pub fn ensure_review_worker(pool: crate::db::DbPool) {
+pub fn ensure_review_worker(pool: crate::db::DbPool, shutdown: tokio::sync::watch::Receiver<bool>) {
     if WORKER_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    worker::start_review_worker(pool);
+    let handles = worker::start_review_worker(pool, shutdown);
+    let cell = WORKER_HANDLES.get_or_init(|| tokio::sync::Mutex::new(None));
+    if let Ok(mut guard) = cell.try_lock() {
+        *guard = Some(handles);
+    }
+}
+
+/// Await worker/listener completion with a bounded deadline. On expiry, logs
+/// the abandoned workers; it does not silently proceed.
+pub async fn drain_workers(pool: &crate::db::DbPool, deadline: std::time::Duration) {
+    let Some(cell) = WORKER_HANDLES.get() else {
+        return;
+    };
+    let mut handles = cell.lock().await;
+    let Some(handles) = handles.take() else {
+        return;
+    };
+    let mut join_set = tokio::task::JoinSet::new();
+    if let Some(listener) = handles.listener {
+        join_set.spawn(async move {
+            let _ = listener.await;
+            "listener".to_string()
+        });
+    }
+    for (idx, worker) in handles.workers.into_iter().enumerate() {
+        join_set.spawn(async move {
+            let _ = worker.await;
+            format!("worker-{idx}")
+        });
+    }
+
+    let total = join_set.len();
+    let drain = async { while join_set.join_next().await.is_some() {} };
+    if tokio::time::timeout(deadline, drain).await.is_err() {
+        let remaining = join_set.len();
+        let abandoned_jobs: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM review_jobs WHERE status = 'running' ORDER BY id")
+                .fetch_all(pool.as_pg())
+                .await
+                .unwrap_or_default();
+        tracing::error!(
+            remaining_workers = remaining,
+            total_workers = total,
+            deadline_secs = deadline.as_secs(),
+            ?abandoned_jobs,
+            "worker drain deadline exceeded; abandoning in-flight review workers (jobs may reclaim after lease expiry)"
+        );
+        join_set.abort_all();
+        while join_set.join_next().await.is_some() {}
+    }
 }
 
 pub fn set_config_pool(pool: crate::db::DbPool) {
