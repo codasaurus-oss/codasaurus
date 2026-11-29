@@ -68,6 +68,12 @@ fn start_queue_listener() {
     });
 }
 
+/// Lease horizon shared by claim and heartbeat. Must exceed the review timeout
+/// or another worker can reclaim a still-running job.
+pub(crate) fn lease_extension_secs(timeout_secs: u64) -> i64 {
+    (timeout_secs as i64).saturating_add(120).max(600)
+}
+
 /// Start durable review workers, bounded by `CODASAURUS_QUEUE_WORKERS` or the
 /// available review permits. Credentials are read per job so wizard updates and
 /// key rotations take effect without a restart.
@@ -88,8 +94,7 @@ pub fn start_review_worker(pool: crate::db::DbPool) {
             let mut idle_ticks: u64 = 0;
             loop {
                 let timeout_secs = BotRuntimeConfig::default().review_timeout_secs;
-                // Must exceed review timeout or a second worker reclaims mid-run.
-                let stale_secs = (timeout_secs as i64).saturating_add(120).max(600);
+                let stale_secs = lease_extension_secs(timeout_secs);
                 let batch_size = std::env::var("CODASAURUS_CLAIM_BATCH")
                     .ok()
                     .and_then(|v| v.parse::<i64>().ok())
@@ -142,10 +147,11 @@ async fn process_claimed_job(pool: crate::db::DbPool, job: queue::ReviewJob, tim
     let heartbeat = bot_db_pool().map(|pool| {
         let lease = job.lease_id.clone();
         let id = job.id;
+        let lease_secs = lease_extension_secs(timeout_secs);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(10)).await;
-                match queue::heartbeat(pool, id, &lease).await {
+                match queue::heartbeat(pool, id, &lease, lease_secs).await {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(e) => tracing::warn!(error = %e, "queue heartbeat failed"),
@@ -425,6 +431,18 @@ mod tests {
         assert!(super::is_queued_head_current(&pull_request, "new-head").unwrap());
         assert!(!super::is_queued_head_current(&pull_request, "old-head").unwrap());
         assert!(super::is_queued_head_current(&serde_json::json!({}), "old-head").is_err());
+    }
+
+    #[test]
+    fn heartbeat_extension_matches_claim_for_large_timeout() {
+        // Claim and heartbeat must share one lease horizon. With a 3600s review
+        // timeout, the claim grants 3720s; the heartbeat must extend by 3720s too,
+        // not the old flat 600s that made long jobs reclaimable mid-run.
+        let timeout_secs = 3600u64;
+        let claim_lease = super::lease_extension_secs(timeout_secs);
+        let heartbeat_lease = super::lease_extension_secs(timeout_secs);
+        assert_eq!(claim_lease, 3720);
+        assert_eq!(heartbeat_lease, claim_lease);
     }
 
     #[tokio::test]

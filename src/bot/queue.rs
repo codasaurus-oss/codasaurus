@@ -352,13 +352,14 @@ pub(crate) async fn connected_repository(
 }
 
 /// Refresh the lease while a job is running. False means ownership was lost.
-pub async fn heartbeat(pool: &DbPool, id: i64, lease_id: &str) -> Result<bool> {
+pub async fn heartbeat(pool: &DbPool, id: i64, lease_id: &str, lease_secs: i64) -> Result<bool> {
     let n = sqlx::query(
-        "UPDATE review_jobs SET leased_until = NOW() + INTERVAL '600 seconds'
+        "UPDATE review_jobs SET leased_until = NOW() + ($3::bigint * INTERVAL '1 second')
           WHERE id = $1 AND lease_id::text = $2 AND status = 'running'",
     )
     .bind(id)
     .bind(lease_id)
+    .bind(lease_secs)
     .execute(pool.as_pg())
     .await?
     .rows_affected();
