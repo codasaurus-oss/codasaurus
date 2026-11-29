@@ -39,18 +39,35 @@ async fn owner_id(state: &AppState, headers: &axum::http::HeaderMap) -> Result<i
         .ok_or_else(|| ApiError::unauthorized("Session user not found"))
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct Metadata {
     authorization_endpoint: String,
     token_endpoint: String,
 }
 
+async fn validate_token_endpoint_for_post(token_endpoint: &str) -> Result<(), ApiError> {
+    crate::ssrf::validate_http_url_resolved(token_endpoint, false)
+        .await
+        .map_err(ApiError::bad_request)
+}
+
 async fn metadata(base_url: &str) -> Result<Metadata, ApiError> {
+    crate::ssrf::validate_http_url_resolved(base_url, false)
+        .await
+        .map_err(ApiError::bad_request)?;
     let url = format!(
         "{}/.well-known/oauth-authorization-server",
         base_url.trim_end_matches('/')
     );
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| {
+            tracing::error!(error = %e, "failed to build HTTP client for MCP OAuth metadata request");
+            ApiError::bad_request("HTTP client configuration error")
+        })?;
     let value: serde_json::Value = client
         .get(&url)
         .send()
@@ -123,6 +140,7 @@ async fn callback(
         .find(|server| server.id == pending.server_id)
         .ok_or_else(|| ApiError::bad_request("Unknown MCP server"))?;
     let meta = metadata(&server.base_url).await?;
+    validate_token_endpoint_for_post(&meta.token_endpoint).await?;
     let client_id = db::config::get_config(
         &state.pool,
         &format!("mcp_{}_oauth_client_id", pending.server_id),
@@ -151,7 +169,16 @@ async fn callback(
     if !client_secret.is_empty() {
         form.push(("client_secret", client_secret));
     }
-    let response = reqwest::Client::new()
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| {
+            tracing::error!(error = %e, "failed to build HTTP client for MCP OAuth token request");
+            ApiError::bad_request("HTTP client configuration error")
+        })?;
+    let response = client
         .post(&meta.token_endpoint)
         .form(&form)
         .send()
@@ -189,4 +216,62 @@ async fn disconnect(
     let owner = owner_id(&state, &headers).await?;
     db::mcp_oauth::delete_token(&state.pool, &id, owner).await?;
     Ok(Json(json!({ "status": "ok" })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn metadata_url_loopback_is_rejected_before_request() {
+        // Guard must reject before any HTTP request is attempted.
+        let err = metadata("http://127.0.0.1:9999").await;
+        assert!(
+            err.is_err(),
+            "expected loopback metadata URL to be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_url_metadata_ip_is_rejected_before_request() {
+        let err = metadata("http://169.254.169.254").await;
+        assert!(err.is_err(), "expected metadata IP to be rejected");
+    }
+
+    #[tokio::test]
+    async fn metadata_url_private_range_is_rejected_before_request() {
+        let err = metadata("http://10.0.0.1:8080").await;
+        assert!(
+            err.is_err(),
+            "expected private-range metadata URL to be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_endpoint_guard_rejects_loopback() {
+        // Regression: callback must validate discovered token_endpoint before posting secrets.
+        let err = validate_token_endpoint_for_post("http://127.0.0.1:8080/token").await;
+        assert!(
+            err.is_err(),
+            "expected loopback token_endpoint to be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_endpoint_guard_rejects_private_range() {
+        let err = validate_token_endpoint_for_post("http://10.0.0.1/token").await;
+        assert!(
+            err.is_err(),
+            "expected private token_endpoint to be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_endpoint_guard_rejects_metadata_ip() {
+        let err = validate_token_endpoint_for_post("http://169.254.169.254/token").await;
+        assert!(
+            err.is_err(),
+            "expected metadata IP token_endpoint to be rejected"
+        );
+    }
 }
