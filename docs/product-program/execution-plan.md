@@ -240,6 +240,11 @@ is dead-lettered and can be replayed by an operator.
 A reclaimed job waits while another worker's claim for the same SHA is active. The wait
 does not consume a review attempt. After the claim expires, the retry can take ownership
 and complete the review. Workers can complete or release only their own SHA claims.
+Check publication requires a successful lookup before creating a run and scopes that lookup
+to the app when its numeric ID is configured. Reruns only append annotations GitHub has not
+already recorded. Failed mutations do not trigger additional writes in the same execution.
+Durable recovery for a failed publication remains open.
+[GitHub Checks API](https://docs.github.com/en/rest/checks/runs)
 
 Dependencies: M0-02, M1-01, M2-03
 

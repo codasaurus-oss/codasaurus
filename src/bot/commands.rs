@@ -1144,6 +1144,7 @@ async fn spawn_review(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
         let wrapped = WebhookPayload::for_pull_request(Some(pr_data));
         let outcome = review_pr_with_options(
             &token,
+            &ctx.cfg.app_id,
             &ctx.repo_full_name,
             &wrapped,
             ReviewOptions {

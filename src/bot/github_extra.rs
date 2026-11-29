@@ -2,7 +2,7 @@
 
 use crate::detectors::Finding;
 use crate::retry::{is_reqwest_error_retryable, retry_async, RetryConfig};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use reqwest::header::HeaderMap;
 
 use crate::bot::USER_AGENT;
@@ -166,9 +166,11 @@ fn finding_annotations(findings: &[Finding]) -> Vec<serde_json::Value> {
 /// Create a completed Check Run with annotations mirroring findings.
 /// `summary_extra` is appended (e.g. dependency delta markdown); pass `""` if none.
 /// `gate` carries the quality-gate result and whether a failed gate blocks.
+#[allow(clippy::too_many_arguments)]
 pub async fn create_findings_check_run(
     client: &reqwest::Client,
     headers: &HeaderMap,
+    app_id: &str,
     repo: &str,
     head_sha: &str,
     findings: &[Finding],
@@ -222,93 +224,167 @@ pub async fn create_findings_check_run(
         "annotations": finding_annotations(findings),
     });
 
-    // Prefer updating an existing Codasaurus check on this SHA (force re-review /
-    // duplicate deliveries) instead of stacking another completed run.
-    if let Some(check_run_id) = find_codasaurus_check_run_id(client, headers, repo, head_sha).await
-    {
-        let update_url = format!("https://api.github.com/repos/{repo}/check-runs/{check_run_id}");
-        let update_body = serde_json::json!({
-            "status": "completed",
-            "conclusion": conclusion,
-            "output": output,
-        });
-        let resp = retry_async(
-            &RetryConfig::api_default(),
-            "update_check_run",
-            &is_reqwest_error_retryable,
-            || async {
-                client
-                    .patch(&update_url)
-                    .headers(headers.clone())
-                    .header("User-Agent", USER_AGENT)
-                    .header("Accept", "application/vnd.github+json")
-                    .json(&update_body)
-                    .send()
-                    .await
-                    .map_err(Into::into)
-            },
-        )
-        .await?;
-        if resp.status().is_success() {
-            tracing::info!(check_run_id, "updated existing Codasaurus check run");
-            return Ok(());
+    let repository_url = format!("https://api.github.com/repos/{repo}");
+    publish_check_run(
+        client,
+        headers,
+        &repository_url,
+        head_sha,
+        app_id.parse::<i64>().ok().filter(|id| *id > 0),
+        conclusion,
+        output,
+    )
+    .await
+}
+
+async fn publish_check_run(
+    client: &reqwest::Client,
+    headers: &HeaderMap,
+    repository_url: &str,
+    head_sha: &str,
+    app_id: Option<i64>,
+    conclusion: &str,
+    mut output: serde_json::Value,
+) -> Result<()> {
+    let check_runs = format!("{repository_url}/check-runs");
+    let lookup = format!("{repository_url}/commits/{head_sha}/check-runs");
+    let mut request = client.get(lookup).headers(headers.clone()).query(&[
+        ("check_name", "Codasaurus"),
+        ("filter", "latest"),
+        ("per_page", "100"),
+    ]);
+    if let Some(id) = app_id {
+        request = request.query(&[("app_id", id)]);
+    }
+    let existing: serde_json::Value = read_check_data(request, "list_check_runs").await?;
+    let runs = existing["check_runs"]
+        .as_array()
+        .context("GitHub check-run response is missing check_runs")?;
+    let total_count = existing["total_count"]
+        .as_u64()
+        .context("GitHub check-run response is missing total_count")?;
+    let mut matching_run = None;
+    for run in runs {
+        if run["name"]
+            .as_str()
+            .context("GitHub check run is missing its name")?
+            != "Codasaurus"
+        {
+            continue;
         }
-        tracing::warn!(
-            check_run_id,
-            status = %resp.status(),
-            "failed to update check run — creating a new one"
-        );
+        if let Some(expected_app) = app_id {
+            let actual_app = run["app"]["id"]
+                .as_i64()
+                .context("GitHub check run is missing its app ID")?;
+            if actual_app != expected_app {
+                continue;
+            }
+        }
+        matching_run = Some(run);
+        break;
     }
 
-    let url = format!("https://api.github.com/repos/{repo}/check-runs");
-    let body = serde_json::json!({
-        "name": "Codasaurus",
-        "head_sha": head_sha,
+    let mut body = serde_json::json!({
         "status": "completed",
         "conclusion": conclusion,
-        "output": output,
     });
+    let request = if let Some(run) = matching_run {
+        let id = run["id"]
+            .as_i64()
+            .filter(|id| *id > 0)
+            .context("GitHub returned an invalid check run ID")?;
+        let run_url = format!("{check_runs}/{id}");
+        let annotations = output["annotations"]
+            .as_array_mut()
+            .context("check output is missing annotations")?;
+        if !annotations.is_empty() {
+            retain_new_check_annotations(client, headers, &run_url, annotations).await?;
+        }
+        if annotations.is_empty() {
+            output
+                .as_object_mut()
+                .context("invalid check output")?
+                .remove("annotations");
+        }
+        client.patch(run_url)
+    } else {
+        anyhow::ensure!(
+            total_count <= runs.len() as u64,
+            "GitHub check-run lookup returned incomplete results"
+        );
+        body["name"] = serde_json::json!("Codasaurus");
+        body["head_sha"] = serde_json::json!(head_sha);
+        client.post(check_runs)
+    };
+    body["output"] = output;
 
-    post_json(client, headers, &url, &body, "create_check_run")
+    // GitHub appends annotations and has no idempotency key for check creation.
+    // Treat failed mutations as ambiguous and reconcile on the next execution.
+    request
+        .headers(headers.clone())
+        .json(&body)
+        .send()
         .await?
         .error_for_status()?;
     Ok(())
 }
 
-async fn find_codasaurus_check_run_id(
+async fn retain_new_check_annotations(
     client: &reqwest::Client,
     headers: &HeaderMap,
-    repo: &str,
-    head_sha: &str,
-) -> Option<i64> {
-    let url =
-        format!("https://api.github.com/repos/{repo}/commits/{head_sha}/check-runs?per_page=20");
-    let resp = retry_async(
+    run_url: &str,
+    annotations: &mut Vec<serde_json::Value>,
+) -> Result<()> {
+    const PAGE_SIZE: usize = 100;
+    let url = format!("{run_url}/annotations");
+    for page in 1..=100 {
+        let request = client
+            .get(&url)
+            .headers(headers.clone())
+            .query(&[("per_page", PAGE_SIZE), ("page", page)]);
+        let existing: Vec<serde_json::Value> =
+            read_check_data(request, "list_check_annotations").await?;
+        annotations.retain(|candidate| {
+            !existing.iter().any(|previous| {
+                [
+                    "path",
+                    "start_line",
+                    "end_line",
+                    "annotation_level",
+                    "message",
+                    "title",
+                ]
+                .iter()
+                .all(|field| candidate[*field] == previous[*field])
+            })
+        });
+        if annotations.is_empty() || existing.len() < PAGE_SIZE {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("GitHub check annotations exceeded the pagination limit")
+}
+
+async fn read_check_data<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    operation: &str,
+) -> Result<T> {
+    retry_async(
         &RetryConfig::api_default(),
-        "list_check_runs",
+        operation,
         &is_reqwest_error_retryable,
         || async {
-            client
-                .get(&url)
-                .headers(headers.clone())
-                .header("User-Agent", USER_AGENT)
-                .header("Accept", "application/vnd.github+json")
+            Ok(request
+                .try_clone()
+                .context("could not duplicate GitHub check lookup")?
                 .send()
-                .await
-                .map_err(Into::into)
+                .await?
+                .error_for_status()?
+                .json()
+                .await?)
         },
     )
     .await
-    .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let v: serde_json::Value = resp.json().await.ok()?;
-    v["check_runs"]
-        .as_array()?
-        .iter()
-        .find(|c| c["name"].as_str() == Some("Codasaurus"))
-        .and_then(|c| c["id"].as_i64())
 }
 
 /// Apply suggested labels to a PR (issues API). Creates missing labels when possible.
@@ -431,6 +507,105 @@ pub fn suggest_labels(paths: &[String], detectors: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn check_publication_reconciles_existing_annotations_and_aborts_on_errors() {
+        use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let mutations = Arc::new(Mutex::new(Vec::new()));
+        let server_mutations = Arc::clone(&mutations);
+        let annotation = |line: u64| {
+            json!({
+                "path": "example.rs", "start_line": line, "end_line": line,
+                "annotation_level": "warning", "title": "rule", "message": "finding",
+            })
+        };
+        let app = Router::new().fallback(move |request: Request| {
+            let mutations = Arc::clone(&server_mutations);
+            async move {
+                let (parts, body) = request.into_parts();
+                let path = parts.uri.path();
+                if path.ends_with("/commits/head/check-runs") {
+                    if path.starts_with("/read-error/") {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                    assert!(parts.uri.query().unwrap().contains("app_id=5"));
+                    if path.starts_with("/absent/") {
+                        return Json(json!({"total_count": 0, "check_runs": []})).into_response();
+                    }
+                    if path.starts_with("/malformed/") {
+                        return Json(json!({"total_count": 1, "check_runs": []})).into_response();
+                    }
+                    return Json(json!({
+                        "total_count": 2,
+                        "check_runs": [
+                            {"id": 12, "name": "Codasaurus", "app": {"id": 2}},
+                            {"id": 34, "name": "Codasaurus", "app": {"id": 5}}
+                        ]
+                    }))
+                    .into_response();
+                }
+                if path.ends_with("/check-runs/34/annotations") {
+                    let mut previous = annotation(9);
+                    previous["blob_href"] = json!("provider metadata");
+                    return Json(vec![previous]).into_response();
+                }
+                let body = axum::body::to_bytes(body, 16384).await.unwrap();
+                let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                mutations
+                    .lock()
+                    .unwrap()
+                    .push((parts.method, path.to_owned(), payload));
+                if path.starts_with("/write-error/") {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                StatusCode::OK.into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let headers = HeaderMap::new();
+        let output = json!({"title": "title", "summary": "summary", "annotations": [annotation(9), annotation(13)]});
+        for (scenario, should_succeed) in [
+            ("read-error", false),
+            ("write-error", false),
+            ("malformed", false),
+            ("ok", true),
+            ("absent", true),
+        ] {
+            let result = publish_check_run(
+                &client,
+                &headers,
+                &format!("http://{address}/{scenario}"),
+                "head",
+                Some(5),
+                "neutral",
+                output.clone(),
+            )
+            .await;
+            assert_eq!(result.is_ok(), should_succeed, "{result:?}");
+        }
+        server.abort();
+        let mutations = mutations.lock().unwrap();
+        assert_eq!(mutations.len(), 3);
+        for (method, path, payload) in &mutations[..2] {
+            assert_eq!(method, reqwest::Method::PATCH);
+            assert!(path.ends_with("/check-runs/34"));
+            assert_eq!(payload["output"]["annotations"], json!([annotation(13)]));
+        }
+        let (method, path, payload) = &mutations[2];
+        assert_eq!(method, reqwest::Method::POST);
+        assert_eq!(path, "/absent/check-runs");
+        assert_eq!(payload["head_sha"], "head");
+        assert_eq!(
+            payload["output"]["annotations"],
+            json!([annotation(9), annotation(13)])
+        );
+    }
 
     #[test]
     fn check_annotations_redact_finding_messages_before_truncation() {

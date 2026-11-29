@@ -303,7 +303,7 @@ async fn process_queued_review(
             return Ok(ReviewRunOutcome::Superseded);
         }
         let wrapped = WebhookPayload::for_pull_request(Some(pr_data));
-        review_pr_with_options(&token, repo, &wrapped, opts).await
+        review_pr_with_options(&token, &cfg.app_id, repo, &wrapped, opts).await
     })
     .await;
 

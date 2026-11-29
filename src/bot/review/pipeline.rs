@@ -46,6 +46,7 @@ pub(crate) enum ReviewRunOutcome {
 
 pub(crate) async fn review_pr_with_options(
     token: &str,
+    app_id: &str,
     repo_name: &str,
     payload: &WebhookPayload,
     options: ReviewOptions,
@@ -933,6 +934,7 @@ pub(crate) async fn review_pr_with_options(
             if let Err(e) = crate::bot::github_extra::create_findings_check_run(
                 client,
                 &headers,
+                app_id,
                 repo_name,
                 head_sha,
                 &findings.findings,
@@ -1169,6 +1171,7 @@ pub(crate) async fn review_pr_with_options(
         if let Err(e) = crate::bot::github_extra::create_findings_check_run(
             client,
             &headers,
+            app_id,
             repo_name,
             head_sha,
             &findings.findings,
