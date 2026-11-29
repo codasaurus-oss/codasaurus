@@ -382,7 +382,9 @@ fn issue_tracker_client() -> reqwest::Client {
         // could otherwise send the tracker credentials to a different origin.
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        // Only a timeout and a redirect policy are set, so build cannot fail;
+        // panic rather than fall back to a client that follows redirects.
+        .expect("issue-tracker client configuration is valid")
 }
 
 /// Parse Jira keys (`PROJ-123`) and Linear URLs/ids from PR title+body; fetch when credentials exist.
@@ -816,8 +818,25 @@ mod tests {
             axum::serve(source_listener, source).await.unwrap();
         });
 
+        let client = issue_tracker_client();
+        let response = client
+            .get(format!("http://{source_addr}/rest/api/3/issue/ENG-1"))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_redirection(),
+            "the helper's client followed the redirect: {}",
+            response.status()
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "the helper's client followed the redirect"
+        );
+
         let issues = fetch_jira_issues(
-            &issue_tracker_client(),
+            &client,
             &format!("http://{source_addr}"),
             "user@example.com",
             "token",
