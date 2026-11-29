@@ -109,25 +109,25 @@ pub(crate) fn lease_extension_secs(timeout_secs: u64) -> i64 {
     (timeout_secs as i64).saturating_add(120).max(600)
 }
 
-#[cfg(test)]
-type ClaimFuture = std::pin::Pin<
+pub(crate) type ClaimFuture = std::pin::Pin<
     Box<dyn std::future::Future<Output = anyhow::Result<Vec<queue::ReviewJob>>> + Send>,
 >;
-#[cfg(test)]
-type ProcessFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+pub(crate) type ProcessFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+pub(crate) type IdleFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
-/// Testable claim loop: stops claiming on shutdown and drains in-flight work.
-#[cfg(test)]
-pub(crate) async fn run_claim_loop<C, P>(
+/// Claim loop: stops claiming on shutdown and drains in-flight work.
+pub(crate) async fn run_claim_loop<C, P, I>(
     worker_id: usize,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     mut claim: C,
     process: P,
+    mut on_idle: I,
     idle_poll: Duration,
     idle_error: Duration,
 ) where
     C: FnMut() -> ClaimFuture,
     P: Fn(queue::ReviewJob) -> ProcessFuture + Send + Sync + 'static,
+    I: FnMut(u64) -> IdleFuture,
 {
     let process = std::sync::Arc::new(process);
     let mut idle_ticks: u64 = 0;
@@ -148,10 +148,7 @@ pub(crate) async fn run_claim_loop<C, P>(
             }
             Ok(_) => {
                 idle_ticks = idle_ticks.saturating_add(1);
-                if worker_id == 0 && idle_ticks.is_multiple_of(30) {
-                    // No-op here; production passes the real cleanup through the
-                    // idle hook by using the outer worker loop.
-                }
+                on_idle(idle_ticks).await;
                 tokio::select! {
                     biased;
                     result = shutdown.changed() => {
@@ -200,15 +197,12 @@ pub fn start_review_worker(
     let mut workers = Vec::with_capacity(n);
     for worker_id in 0..n {
         let pool = pool.clone();
-        let mut shutdown = shutdown.clone();
+        let shutdown = shutdown.clone();
         workers.push(tokio::spawn(async move {
             tracing::info!(worker_id, "review queue worker started");
-            let mut idle_ticks: u64 = 0;
-            loop {
-                if *shutdown.borrow() {
-                    tracing::info!(worker_id, "review queue worker stopping");
-                    break;
-                }
+            let claim_pool = pool.clone();
+            let claim = move || {
+                let pool = claim_pool.clone();
                 let timeout_secs = BotRuntimeConfig::default().review_timeout_secs;
                 let stale_secs = lease_extension_secs(timeout_secs);
                 let batch_size = std::env::var("CODASAURUS_CLAIM_BATCH")
@@ -216,58 +210,46 @@ pub fn start_review_worker(
                     .and_then(|v| v.parse::<i64>().ok())
                     .unwrap_or(1)
                     .clamp(1, 50);
-                let claim_pool = pool.clone();
-                match queue::claim_batch(&claim_pool, stale_secs, batch_size).await {
-                    Ok(jobs) if !jobs.is_empty() => {
-                        idle_ticks = 0;
-                        let mut set = tokio::task::JoinSet::new();
-                        for job in jobs {
-                            let pool = pool.clone();
-                            let span = tracing::info_span!(
-                                target: crate::telemetry::OTEL_TARGET,
-                                "review.job",
-                                review.job_id = job.id,
-                                review.attempt = job.attempts,
-                            );
-                            set.spawn(
-                                async move { process_claimed_job(pool, job, timeout_secs).await }
-                                    .instrument(span),
-                            );
-                        }
-                        while set.join_next().await.is_some() {}
+                Box::pin(async move { queue::claim_batch(&pool, stale_secs, batch_size).await })
+                    as ClaimFuture
+            };
+
+            let process_pool = pool.clone();
+            let process = move |job: queue::ReviewJob| {
+                let pool = process_pool.clone();
+                let timeout_secs = BotRuntimeConfig::default().review_timeout_secs;
+                let span = tracing::info_span!(
+                    target: crate::telemetry::OTEL_TARGET,
+                    "review.job",
+                    review.job_id = job.id,
+                    review.attempt = job.attempts,
+                );
+                Box::pin(
+                    async move { process_claimed_job(pool, job, timeout_secs).await }
+                        .instrument(span),
+                ) as ProcessFuture
+            };
+
+            let idle_pool = pool.clone();
+            let on_idle = move |idle_ticks: u64| {
+                let pool = idle_pool.clone();
+                Box::pin(async move {
+                    if worker_id == 0 && idle_ticks.is_multiple_of(30) {
+                        crate::bot::maintenance::run_periodic_cleanup(&pool).await;
                     }
-                    Ok(_) => {
-                        idle_ticks = idle_ticks.saturating_add(1);
-                        if worker_id == 0 && idle_ticks.is_multiple_of(30) {
-                            crate::bot::maintenance::run_periodic_cleanup(&pool).await;
-                        }
-                        tokio::select! {
-                            biased;
-                            result = shutdown.changed() => {
-                                if result.is_err() || *shutdown.borrow() {
-                                    tracing::info!(worker_id, "review queue worker stopping");
-                                    break;
-                                }
-                            }
-                            _ = QUEUE_NOTIFY.notified() => {}
-                            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(worker_id, error = %e, "queue claim failed");
-                        tokio::select! {
-                            biased;
-                            result = shutdown.changed() => {
-                                if result.is_err() || *shutdown.borrow() {
-                                    tracing::info!(worker_id, "review queue worker stopping");
-                                    break;
-                                }
-                            }
-                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                        }
-                    }
-                }
-            }
+                }) as IdleFuture
+            };
+
+            run_claim_loop(
+                worker_id,
+                shutdown,
+                claim,
+                process,
+                on_idle,
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+            )
+            .await;
         }));
     }
     WorkerHandles { listener, workers }
@@ -657,6 +639,7 @@ mod tests {
                 })
             },
             |_job| Box::pin(async {}),
+            |_idle_ticks| Box::pin(async {}),
             std::time::Duration::from_millis(5),
             std::time::Duration::from_millis(5),
         ));
@@ -705,6 +688,7 @@ mod tests {
                     completed.store(true, std::sync::atomic::Ordering::SeqCst);
                 })
             },
+            |_idle_ticks| Box::pin(async {}),
             std::time::Duration::from_millis(5),
             std::time::Duration::from_millis(5),
         ));

@@ -753,4 +753,52 @@ mod admission_tests {
             .await
             .unwrap();
     }
+
+    #[tokio::test]
+    async fn heartbeat_extends_lease_by_requested_horizon() {
+        let _guard = crate::db::TEST_POOL_LOCK.lock().await;
+        let pool = crate::db::create_pool(&crate::db::test_database_url())
+            .await
+            .unwrap();
+        let repo = format!("acme/lease-{}", uuid::Uuid::new_v4().simple());
+        let _ = sqlx::query("DELETE FROM review_jobs WHERE repo = $1")
+            .bind(&repo)
+            .execute(pool.as_pg())
+            .await;
+
+        let job_id = enqueue(&pool, &repo, 7, "sha-lease", None, "opened")
+            .await
+            .unwrap();
+        let claimed = claim_batch(&pool, 600, 1).await.unwrap();
+        let job = claimed
+            .iter()
+            .find(|job| job.id == job_id)
+            .expect("job claimed");
+
+        let ok = heartbeat(&pool, job.id, &job.lease_id, 3720).await.unwrap();
+        assert!(ok, "heartbeat should own the lease");
+
+        let remaining_secs: i64 = sqlx::query_scalar(
+            "SELECT GREATEST(0, EXTRACT(EPOCH FROM (leased_until - NOW()))::bigint)
+             FROM review_jobs WHERE id = $1",
+        )
+        .bind(job.id)
+        .fetch_one(pool.as_pg())
+        .await
+        .unwrap();
+
+        assert!(
+            remaining_secs > 3600,
+            "heartbeat should extend by requested horizon, got {remaining_secs}s"
+        );
+        assert!(
+            remaining_secs < 3800,
+            "heartbeat horizon unexpectedly large: {remaining_secs}s"
+        );
+
+        let _ = sqlx::query("DELETE FROM review_jobs WHERE repo = $1")
+            .bind(&repo)
+            .execute(pool.as_pg())
+            .await;
+    }
 }
