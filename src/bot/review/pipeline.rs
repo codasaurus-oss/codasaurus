@@ -519,9 +519,8 @@ pub(crate) async fn review_pr_with_options(
     } else {
         let cfg = config.clone();
         let parsed = std::mem::take(&mut parsed_files_collected);
-        let repo_for_learning = repo_name.to_string();
         let (out, parsed_back) = tokio::task::spawn_blocking(move || {
-            let out = detectors::run_all(&parsed, &cfg, Some(repo_for_learning.as_str()));
+            let out = detectors::scan(&parsed, &cfg);
             (out, parsed)
         })
         .await
@@ -530,8 +529,19 @@ pub(crate) async fn review_pr_with_options(
         out
     };
 
-    // Version-aware CVE check needs network (OSV querybatch); runs as its own
-    // async step since detectors::run_all is sync-only.
+    let learning = pool
+        .map(|pool| crate::learning::store::LearningStore::for_organization(pool, organization_id));
+    if let Some(store) = &learning {
+        match store
+            .filter_findings_async(&findings.findings, Some(repo_name))
+            .await
+        {
+            Ok(filtered) => findings.findings = filtered,
+            Err(error) => tracing::warn!(%error, "could not apply learned rules"),
+        }
+    }
+
+    // Version-aware CVE checking is asynchronous because it queries OSV.
     if config.checks.dependency_vulns && !offline_mode {
         let dep_vuln_findings = detectors::dependency_vulns::detect(&parsed_files_collected)
             .await
@@ -584,10 +594,9 @@ pub(crate) async fn review_pr_with_options(
     // Mine feedback, related PRs, and reviewer suggestions concurrently (independent I/O).
     let (mine_result, related_prs, mut reviewers) = tokio::join!(
         async {
-            if let Some(pool) = pool {
-                let store = crate::learning::store::LearningStore::from_pool(pool);
+            if let Some(store) = &learning {
                 crate::learning::mine::mine_pr_comment_feedback(
-                    client, &headers, repo_name, pr_number, &store,
+                    client, &headers, repo_name, pr_number, store,
                 )
                 .await
             } else {
@@ -765,8 +774,7 @@ pub(crate) async fn review_pr_with_options(
     );
     review_ctx.related_prs = related_prs.clone();
     let mut prior_findings = Vec::new();
-    if let Some(pool) = pool {
-        let store = crate::learning::store::LearningStore::from_pool(pool);
+    if let (Some(pool), Some(store)) = (pool, &learning) {
         let (instructions, prior, dismissed) = tokio::join!(
             crate::db::config::get_config(pool, "custom_instructions"),
             load_prior_findings(pool, db_repo.as_ref().map(|repo| repo.id), pr_number),

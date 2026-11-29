@@ -33,7 +33,10 @@ async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyho
          INSERT INTO reviews (repo_id, pr_number)
          SELECT id, 1 FROM repos WHERE full_name = 'example/repo';
          INSERT INTO findings (review_id, file_path, severity, detector, message)
-         SELECT id, 'src/main.rs', 'info', 'fixture', 'preserve this finding' FROM reviews;",
+         SELECT id, 'src/main.rs', 'info', 'fixture', 'preserve this finding' FROM reviews;
+         INSERT INTO dismissed_findings (fingerprint, detector, file, line, message)
+         VALUES ('legacy-fingerprint', 'fixture', 'src/main.rs', 1, 'dismissed finding');
+         INSERT INTO learned_rules (id, detector) VALUES ('legacy-rule', 'fixture');",
     )
     .execute(&mut *tx)
     .await?;
@@ -154,7 +157,7 @@ async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyho
         .await?;
     for migration in FILE_MIGRATOR
         .iter()
-        .filter(|migration| (35..=51).contains(&migration.version))
+        .filter(|migration| (35..=52).contains(&migration.version))
     {
         sqlx::raw_sql(&migration.sql).execute(&mut *tx).await?;
     }
@@ -164,6 +167,14 @@ async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyho
     .fetch_one(&mut *tx)
     .await?;
     assert_eq!(history, (None, "preserve this finding".into()));
+    let learning_owners: (String, String) = sqlx::query_as(
+        "SELECT d.organization_id::text, r.organization_id::text
+         FROM dismissed_findings d CROSS JOIN learned_rules r
+         WHERE d.fingerprint = 'legacy-fingerprint' AND r.id = 'legacy-rule'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(learning_owners, (BOOTSTRAP_ID.into(), BOOTSTRAP_ID.into()));
     let pending_checks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_github_checks")
         .fetch_one(&mut *tx)
         .await?;

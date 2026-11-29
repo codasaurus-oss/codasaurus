@@ -23,8 +23,10 @@ pub(crate) async fn list_rules(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    super::rbac::require_maintainer(&state, &headers).await?;
-    let store = LearningStore::from_pool(&state.pool);
+    let access =
+        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Maintainer)
+            .await?;
+    let store = LearningStore::for_organization(&state.pool, &access.organization_id);
     let rules = store.list_rules().await.map_err(ApiError::internal_error)?;
     let items: Vec<serde_json::Value> = rules
         .into_iter()
@@ -66,8 +68,10 @@ pub(crate) async fn approve_rule(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    super::rbac::require_maintainer(&state, &headers).await?;
-    let store = LearningStore::from_pool(&state.pool);
+    let access =
+        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Maintainer)
+            .await?;
+    let store = LearningStore::for_organization(&state.pool, &access.organization_id);
     let changed = store.approve_rule(&id).await;
     rule_outcome(id, changed, "rule not found or not suggested")
 }
@@ -78,8 +82,10 @@ pub(crate) async fn archive_rule(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    super::rbac::require_maintainer(&state, &headers).await?;
-    let store = LearningStore::from_pool(&state.pool);
+    let access =
+        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Maintainer)
+            .await?;
+    let store = LearningStore::for_organization(&state.pool, &access.organization_id);
     let changed = store.archive_rule(&id).await;
     rule_outcome(id, changed, "rule not found")
 }
@@ -90,8 +96,10 @@ pub(crate) async fn delete_rule(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    super::rbac::require_maintainer(&state, &headers).await?;
-    let store = LearningStore::from_pool(&state.pool);
+    let access =
+        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Maintainer)
+            .await?;
+    let store = LearningStore::for_organization(&state.pool, &access.organization_id);
     let changed = store.delete_rule(&id).await;
     rule_outcome(id, changed, "rule not found")
 }

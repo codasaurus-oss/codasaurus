@@ -10,7 +10,6 @@ use crate::parser::ParsedFile;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
 
 pub(crate) mod dependency_confusion;
 pub(crate) mod dependency_vulns;
@@ -30,9 +29,6 @@ pub(crate) mod stale_api;
 pub(crate) mod style;
 pub(crate) mod test_coverage;
 pub(crate) mod vulnerabilities;
-
-/// Cached LearningStore — opened once and reused against the shared Postgres pool.
-static LEARNING_STORE: LazyLock<Mutex<Option<LearningStore>>> = LazyLock::new(|| Mutex::new(None));
 
 /// A detector's canonical name and whether it is security-class.
 pub struct DetectorInfo {
@@ -228,6 +224,18 @@ impl Findings {
 }
 
 pub fn run_all(parsed_files: &[ParsedFile], config: &Config, repo: Option<&str>) -> Findings {
+    let mut findings = scan(parsed_files, config);
+    if let Some(pool) = crate::bot::bot_db_pool() {
+        let store = LearningStore::for_organization(pool, crate::db::DEFAULT_ORGANIZATION_ID);
+        match store.filter_findings(&findings.findings, repo) {
+            Ok(filtered) => findings.findings = filtered,
+            Err(error) => tracing::warn!(%error, "could not apply learned rules"),
+        }
+    }
+    findings
+}
+
+pub(crate) fn scan(parsed_files: &[ParsedFile], config: &Config) -> Findings {
     let mut all = Findings::new();
 
     std::thread::scope(|s| {
@@ -303,33 +311,6 @@ pub fn run_all(parsed_files: &[ParsedFile], config: &Config, repo: Option<&str>)
     });
 
     // Guidelines run via detect_remote on the bot path (GitHub Contents), not local git.
-
-    // Prefer shared app DB pool so dismissals stick across replicas.
-    let store = match LEARNING_STORE.lock() {
-        Ok(mut guard) => {
-            if guard.is_none() {
-                if let Some(pool) = crate::bot::CONFIG_POOL.get() {
-                    *guard = Some(LearningStore::from_pool(pool));
-                }
-            }
-            guard.clone()
-        }
-        Err(e) => {
-            eprintln!(
-                "Warning: LEARNING_STORE mutex poisoned: {e}; returning all unfiltered findings"
-            );
-            None
-        }
-    };
-
-    if let Some(store) = store {
-        match store.filter_findings(&all.findings, repo) {
-            Ok(filtered) => return Findings { findings: filtered },
-            Err(e) => {
-                eprintln!("Warning: learning store filter_findings failed: {e}; returning all unfiltered findings");
-            }
-        }
-    }
 
     all
 }

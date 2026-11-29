@@ -222,7 +222,7 @@ async fn seed_rule(pool: &db::DbPool, status: &str) -> String {
         match_count: 0,
         last_matched_at: None,
     };
-    LearningStore::from_pool(pool)
+    LearningStore::for_organization(pool, db::DEFAULT_ORGANIZATION_ID)
         .add_rule_async(&rule)
         .await
         .unwrap();
@@ -2414,6 +2414,88 @@ async fn organization_switch_scopes_roster_and_revokes_only_removed_memberships(
     );
     let me = call(&app, req("GET", "/api/auth/me", Some(&owner_token), None)).await;
     assert!(me.body.contains("\"role\":\"owner\""), "{}", me.body);
+
+    let instance_rule = seed_rule(&pool, "suggested").await;
+    let rules = call(
+        &app,
+        req("GET", "/api/learning/rules", Some(&owner_token), None),
+    )
+    .await;
+    assert_eq!(rules.status, StatusCode::OK, "{}", rules.body);
+    assert_eq!(rules.body, r#"{"rules":[]}"#);
+    let approve = call(
+        &app,
+        req(
+            "POST",
+            format!("/api/learning/rules/{instance_rule}/approve"),
+            Some(&owner_token),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(approve.status, StatusCode::NOT_FOUND);
+    let instance = LearningStore::for_organization(&pool, db::DEFAULT_ORGANIZATION_ID);
+    let workspace = LearningStore::for_organization(&pool, org);
+    let rule = instance
+        .list_rules()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|rule| rule.id == instance_rule)
+        .unwrap();
+    workspace.add_rule_async(&rule).await.unwrap();
+    let approve = call(
+        &app,
+        req(
+            "POST",
+            format!("/api/learning/rules/{instance_rule}/approve"),
+            Some(&owner_token),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(approve.status, StatusCode::OK, "{}", approve.body);
+    assert_eq!(workspace.list_rules().await.unwrap()[0].status, "approved");
+    assert!(instance.approve_rule(&instance_rule).await.unwrap());
+
+    let fingerprint = unique("workspace-fingerprint");
+    let dismiss = call(
+        &app,
+        req(
+            "POST",
+            "/api/reviews/dismiss",
+            Some(&owner_token),
+            Some(serde_json::json!({"fingerprint": fingerprint})),
+        ),
+    )
+    .await;
+    assert_eq!(dismiss.status, StatusCode::OK, "{}", dismiss.body);
+    assert!(!instance
+        .un_dismiss_fingerprint(&fingerprint, None)
+        .await
+        .unwrap());
+    instance
+        .dismiss_fingerprint_for_repo(
+            &fingerprint,
+            "manual",
+            "",
+            "fixture",
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(workspace
+        .un_dismiss_fingerprint(&fingerprint, None)
+        .await
+        .unwrap());
+    assert!(instance
+        .un_dismiss_fingerprint(&fingerprint, None)
+        .await
+        .unwrap());
+
     for path in [
         "/api/settings",
         "/api/mcp/servers",

@@ -78,8 +78,9 @@ Status: expansion implemented with composite foreign keys for repositories, revi
 Sessions bind to an active organization, and organization membership, invitation and audit rows
 support multiple organizations. Migration 0050 scopes review comments and SHA claims, and workers
 carry the job's organization through repository lookup and installation authorization. Signed
-installation status changes use the recorded owner. Repository discovery and admission, learning,
-indexes, MCP credentials and other tenant settings still need their ownership cutover.
+installation status changes use the recorded owner. Migration 0052 scopes learned rules and
+finding dismissals for dashboard moderation, workers and GitHub feedback. Repository discovery
+and admission, indexes, MCP credentials and other tenant settings still need their ownership cutover.
 The [organization migration runbook](../operations/organization-migration.md) records the
 compatibility boundary and the work required before enabling a second tenant.
 
@@ -104,8 +105,8 @@ of instance settings from a secondary workspace. Repository
 reads, updates and deletion, review reads, finding exports, audit reads and dashboard rollups use
 that organization in their SQL predicates. New invites can delegate repository editing and finding
 moderation, with matching controls in the dashboard. The instance operator grant controls OIDC
-settings, setup admin and operator transfer. Compatibility routes for global settings, GitHub,
-learning and MCP require the instance workspace. Remaining work includes repository sync,
+settings, setup admin and operator transfer. Compatibility routes for global settings, GitHub
+and MCP require the instance workspace. Remaining work includes repository sync,
 team/repository assignments and tenant ownership for those compatibility routes.
 
 Dependencies: M1-01

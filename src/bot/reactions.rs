@@ -66,16 +66,12 @@ pub fn is_lgtm_reaction(content: &str) -> bool {
 /// `reactor_allowed` must be true (same ACL as `@codasaurus` commands) so random
 /// contributors cannot suppress findings via emoji on public repos.
 pub async fn handle_reaction_event(
-    pool: &crate::db::DbPool,
-    action: &str,
+    store: &LearningStore,
     reaction_content: &str,
     comment_body: &str,
     repo_full_name: &str,
     reactor_allowed: bool,
 ) -> anyhow::Result<bool> {
-    if action != "created" {
-        return Ok(false);
-    }
     let Some(fp) = fingerprint_from_comment_body(comment_body) else {
         tracing::debug!("reaction ignored: no fingerprint in comment");
         return Ok(false);
@@ -90,7 +86,6 @@ pub async fn handle_reaction_event(
             );
             return Ok(false);
         }
-        let store = LearningStore::from_pool(pool);
         store
             .dismiss_fingerprint_for_repo(
                 &fp,

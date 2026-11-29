@@ -14,27 +14,21 @@ pub fn fingerprint_from_thread(thread: &serde_json::Value) -> Option<String> {
 }
 
 pub async fn handle_thread_event(
-    pool: &crate::db::DbPool,
+    store: &LearningStore,
     action: &str,
     thread: &serde_json::Value,
     repo_full_name: &str,
     resolver_allowed: bool,
 ) -> anyhow::Result<bool> {
+    if !resolver_allowed {
+        return Ok(false);
+    }
     let Some(fp) = fingerprint_from_thread(thread) else {
         tracing::debug!("review thread ignored: no fingerprint in thread comments");
         return Ok(false);
     };
-    let store = LearningStore::from_pool(pool);
     match action {
         "resolved" => {
-            if !resolver_allowed {
-                tracing::info!(
-                    repo = %repo_full_name,
-                    fingerprint = %fp,
-                    "resolve ignored: resolver lacks command ACL"
-                );
-                return Ok(false);
-            }
             store
                 .dismiss_fingerprint_for_repo(
                     &fp,

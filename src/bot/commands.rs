@@ -331,7 +331,7 @@ async fn spawn_wiki_comment(ctx: WebhookContext, pr_number: i64) {
     let Some(pool) = bot_db_pool() else {
         return;
     };
-    let store = LearningStore::from_pool(pool);
+    let store = LearningStore::for_organization(pool, crate::db::DEFAULT_ORGANIZATION_ID);
     let rules = match store.list_rules().await {
         Ok(rules) => rules,
         Err(e) => {
@@ -377,7 +377,7 @@ async fn spawn_approve_rule(ctx: WebhookContext, pr_number: i64, id: Option<Stri
     let Some(pool) = bot_db_pool() else {
         return;
     };
-    let store = LearningStore::from_pool(pool);
+    let store = LearningStore::for_organization(pool, crate::db::DEFAULT_ORGANIZATION_ID);
     let body = match store.approve_rule(&id).await {
         Ok(true) => format!("### Codasaurus\n\nApproved rule `{id}` — it now applies to future reviews."),
         Ok(false) => format!("### Codasaurus\n\nNo *suggested* rule with id `{id}`. Run `@codasaurus wiki` to see candidate ids."),
@@ -1210,7 +1210,7 @@ async fn spawn_ignore_comment(ctx: WebhookContext, pr_number: i64, fingerprint: 
 
         let body = if let Some(ref fp) = fingerprint {
             if let Some(pool) = bot_db_pool() {
-                let store = LearningStore::from_pool(pool);
+                let store = LearningStore::for_organization(pool, crate::db::DEFAULT_ORGANIZATION_ID);
                 store
                     .dismiss_fingerprint_for_repo(
                         fp,

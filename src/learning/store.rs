@@ -5,7 +5,7 @@ use anyhow::Result;
 use crate::detectors::{is_excluded_prepared, prepare_exclude_patterns, Finding, PreparedExclude};
 
 /// Learning scope keys that apply to `repo_full_name`, broadest first:
-/// global (`""`), org (`"owner/"`), repo (`"owner/repo"`).
+/// workspace-wide (`""`), GitHub owner (`"owner/"`), repo (`"owner/repo"`).
 ///
 /// The org key keeps a trailing slash so it can never collide with a real
 /// `owner/repo` value. Before this tier existed the only shared scope was
@@ -56,11 +56,15 @@ fn path_matches_pattern(path: &str, pattern: &str) -> bool {
 #[derive(Clone)]
 pub struct LearningStore {
     pool: DbPool,
+    organization_id: String,
 }
 
 impl LearningStore {
-    pub fn from_pool(pool: &DbPool) -> Self {
-        Self { pool: pool.clone() }
+    pub fn for_organization(pool: &DbPool, organization_id: &str) -> Self {
+        Self {
+            pool: pool.clone(),
+            organization_id: organization_id.to_owned(),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -79,15 +83,16 @@ impl LearningStore {
         let by = dismissed_by.map(str::to_string);
         db_execute!(
             &self.pool,
-            "INSERT INTO dismissed_findings (fingerprint, detector, file, line, message, repo_full_name, pr_number, dismissed_by, is_maintainer)
-             VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)
-             ON CONFLICT(repo_full_name, fingerprint) DO UPDATE SET
+            "INSERT INTO dismissed_findings (organization_id, fingerprint, detector, file, line, message, repo_full_name, pr_number, dismissed_by, is_maintainer)
+             VALUES (?::text::uuid, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+             ON CONFLICT(organization_id, repo_full_name, fingerprint) DO UPDATE SET
                detector = excluded.detector,
                file = excluded.file,
                message = excluded.message,
                pr_number = COALESCE(excluded.pr_number, dismissed_findings.pr_number),
                dismissed_by = COALESCE(excluded.dismissed_by, dismissed_findings.dismissed_by),
                is_maintainer = dismissed_findings.is_maintainer OR excluded.is_maintainer",
+            &self.organization_id,
             fingerprint,
             detector,
             file,
@@ -120,7 +125,8 @@ impl LearningStore {
         let repo = repo_full_name.unwrap_or("");
         Ok(db_execute!(
             &self.pool,
-            "DELETE FROM dismissed_findings WHERE fingerprint = ? AND repo_full_name = ?",
+            "DELETE FROM dismissed_findings WHERE organization_id = ?::text::uuid AND fingerprint = ? AND repo_full_name = ?",
+            &self.organization_id,
             fingerprint,
             repo
         )? > 0)
@@ -143,8 +149,9 @@ impl LearningStore {
             &self.pool,
             i64,
             "SELECT COUNT(DISTINCT pr_number) FROM dismissed_findings
-             WHERE detector = ? AND pr_number IS NOT NULL
+             WHERE organization_id = ?::text::uuid AND detector = ? AND pr_number IS NOT NULL
                AND repo_full_name = ?",
+            &self.organization_id,
             detector,
             repo
         )?)
@@ -160,8 +167,9 @@ impl LearningStore {
             &self.pool,
             i64,
             "SELECT COUNT(*) FROM dismissed_findings
-             WHERE detector = ? AND is_maintainer = TRUE
+             WHERE organization_id = ?::text::uuid AND detector = ? AND is_maintainer = TRUE
                AND repo_full_name = ANY(?)",
+            &self.organization_id,
             detector,
             &scopes
         )?)
@@ -171,9 +179,9 @@ impl LearningStore {
         let repo = rule.repo_full_name.clone();
         db_execute!(
             &self.pool,
-            "INSERT INTO learned_rules (id, detector, file_pattern, message_pattern, action, reason, repo_full_name, status, source_count)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
+            "INSERT INTO learned_rules (organization_id, id, detector, file_pattern, message_pattern, action, reason, repo_full_name, status, source_count)
+             VALUES (?::text::uuid, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(organization_id, id) DO UPDATE SET
                detector = excluded.detector,
                file_pattern = excluded.file_pattern,
                message_pattern = excluded.message_pattern,
@@ -182,6 +190,7 @@ impl LearningStore {
                repo_full_name = COALESCE(excluded.repo_full_name, learned_rules.repo_full_name),
                status = excluded.status,
                source_count = excluded.source_count",
+            &self.organization_id,
             &rule.id,
             &rule.detector,
             &rule.file_pattern,
@@ -200,7 +209,8 @@ impl LearningStore {
         let n = db_execute!(
             &self.pool,
             "UPDATE learned_rules SET status = 'approved', approved_at = NOW()
-             WHERE id = ? AND status = 'suggested'",
+             WHERE organization_id = ?::text::uuid AND id = ? AND status = 'suggested'",
+            &self.organization_id,
             id
         )?;
         Ok(n > 0)
@@ -211,7 +221,8 @@ impl LearningStore {
         let n = db_execute!(
             &self.pool,
             "UPDATE learned_rules SET status = 'archived', archived_at = NOW()
-             WHERE id = ? AND status IN ('suggested', 'approved')",
+             WHERE organization_id = ?::text::uuid AND id = ? AND status IN ('suggested', 'approved')",
+            &self.organization_id,
             id
         )?;
         Ok(n > 0)
@@ -230,9 +241,10 @@ impl LearningStore {
             &self.pool,
             (String, Option<String>),
             "SELECT id, file_pattern FROM learned_rules
-             WHERE detector = ? AND status = 'approved'
+             WHERE organization_id = ?::text::uuid AND detector = ? AND status = 'approved'
                AND COALESCE(repo_full_name, '') = ANY(?)
              ORDER BY length(COALESCE(repo_full_name, '')) DESC, source_count DESC, id",
+            &self.organization_id,
             detector,
             &scopes
         )?;
@@ -268,7 +280,9 @@ impl LearningStore {
             Row,
             "SELECT id, detector, file_pattern, message_pattern, action, reason, created_at, repo_full_name, status, source_count,
                     match_count, last_matched_at
-             FROM learned_rules ORDER BY created_at DESC LIMIT 200"
+             FROM learned_rules WHERE organization_id = ?::text::uuid
+             ORDER BY created_at DESC LIMIT 200",
+            &self.organization_id
         )?;
         Ok(rows
             .into_iter()
@@ -291,7 +305,12 @@ impl LearningStore {
     }
 
     pub async fn delete_rule(&self, id: &str) -> Result<bool> {
-        let n = db_execute!(&self.pool, "DELETE FROM learned_rules WHERE id = ?", id)?;
+        let n = db_execute!(
+            &self.pool,
+            "DELETE FROM learned_rules WHERE organization_id = ?::text::uuid AND id = ?",
+            &self.organization_id,
+            id
+        )?;
         Ok(n > 0)
     }
 
@@ -309,13 +328,14 @@ impl LearningStore {
             "SELECT detector, message FROM (
                 SELECT DISTINCT ON (detector, message) detector, message, dismissed_at
                   FROM dismissed_findings
-                 WHERE is_maintainer = TRUE
+                 WHERE organization_id = ?::text::uuid AND is_maintainer = TRUE
                    AND message <> ''
                    AND repo_full_name = ANY(?)
                  ORDER BY detector, message, dismissed_at DESC
              ) recent
              ORDER BY dismissed_at DESC
              LIMIT ?",
+            &self.organization_id,
             &scopes,
             limit
         )?)
@@ -324,8 +344,16 @@ impl LearningStore {
     #[cfg(test)]
     pub fn clear_for_test(&self) -> Result<()> {
         block_on(async {
-            db_execute!(&self.pool, "DELETE FROM dismissed_findings")?;
-            db_execute!(&self.pool, "DELETE FROM learned_rules")?;
+            db_execute!(
+                &self.pool,
+                "DELETE FROM dismissed_findings WHERE organization_id = ?::text::uuid",
+                &self.organization_id
+            )?;
+            db_execute!(
+                &self.pool,
+                "DELETE FROM learned_rules WHERE organization_id = ?::text::uuid",
+                &self.organization_id
+            )?;
             Ok::<_, sqlx::Error>(())
         })?;
         Ok(())
@@ -368,7 +396,8 @@ impl LearningStore {
                     &self.pool,
                     (String,),
                     "SELECT fingerprint FROM dismissed_findings
-                     WHERE fingerprint = ANY(?) AND repo_full_name = ANY(?)",
+                     WHERE organization_id = ?::text::uuid AND fingerprint = ANY(?) AND repo_full_name = ANY(?)",
+                    &self.organization_id,
                     &fingerprints,
                     &scopes
                 )
@@ -378,9 +407,10 @@ impl LearningStore {
                     &self.pool,
                     (String, String, Option<String>, Option<String>, String),
                     "SELECT id, detector, file_pattern, message_pattern, action FROM learned_rules
-                     WHERE status = 'approved'
+                     WHERE organization_id = ?::text::uuid AND status = 'approved'
                        AND COALESCE(repo_full_name, '') = ANY(?)
                      ORDER BY length(COALESCE(repo_full_name, '')) DESC, source_count DESC, id",
+                    &self.organization_id,
                     &scopes
                 )
             },
@@ -389,8 +419,9 @@ impl LearningStore {
                     &self.pool,
                     (String,),
                     "SELECT fingerprint FROM dismissed_findings
-                     WHERE length(fingerprint) BETWEEN ? AND ?
+                     WHERE organization_id = ?::text::uuid AND length(fingerprint) BETWEEN ? AND ?
                        AND repo_full_name = ANY(?)",
+                    &self.organization_id,
                     MIN_PREFIX_LEN,
                     max_prefix_len,
                     &scopes
@@ -513,9 +544,10 @@ impl LearningStore {
                 "UPDATE learned_rules AS r
                     SET match_count = r.match_count + h.n, last_matched_at = now()
                   FROM UNNEST(?::text[], ?::bigint[]) AS h(id, n)
-                  WHERE r.id = h.id",
+                  WHERE r.id = h.id AND r.organization_id = ?::text::uuid",
                 &ids,
-                &counts
+                &counts,
+                &self.organization_id
             ) {
                 tracing::warn!(error = %e, rules = ids.len(), "recording learned-rule hits failed");
             }

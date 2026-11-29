@@ -60,6 +60,26 @@ pub(crate) async fn get_organization_repo_by_full_name(
     )
 }
 
+/// Resolve the workspace only when both GitHub identifiers match an active connection.
+pub(crate) async fn connected_organization(
+    pool: &DbPool,
+    full_name: &str,
+    github_id: i64,
+    installation_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT r.organization_id::text FROM repos r
+         JOIN github_installations i ON i.id = r.installation_id
+             AND i.organization_id = r.organization_id
+         WHERE r.full_name = $1 AND r.github_id = $2 AND i.id = $3 AND i.status = 'active'",
+    )
+    .bind(full_name)
+    .bind(github_id)
+    .bind(installation_id)
+    .fetch_optional(pool.as_pg())
+    .await
+}
+
 pub async fn create_repo(pool: &DbPool, repo: &RepoCreate) -> Result<Repo, sqlx::Error> {
     create_repo_with_active(pool, repo, false).await
 }

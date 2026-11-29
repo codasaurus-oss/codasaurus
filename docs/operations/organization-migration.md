@@ -119,6 +119,13 @@ a delayed sign-in callback cannot recreate a session the provider has already en
 Existing sessions gain a provider session ID on their next sign-in.
 [ZITADEL back-channel logout setup](https://zitadel.com/docs/guides/integrate/back-channel-logout)
 
+Migration 0052 keys learning rules and finding dismissals by workspace. Existing feedback stays
+in the instance workspace. Dashboard moderation uses the active workspace, and review workers
+filter findings and load feedback in the job's workspace. GitHub reactions and review-thread
+updates require a matching repository ID and active installation. Comment commands require a
+verified repository connection in the instance workspace during the remaining cutover. Resync
+legacy repository entries that lack a GitHub repository ID before using comment commands.
+
 ## Deploy and verify
 
 Take a database snapshot before deploying. SQLx applies the migration in one transaction. The

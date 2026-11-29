@@ -949,20 +949,24 @@ async fn recent_maintainer_dismissals_are_ordered_by_recency() {
     ] {
         sqlx::query(
             "INSERT INTO dismissed_findings
-                (fingerprint, repo_full_name, detector, file, line, message, dismissed_at, is_maintainer)
-             VALUES ($1, $2, $3, '', 0, $4, NOW() - $5::interval, TRUE)",
+                (fingerprint, repo_full_name, detector, file, line, message, dismissed_at, is_maintainer, organization_id)
+             VALUES ($1, $2, $3, '', 0, $4, NOW() - $5::interval, TRUE, $6::text::uuid)",
         )
         .bind(fingerprint)
         .bind(&repo)
         .bind(detector)
         .bind(message)
         .bind(age)
+        .bind(db::DEFAULT_ORGANIZATION_ID)
         .execute(pool.as_pg())
         .await
         .expect("insert dismissal");
     }
 
-    let store = codasaurus::learning::store::LearningStore::from_pool(&pool);
+    let store = codasaurus::learning::store::LearningStore::for_organization(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+    );
     let rows = store
         .recent_maintainer_dismissals(Some(&repo), i64::MAX)
         .await

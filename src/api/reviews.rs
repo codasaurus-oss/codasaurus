@@ -225,11 +225,6 @@ pub(crate) async fn dismiss_finding(
     let access =
         super::rbac::require_capability(&state, &headers, super::rbac::Capability::ReviewWrite)
             .await?;
-    if access.organization_id != crate::db::DEFAULT_ORGANIZATION_ID {
-        return Err(ApiError::forbidden(
-            "Finding moderation requires the instance workspace",
-        ));
-    }
     let stored_fingerprint = body.fingerprint.trim();
     let fp = stored_fingerprint
         .rsplit(':')
@@ -269,7 +264,7 @@ pub(crate) async fn dismiss_finding(
             body.pr_number,
         )
     };
-    let store = LearningStore::from_pool(&state.pool);
+    let store = LearningStore::for_organization(&state.pool, &access.organization_id);
     store
         .dismiss_fingerprint_for_repo(
             fp,

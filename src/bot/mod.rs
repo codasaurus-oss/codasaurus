@@ -640,6 +640,14 @@ pub(crate) async fn handle_webhook(
         let cmd = commands::parse_bot_command(comment_body);
 
         if let Some(cmd) = cmd {
+            // Commands still use the instance workspace until their review and index
+            // operations carry explicit ownership.
+            let organization = webhook_repository_organization(&payload).await;
+            if organization.as_deref() != Some(db::DEFAULT_ORGANIZATION_ID) {
+                return Ok(Json(
+                    serde_json::json!({"status": "ok", "ignored": "repository_unconnected"}),
+                ));
+            }
             let is_pr = payload
                 .issue
                 .as_ref()
@@ -706,10 +714,16 @@ pub(crate) async fn handle_webhook(
             let comment_body = comment_body.to_string();
             let allowed = reactor_can_dismiss(&payload);
             tokio::spawn(async move {
-                if let Some(pool) = bot_db_pool() {
-                    if let Err(e) = reactions::handle_reaction_event(
+                if let (Some(pool), Some(organization)) = (
+                    bot_db_pool(),
+                    webhook_repository_organization(&payload).await,
+                ) {
+                    let store = crate::learning::store::LearningStore::for_organization(
                         pool,
-                        "created",
+                        &organization,
+                    );
+                    if let Err(e) = reactions::handle_reaction_event(
+                        &store,
                         &content,
                         &comment_body,
                         &repo_full_name,
@@ -736,9 +750,16 @@ pub(crate) async fn handle_webhook(
                 let action = payload.action.clone();
                 let allowed = thread_resolver_can_dismiss(&payload);
                 tokio::spawn(async move {
-                    if let Some(pool) = bot_db_pool() {
-                        if let Err(e) = threads::handle_thread_event(
+                    if let (Some(pool), Some(organization)) = (
+                        bot_db_pool(),
+                        webhook_repository_organization(&payload).await,
+                    ) {
+                        let store = crate::learning::store::LearningStore::for_organization(
                             pool,
+                            &organization,
+                        );
+                        if let Err(e) = threads::handle_thread_event(
+                            &store,
                             &action,
                             &thread,
                             &repo_full_name,
@@ -790,6 +811,21 @@ pub(crate) async fn handle_webhook(
         }
     }
     Ok(Json(serde_json::json!({"status": "ok"})))
+}
+
+async fn webhook_repository_organization(payload: &WebhookPayload) -> Option<String> {
+    let pool = bot_db_pool()?;
+    let repo = payload.repo.as_ref()?;
+    let name = repo["full_name"].as_str()?;
+    let github_id = repo["id"].as_i64()?;
+    let installation_id = payload.installation.as_ref()?.id;
+    match db::repos::connected_organization(pool, name, github_id, installation_id).await {
+        Ok(organization) => organization,
+        Err(error) => {
+            tracing::warn!(%error, "could not verify webhook repository ownership");
+            None
+        }
+    }
 }
 
 /// Global concurrency limit for reviews (org-scale safety).
