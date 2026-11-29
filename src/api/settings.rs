@@ -541,7 +541,7 @@ pub(crate) async fn test_github_connection(
     };
 
     let token = github_jwt::create_app_jwt(&app_id, &private_key)
-        .map_err(|e| ApiError::bad_request(format!("Invalid GitHub App credentials: {e}")))?;
+        .map_err(|e| ApiError::upstream("Invalid GitHub App credentials", e))?;
 
     let client = http_client(10)?;
     let resp = client
@@ -551,7 +551,7 @@ pub(crate) async fn test_github_connection(
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .map_err(|e| ApiError::bad_request(format!("GitHub API request failed: {e}")))?;
+        .map_err(|e| ApiError::upstream("Could not reach the GitHub API", e))?;
 
     if !resp.status().is_success() {
         return Err(ApiError::bad_request(format!(
@@ -616,7 +616,7 @@ pub(crate) async fn test_oidc_connection(
         .header("Accept", "application/json")
         .send()
         .await
-        .map_err(|e| ApiError::bad_request(format!("OIDC discovery request failed: {e}")))?;
+        .map_err(|e| ApiError::upstream("Could not reach the OIDC provider", e))?;
 
     if !resp.status().is_success() {
         return Err(ApiError::bad_request(format!(
@@ -628,7 +628,7 @@ pub(crate) async fn test_oidc_connection(
     let body: serde_json::Value = resp
         .json()
         .await
-        .map_err(|e| ApiError::bad_request(format!("Invalid OIDC discovery JSON: {e}")))?;
+        .map_err(|e| ApiError::upstream("OIDC provider returned an unexpected response", e))?;
 
     let auth = body["authorization_endpoint"].as_str().unwrap_or("");
     let token = body["token_endpoint"].as_str().unwrap_or("");
@@ -701,7 +701,7 @@ pub(crate) async fn test_jira_connection(
         .header("Accept", "application/json")
         .send()
         .await
-        .map_err(|e| ApiError::bad_request(format!("Jira request failed: {e}")))?;
+        .map_err(|e| ApiError::upstream("Could not reach Jira", e))?;
 
     if !resp.status().is_success() {
         return Err(ApiError::bad_request(format!(
@@ -744,7 +744,7 @@ pub(crate) async fn test_linear_connection(
         .json(&query)
         .send()
         .await
-        .map_err(|e| ApiError::bad_request(format!("Linear request failed: {e}")))?;
+        .map_err(|e| ApiError::upstream("Could not reach Linear", e))?;
 
     if !resp.status().is_success() {
         return Err(ApiError::bad_request(format!(
@@ -756,13 +756,13 @@ pub(crate) async fn test_linear_connection(
     let body: serde_json::Value = resp
         .json()
         .await
-        .map_err(|e| ApiError::bad_request(format!("Invalid Linear response: {e}")))?;
+        .map_err(|e| ApiError::upstream("Linear returned an unexpected response", e))?;
 
     if body.get("errors").is_some() {
         let msg = body["errors"][0]["message"]
             .as_str()
             .unwrap_or("GraphQL error");
-        return Err(ApiError::bad_request(format!("Linear API error: {msg}")));
+        return Err(ApiError::upstream("Linear rejected the request", msg));
     }
 
     let viewer = &body["data"]["viewer"];

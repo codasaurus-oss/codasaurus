@@ -545,11 +545,12 @@ pub(crate) async fn setup_database(
     match provider.as_str() {
         "postgres" | "" => {
             // Always verify the live pool first (Compose / env boots).
-            state
-                .pool
-                .ping()
-                .await
-                .map_err(|e| ApiError::bad_request(format!("Live Postgres ping failed: {e}")))?;
+            state.pool.ping().await.map_err(|e| {
+                ApiError::upstream(
+                    "Could not connect to the database with the supplied settings",
+                    e,
+                )
+            })?;
 
             let mut message = "Connected to PostgreSQL".to_string();
 
@@ -567,11 +568,11 @@ pub(crate) async fn setup_database(
                     .map_err(ApiError::bad_request)?;
                 let test_pool = sqlx::PgPool::connect(&db_url)
                     .await
-                    .map_err(|e| ApiError::bad_request(format!("Cannot connect: {e}")))?;
+                    .map_err(|e| ApiError::upstream("Could not connect to the database", e))?;
                 sqlx::query_scalar::<_, i32>("SELECT 1")
                     .fetch_one(&test_pool)
                     .await
-                    .map_err(|e| ApiError::bad_request(format!("Test query failed: {e}")))?;
+                    .map_err(|e| ApiError::upstream("Database connection test failed", e))?;
                 test_pool.close().await;
                 // Do not persist credentials in app_config — use DATABASE_URL env.
                 message =
@@ -1248,7 +1249,7 @@ pub(crate) async fn setup_github(
 
     // Validate credentials by generating an RS256 JWT and hitting the GitHub API
     let token = github_jwt::create_app_jwt(&body.app_id, &body.private_key)
-        .map_err(|e| ApiError::bad_request(format!("Invalid GitHub App credentials: {e}")))?;
+        .map_err(|e| ApiError::upstream("Invalid GitHub App credentials", e))?;
 
     let client = http_client(10)?;
 
@@ -1258,7 +1259,7 @@ pub(crate) async fn setup_github(
         .header("User-Agent", "codasaurus")
         .send()
         .await
-        .map_err(|e| ApiError::bad_request(format!("GitHub API request failed: {e}")))?;
+        .map_err(|e| ApiError::upstream("Could not reach the GitHub API", e))?;
 
     let test_passed = resp.status().is_success();
     if !test_passed {
@@ -1507,7 +1508,7 @@ pub(crate) async fn github_callback(
         .header("User-Agent", "codasaurus")
         .send()
         .await
-        .map_err(|e| ApiError::bad_request(format!("GitHub API request failed: {e}")))?;
+        .map_err(|e| ApiError::upstream("Could not reach the GitHub API", e))?;
 
     if !resp.status().is_success() {
         return Err(github_conversion_error(resp.status()));
@@ -1516,7 +1517,7 @@ pub(crate) async fn github_callback(
     let data: serde_json::Value = resp
         .json()
         .await
-        .map_err(|e| ApiError::bad_request(format!("Invalid GitHub response: {e}")))?;
+        .map_err(|e| ApiError::upstream("GitHub returned an unexpected response", e))?;
 
     let app_id = data["id"]
         .as_i64()

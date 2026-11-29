@@ -72,12 +72,12 @@ async fn metadata(base_url: &str) -> Result<Metadata, ApiError> {
         .get(&url)
         .send()
         .await
-        .map_err(|e| ApiError::bad_request(format!("OAuth discovery failed: {e}")))?
+        .map_err(|e| ApiError::upstream("Could not reach the OAuth provider", e))?
         .json()
         .await
-        .map_err(|e| ApiError::bad_request(format!("Invalid OAuth metadata: {e}")))?;
+        .map_err(|e| ApiError::upstream("OAuth provider returned invalid metadata", e))?;
     serde_json::from_value(value)
-        .map_err(|e| ApiError::bad_request(format!("Invalid OAuth endpoints: {e}")))
+        .map_err(|e| ApiError::upstream("OAuth provider returned invalid endpoints", e))
 }
 
 async fn start(
@@ -183,14 +183,14 @@ async fn callback(
         .form(&form)
         .send()
         .await
-        .map_err(|e| ApiError::bad_request(format!("Token exchange failed: {e}")))?;
+        .map_err(|e| ApiError::upstream("OAuth token exchange failed", e))?;
     if !response.status().is_success() {
         return Err(ApiError::bad_request("OAuth token exchange was rejected"));
     }
     let token: serde_json::Value = response
         .json()
         .await
-        .map_err(|e| ApiError::bad_request(format!("Invalid token response: {e}")))?;
+        .map_err(|e| ApiError::upstream("OAuth provider returned an invalid token response", e))?;
     let access = token["access_token"]
         .as_str()
         .ok_or_else(|| ApiError::bad_request("Token response has no access_token"))?;

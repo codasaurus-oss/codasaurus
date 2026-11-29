@@ -346,7 +346,7 @@ pub(crate) async fn oidc_callback(
     axum::extract::Query(params): axum::extract::Query<OidcCallbackParams>,
 ) -> Result<impl IntoResponse, ApiError> {
     if let Some(err) = params.error {
-        return Err(ApiError::bad_request(format!("OIDC error: {err}")));
+        return Err(ApiError::upstream("OIDC sign-in was rejected", err));
     }
     let code = params
         .code
@@ -522,8 +522,11 @@ pub(crate) async fn accept_invite(
             }
         }
         if let sqlx::Error::Protocol(ref msg) = e {
-            if msg.starts_with("Invite not found") || msg.starts_with("Account already belongs") {
-                return ApiError::bad_request(msg.clone());
+            if msg.starts_with("Invite not found") {
+                return ApiError::upstream("Invalid or expired invite", msg);
+            }
+            if msg.starts_with("Account already belongs") {
+                return ApiError::upstream("Account already belongs to another user", msg);
             }
         }
         ApiError::internal_error(e)

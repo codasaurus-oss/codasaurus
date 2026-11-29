@@ -206,7 +206,7 @@ async fn installation_repos(
         &RetryConfig::api_default(),
     )
     .await
-    .map_err(|e| ApiError::bad_request(format!("Token request: {e}")))?;
+    .map_err(|e| ApiError::upstream("Could not obtain a GitHub installation token", e))?;
 
     let Some(token) = token_resp["token"].as_str() else {
         return Ok(None);
@@ -254,12 +254,12 @@ async fn github_json_page<T: serde::de::DeserializeOwned>(
         client.get(url).headers(headers.clone())
     })
     .await
-    .map_err(|error| ApiError::bad_request(format!("GitHub request failed: {error}")))?;
+    .map_err(|error| ApiError::upstream("GitHub request failed", error))?;
     let next = next_github_link(response.headers());
     let data = response
         .json()
         .await
-        .map_err(|error| ApiError::bad_request(format!("Invalid GitHub response: {error}")))?;
+        .map_err(|error| ApiError::upstream("GitHub returned an unexpected response", error))?;
     Ok((data, next))
 }
 
