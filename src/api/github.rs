@@ -12,29 +12,9 @@ use super::errors::ApiError;
 use super::rbac::{self, MinRole};
 use super::AppState;
 
-/// Test-only GitHub base override for slug resolution and claim verification.
-/// It does not exist in production builds: a user-settable GitHub base URL is
-/// an SSRF foot-gun.
-#[cfg(test)]
-static GITHUB_API_BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-#[cfg(test)]
-pub(crate) fn set_github_api_base_for_tests(base: &str) {
-    GITHUB_API_BASE
-        .set(base.to_owned())
-        .expect("GitHub API base test override may only be set once");
-}
-
-/// Base URL used by slug resolution and install-claim verification only.
-fn github_api_base() -> &'static str {
-    #[cfg(test)]
-    {
-        if let Some(base) = GITHUB_API_BASE.get() {
-            return base.as_str();
-        }
-    }
-    "https://api.github.com"
-}
+// The one process-wide GitHub base lives in `crate::github_api`. These
+// re-exports keep the historical seam names used by this module and its tests.
+use crate::github_api::base as github_api_base;
 
 fn github_client() -> Option<reqwest::Client> {
     reqwest::Client::builder()
@@ -460,86 +440,10 @@ pub(crate) async fn install_claim_callback(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
-    use std::sync::{Arc, Mutex};
-
-    /// One loopback GitHub for the whole module: the base override may only be
-    /// set once, so tests share it and differ by installation id. It runs on a
-    /// dedicated runtime in a background thread so it outlives whichever test
-    /// happens to initialize it.
-    struct FakeGitHub {
-        unverified: Arc<Mutex<HashSet<i64>>>,
-    }
-
-    static FAKE: std::sync::LazyLock<FakeGitHub> = std::sync::LazyLock::new(|| {
-        let unverified: Arc<Mutex<HashSet<i64>>> = Arc::default();
-        let app = Router::new()
-            .route(
-                "/app/installations/{id}",
-                get({
-                    let unverified = unverified.clone();
-                    move |axum::extract::Path(id): axum::extract::Path<i64>| {
-                        let unverified = unverified.clone();
-                        async move {
-                            if unverified.lock().unwrap().contains(&id) {
-                                return StatusCode::NOT_FOUND.into_response();
-                            }
-                            Json(json!({ "id": id, "app_id": 1 })).into_response()
-                        }
-                    }
-                }),
-            )
-            .route(
-                "/app/installations/{id}/access_tokens",
-                post(
-                    |axum::extract::Path(id): axum::extract::Path<i64>| async move {
-                        Json(json!({ "token": format!("ghs_{id}") }))
-                    },
-                ),
-            )
-            .route(
-                "/installation/repositories",
-                get(|headers: HeaderMap| async move {
-                    // The installation token issued above carries the id.
-                    let id = headers
-                        .get("authorization")
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(|value| value.strip_prefix("Bearer ghs_"))
-                        .and_then(|id| id.parse::<i64>().ok())
-                        .unwrap_or(0);
-                    Json(json!({
-                        "total_count": 1,
-                        "repositories": [{
-                            "id": id,
-                            "full_name": format!("acme/repo-{id}"),
-                            "default_branch": "main",
-                            "private": false,
-                        }]
-                    }))
-                }),
-            );
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fake GitHub listener");
-        listener
-            .set_nonblocking(true)
-            .expect("fake GitHub listener nonblocking");
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("fake GitHub runtime");
-            runtime.block_on(async move {
-                let listener = tokio::net::TcpListener::from_std(listener)
-                    .expect("fake GitHub async listener");
-                axum::serve(listener, app).await.unwrap();
-            });
-        });
-        set_github_api_base_for_tests(&base);
-        FakeGitHub { unverified }
-    });
-
-    fn fake_github() -> &'static FakeGitHub {
-        &FAKE
+    /// All unit tests share one loopback GitHub because the base override may
+    /// be installed only once. Installation ids distinguish the scenarios.
+    fn fake_github() -> &'static crate::github_api::test_support::FakeGitHub {
+        crate::github_api::test_support::fake()
     }
 
     async fn test_pool() -> Option<db::DbPool> {

@@ -257,7 +257,7 @@ pub async fn fetch_linked_issues(
         let sem = Arc::clone(&semaphore);
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire().await.ok()?;
-            let url = format!("https://api.github.com/repos/{repo}/issues/{n}");
+            let url = crate::github_api::url(&format!("/repos/{repo}/issues/{n}"));
             let resp = retry_async(
                 &RetryConfig::api_default(),
                 "fetch_linked_issue",

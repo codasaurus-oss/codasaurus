@@ -142,10 +142,12 @@ pub async fn mine_pr_comment_feedback(
 ) -> Result<usize> {
     let mut learned = 0usize;
 
-    let issue_url =
-        format!("https://api.github.com/repos/{repo}/issues/{pr_number}/comments?per_page=40");
-    let review_url =
-        format!("https://api.github.com/repos/{repo}/pulls/{pr_number}/comments?per_page=40");
+    let issue_url = crate::github_api::url(&format!(
+        "/repos/{repo}/issues/{pr_number}/comments?per_page=40"
+    ));
+    let review_url = crate::github_api::url(&format!(
+        "/repos/{repo}/pulls/{pr_number}/comments?per_page=40"
+    ));
 
     let (issue_comments, review_comments) = tokio::join!(
         fetch_comment_bodies(client, headers, &issue_url),

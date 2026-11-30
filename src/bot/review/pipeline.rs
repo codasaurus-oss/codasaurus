@@ -347,7 +347,8 @@ pub(crate) async fn review_pr_with_options(
     };
 
     let pr_author = pr["user"]["login"].as_str().unwrap_or("");
-    let commits_url = format!("https://api.github.com/repos/{repo_name}/pulls/{pr_number}/commits");
+    let commits_url =
+        crate::github_api::url(&format!("/repos/{repo_name}/pulls/{pr_number}/commits"));
     let (fetched_critical, commit_messages) = tokio::join!(
         async {
             if critical_paths.is_empty() {
@@ -1927,113 +1928,12 @@ mod tests {
         assert!(publication_target_is_current(&incomplete, "review-head", Some(20)).is_err());
     }
 
-    /// Fake GitHub API implementing only the two endpoints the review publish
-    /// path needs: listing reviews and creating one. One loopback server is
-    /// shared because the test-only API-base override may be set only once.
-    struct ReviewStub {
-        log: std::sync::Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>>,
-        reviews: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
-        fail_next_post: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    static REVIEW_STUB: std::sync::LazyLock<ReviewStub> = std::sync::LazyLock::new(|| {
-        use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let reviews = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let fail_next_post = std::sync::Arc::new(AtomicBool::new(false));
-        let logged = std::sync::Arc::clone(&log);
-        let listed = std::sync::Arc::clone(&reviews);
-        let fail = std::sync::Arc::clone(&fail_next_post);
-        let app = Router::new().fallback(move |request: Request| {
-            let logged = std::sync::Arc::clone(&logged);
-            let listed = std::sync::Arc::clone(&listed);
-            let fail = std::sync::Arc::clone(&fail);
-            async move {
-                let (parts, body) = request.into_parts();
-                let method = parts.method.to_string();
-                let path = parts.uri.path().to_string();
-                let bytes = axum::body::to_bytes(body, 1 << 20)
-                    .await
-                    .unwrap_or_default();
-                let payload = serde_json::from_slice::<serde_json::Value>(&bytes)
-                    .unwrap_or(serde_json::Value::Null);
-                logged
-                    .lock()
-                    .unwrap()
-                    .push((method.clone(), path.clone(), payload.clone()));
-                if method == "GET" && path.ends_with("/reviews") {
-                    let current = listed.lock().unwrap().clone();
-                    return Json(current).into_response();
-                }
-                if method == "POST" && path.ends_with("/reviews") {
-                    let mut review = payload;
-                    let id = listed.lock().unwrap().len() as i64 + 1;
-                    review["id"] = serde_json::json!(id);
-                    // Record first, then fail: this is the ambiguous case
-                    // where the write landed but the caller saw a 502.
-                    listed.lock().unwrap().push(review);
-                    if fail.swap(false, Ordering::SeqCst) {
-                        return StatusCode::BAD_GATEWAY.into_response();
-                    }
-                    return Json(serde_json::json!({ "id": id })).into_response();
-                }
-                Json(serde_json::Value::Array(Vec::new())).into_response()
-            }
-        });
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("review stub listener");
-        listener
-            .set_nonblocking(true)
-            .expect("review stub listener nonblocking");
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("review stub runtime");
-            runtime.block_on(async move {
-                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                axum::serve(listener, app).await.unwrap();
-            });
-        });
-        crate::bot::review::github::set_github_api_base_for_tests(&base);
-        ReviewStub {
-            log,
-            reviews,
-            fail_next_post,
-        }
-    });
-
-    impl ReviewStub {
-        async fn start() -> &'static Self {
-            &REVIEW_STUB
-        }
-
-        fn review_posts(&self) -> Vec<serde_json::Value> {
-            self.log
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(method, path, _)| method == "POST" && path.ends_with("/reviews"))
-                .map(|(_, _, body)| body.clone())
-                .collect()
-        }
-
-        fn reset(&self) {
-            self.log.lock().unwrap().clear();
-            self.reviews.lock().unwrap().clear();
-            self.fail_next_post
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
     #[tokio::test]
     async fn review_publish_posts_once_and_reconciles_after_ambiguous_failure() {
         use std::sync::atomic::Ordering;
 
         let _guard = crate::db::TEST_POOL_LOCK.lock().await;
-        let stub = ReviewStub::start().await;
+        let stub = crate::github_api::test_support::fake();
         stub.reset();
         let client = reqwest::Client::new();
         let body = serde_json::json!({
@@ -2109,7 +2009,7 @@ mod tests {
         const WEBHOOK_SECRET: &str = "review-lifecycle-webhook-secret";
 
         let _guard = crate::db::TEST_POOL_LOCK.lock().await;
-        let stub = ReviewStub::start().await;
+        let stub = crate::github_api::test_support::fake();
         stub.reset();
 
         let url = crate::db::test_database_url();

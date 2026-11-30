@@ -70,7 +70,7 @@ pub async fn patch_pull_request(
     if title.is_none() && body.is_none() {
         return Ok(false);
     }
-    let url = format!("https://api.github.com/repos/{repo}/pulls/{pr_number}");
+    let url = crate::github_api::url(&format!("/repos/{repo}/pulls/{pr_number}"));
     let mut payload = serde_json::Map::new();
     if let Some(t) = title {
         payload.insert("title".into(), serde_json::Value::String(t.to_string()));
@@ -117,7 +117,9 @@ pub async fn request_pull_reviewers(
         return Ok(());
     }
 
-    let url = format!("https://api.github.com/repos/{repo}/pulls/{pr_number}/requested_reviewers");
+    let url = crate::github_api::url(&format!(
+        "/repos/{repo}/pulls/{pr_number}/requested_reviewers"
+    ));
     let body = serde_json::json!({
         "reviewers": users,
         "team_reviewers": teams,
@@ -253,7 +255,7 @@ impl ReviewCheck {
         publish_check_run(
             client,
             headers,
-            &format!("https://api.github.com/repos/{repo}"),
+            &crate::github_api::url(&format!("/repos/{repo}")),
             head_sha,
             app_id.parse::<i64>().ok().filter(|id| *id > 0),
             &self.conclusion,
@@ -426,7 +428,7 @@ pub async fn apply_labels(
     }
     ensure_labels_exist(client, headers, repo, labels).await;
 
-    let url = format!("https://api.github.com/repos/{repo}/issues/{pr_number}/labels");
+    let url = crate::github_api::url(&format!("/repos/{repo}/issues/{pr_number}/labels"));
     let body = serde_json::json!({ "labels": labels });
     let resp = post_json(client, headers, &url, &body, "apply_labels").await?;
     if !resp.status().is_success() {
@@ -456,7 +458,7 @@ async fn ensure_labels_exist(
     labels: &[String],
 ) {
     for name in labels {
-        let url = format!("https://api.github.com/repos/{repo}/labels");
+        let url = crate::github_api::url(&format!("/repos/{repo}/labels"));
         let body = serde_json::json!({
             "name": name,
             "color": label_color(name),

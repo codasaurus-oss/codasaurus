@@ -229,7 +229,8 @@ async fn post_auto_fix_suggestions(
         "event": "COMMENT",
         "comments": comments,
     });
-    let review_url = format!("https://api.github.com/repos/{repo_name}/pulls/{pr_number}/reviews");
+    let review_url =
+        crate::github_api::url(&format!("/repos/{repo_name}/pulls/{pr_number}/reviews"));
     let resp = client
         .post(&review_url)
         .header("Authorization", auth_header)

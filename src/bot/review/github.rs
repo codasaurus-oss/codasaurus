@@ -10,28 +10,9 @@ const PER_PAGE: usize = crate::util::github::PR_FILES_PER_PAGE;
 /// GitHub exposes at most 3,000 PR files (30 pages of 100).
 const MAX_PR_FILE_PAGES: usize = crate::util::github::MAX_PR_FILE_PAGES;
 
-/// Test-only base override for the review-publish path. It does not exist in
-/// production builds: a user-settable GitHub base URL is an SSRF foot-gun.
-#[cfg(test)]
-static GITHUB_API_BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-#[cfg(test)]
-pub(crate) fn set_github_api_base_for_tests(base: &str) {
-    GITHUB_API_BASE
-        .set(base.to_owned())
-        .expect("GitHub API base test override may only be set once");
-}
-
-/// Base URL used by review publication and its idempotency listing only.
-pub(crate) fn github_api_base() -> &'static str {
-    #[cfg(test)]
-    {
-        if let Some(base) = GITHUB_API_BASE.get() {
-            return base.as_str();
-        }
-    }
-    "https://api.github.com"
-}
+// The one process-wide GitHub base lives in `crate::github_api`. These
+// re-exports keep the historical seam names used by callers and tests.
+pub(crate) use crate::github_api::base as github_api_base;
 
 /// Build a production-configured GitHub API client with timeouts and pooling.
 pub(crate) static GITHUB_CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
@@ -61,7 +42,7 @@ pub async fn fetch_pull_request(
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("GitHub API client not available (failed to initialize)"))?;
     let headers = github_api_headers(&format!("Bearer {token}"))?;
-    let url = format!("https://api.github.com/repos/{repo_name}/pulls/{pr_number}");
+    let url = crate::github_api::url(&format!("/repos/{repo_name}/pulls/{pr_number}"));
     github_get(
         client,
         &headers,
@@ -191,9 +172,9 @@ pub(crate) async fn fetch_pr_files(
     let headers = github_api_headers(auth_header)?;
     let mut all_files = Vec::new();
     for page_number in 1..=MAX_PR_FILE_PAGES {
-        let url = format!(
-            "https://api.github.com/repos/{repo_name}/pulls/{pr_number}/files?per_page={PER_PAGE}&page={page_number}"
-        );
+        let url = crate::github_api::url(&format!(
+            "/repos/{repo_name}/pulls/{pr_number}/files?per_page={PER_PAGE}&page={page_number}"
+        ));
         let page: Vec<serde_json::Value> = github_get(
             client,
             &headers,
@@ -223,9 +204,9 @@ pub(crate) async fn posted_inline_fingerprints(
 ) -> std::collections::HashSet<String> {
     let mut seen = std::collections::HashSet::new();
     for page in 1..=MAX_INLINE_COMMENT_PAGES {
-        let url = format!(
-            "https://api.github.com/repos/{repo_name}/pulls/{pr_number}/comments?per_page={PER_PAGE}&page={page}"
-        );
+        let url = crate::github_api::url(&format!(
+            "/repos/{repo_name}/pulls/{pr_number}/comments?per_page={PER_PAGE}&page={page}"
+        ));
         let fetched = github_get::<Vec<serde_json::Value>>(
             client,
             headers,
@@ -402,7 +383,7 @@ pub(crate) async fn post_or_update_comment(
     let comment_id = post_or_update_comment_inner(
         client,
         auth_header,
-        "https://api.github.com",
+        crate::github_api::base(),
         repo_name,
         pr_number,
         body,

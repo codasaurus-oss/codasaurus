@@ -296,7 +296,7 @@ async fn post_issue_comment_kind(
     post_issue_comment_kind_inner(
         github_client()?,
         &auth,
-        "https://api.github.com",
+        crate::github_api::base(),
         repo,
         pr,
         body,

@@ -1256,7 +1256,7 @@ pub(crate) async fn setup_github(
     let client = http_client(10)?;
 
     let resp = client
-        .get("https://api.github.com/app")
+        .get(crate::github_api::url("/app"))
         .header("Authorization", format!("Bearer {token}"))
         .header("User-Agent", "codasaurus")
         .send()
@@ -1498,7 +1498,7 @@ pub(crate) async fn github_callback(
     consume_github_manifest_state(&state.redis, body.state.as_deref(), &headers).await?;
     let client = http_client(30)?;
 
-    let mut endpoint = url::Url::parse("https://api.github.com/app-manifests")
+    let mut endpoint = url::Url::parse(&crate::github_api::url("/app-manifests"))
         .map_err(ApiError::internal_error)?;
     endpoint
         .path_segments_mut()

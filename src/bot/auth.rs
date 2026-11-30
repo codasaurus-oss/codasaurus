@@ -64,9 +64,9 @@ pub(crate) async fn exchange_installation_token(
         &is_reqwest_error_retryable,
         || async {
             let request = client
-                .post(format!(
-                    "https://api.github.com/app/installations/{installation_id}/access_tokens"
-                ))
+                .post(crate::github_api::url(&format!(
+                    "/app/installations/{installation_id}/access_tokens"
+                )))
                 .header("Authorization", &jwt_auth)
                 .header("Accept", "application/vnd.github+json")
                 .header(

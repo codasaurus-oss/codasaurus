@@ -548,7 +548,7 @@ pub(crate) async fn test_github_connection(
 
     let client = http_client(10)?;
     let resp = client
-        .get("https://api.github.com/app")
+        .get(crate::github_api::url("/app"))
         .header("Authorization", format!("Bearer {token}"))
         .header("User-Agent", "codasaurus")
         .header("Accept", "application/vnd.github+json")

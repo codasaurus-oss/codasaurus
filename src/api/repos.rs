@@ -147,7 +147,7 @@ where
     Fut: std::future::Future<Output = Result<(Vec<Installation>, Option<String>), ApiError>>,
 {
     let mut installations = Vec::new();
-    let mut next = Some("https://api.github.com/app/installations?per_page=100".to_owned());
+    let mut next = Some(crate::github_api::url("/app/installations?per_page=100"));
     for _ in 0..10 {
         let Some(url) = next.take() else { break };
         match fetch_page(url).await {
@@ -206,7 +206,7 @@ async fn installation_repos(
     let token_resp: serde_json::Value = github_post(
         client,
         jwt_headers,
-        &format!("https://api.github.com/app/installations/{inst_id}/access_tokens"),
+        &crate::github_api::url(&format!("/app/installations/{inst_id}/access_tokens")),
         None,
         "sync_installation_token",
         &RetryConfig::api_default(),
@@ -221,8 +221,9 @@ async fn installation_repos(
         github_api_headers(&format!("Bearer {token}")).map_err(ApiError::internal_error)?;
 
     let mut all_repos: Vec<serde_json::Value> = Vec::new();
-    let mut page_url: Option<String> =
-        Some("https://api.github.com/installation/repositories?per_page=100".into());
+    let mut page_url: Option<String> = Some(crate::github_api::url(
+        "/installation/repositories?per_page=100",
+    ));
     let mut pages = 0u32;
 
     while let Some(url) = page_url.take() {
@@ -369,8 +370,8 @@ mod tests {
             let page = requested.len();
             async move {
                 let (id, next) = match page {
-                    1 => (1, "https://api.github.com/app/installations?page=2"),
-                    2 => (2, "https://api.github.com/app/installations?page=3"),
+                    1 => (1, crate::github_api::url("/app/installations?page=2")),
+                    2 => (2, crate::github_api::url("/app/installations?page=3")),
                     _ => return Err(ApiError::bad_request("page unavailable")),
                 };
                 Ok((
@@ -378,7 +379,7 @@ mod tests {
                         id,
                         suspended_at: None,
                     }],
-                    Some(next.into()),
+                    Some(next),
                 ))
             }
         })
@@ -389,9 +390,9 @@ mod tests {
         assert_eq!(
             requested,
             [
-                "https://api.github.com/app/installations?per_page=100",
-                "https://api.github.com/app/installations?page=2",
-                "https://api.github.com/app/installations?page=3",
+                crate::github_api::url("/app/installations?per_page=100"),
+                crate::github_api::url("/app/installations?page=2"),
+                crate::github_api::url("/app/installations?page=3"),
             ]
         );
         assert_eq!(

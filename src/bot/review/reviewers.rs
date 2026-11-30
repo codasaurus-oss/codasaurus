@@ -44,9 +44,9 @@ pub(crate) async fn suggest_reviewers(
             };
 
             let encoded_path = crate::util::url_encode_path(&filename);
-            let commits_url = format!(
-                "https://api.github.com/repos/{repo}/commits?path={encoded_path}&per_page=3"
-            );
+            let commits_url = crate::github_api::url(&format!(
+                "/repos/{repo}/commits?path={encoded_path}&per_page=3"
+            ));
             let commits: Vec<serde_json::Value> = match crate::retry::retry_async(
                 &crate::retry::RetryConfig::quick(),
                 "suggest_reviewer_commits",
