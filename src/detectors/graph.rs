@@ -167,3 +167,74 @@ pub fn detect(parsed_files: &[ParsedFile]) -> Vec<Finding> {
 
     findings
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::{Import, SourceLine};
+
+    fn file(path: &str, content: &str, imports: &[&str]) -> ParsedFile {
+        ParsedFile {
+            path: path.into(),
+            language: "javascript".into(),
+            raw_content: content.into(),
+            lines: vec![SourceLine {
+                number: 1,
+                content: content.into(),
+            }],
+            imports: imports
+                .iter()
+                .map(|name| Import {
+                    name: (*name).into(),
+                    line: 1,
+                    column: 0,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn flags_symbol_with_wide_blast_radius() {
+        let mut files = vec![file(
+            "src/a.js",
+            "export const sharedHelper = build();",
+            &[],
+        )];
+        for i in 0..6 {
+            files.push(file(
+                &format!("src/consumer{i}.js"),
+                "import { sharedHelper } from \"./a.js\";",
+                &["sharedHelper"],
+            ));
+        }
+
+        let findings = detect(&files);
+        assert!(
+            findings.iter().any(|f| f.detector == "graph"
+                && f.severity == "info"
+                && f.message.contains("blast radius")
+                && f.message.contains("src/a.js::sharedHelper")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn ignores_narrow_change_and_empty_input() {
+        let files = [
+            file(
+                "src/a.js",
+                "export const formatDate = (d) => d.toISOString();",
+                &["date-fns"],
+            ),
+            file(
+                "src/b.js",
+                "import { formatDate } from \"./a.js\";",
+                &["formatDate"],
+            ),
+        ];
+
+        let findings = detect(&files);
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(detect(&[]).is_empty());
+    }
+}

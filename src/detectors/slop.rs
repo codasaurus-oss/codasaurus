@@ -115,3 +115,78 @@ pub fn detect_slop(
         vec![]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::SourceLine;
+
+    fn file(path: &str, content: &str) -> ParsedFile {
+        ParsedFile {
+            path: path.into(),
+            language: "javascript".into(),
+            raw_content: content.into(),
+            lines: vec![SourceLine {
+                number: 1,
+                content: content.into(),
+            }],
+            imports: vec![],
+        }
+    }
+
+    #[test]
+    fn flags_vague_title_with_no_description() {
+        let files = [
+            file("src/a.js", "const x = compute();"),
+            file("src/b.js", "const y = transform(x);"),
+        ];
+        let commits = vec!["wip".to_string(), "wip".to_string(), "wip".to_string()];
+
+        let findings = detect_slop(&files, "various changes", "", &commits);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let finding = &findings[0];
+        assert_eq!(finding.detector, "slop-detection");
+        assert_eq!(finding.severity, "warning");
+        assert!(
+            finding
+                .message
+                .contains("Generic PR title typical of AI output"),
+            "{}",
+            finding.message
+        );
+        assert!(
+            finding
+                .message
+                .contains("Missing or minimal PR description"),
+            "{}",
+            finding.message
+        );
+    }
+
+    #[test]
+    fn accepts_described_small_pr() {
+        let files = [
+            file(
+                "src/oauth.js",
+                "export function refresh(token) { return retry(token); }",
+            ),
+            file(
+                "src/retry.js",
+                "export function retry(token) { return call(token); }",
+            ),
+        ];
+        let commits = vec![
+            "Add bounded retry to OAuth refresh".to_string(),
+            "Cover transient 5xx in refresh tests".to_string(),
+        ];
+
+        let findings = detect_slop(
+            &files,
+            "Harden OAuth token refresh retries",
+            "Adds bounded retries to the OAuth token refresh loop so a transient 5xx \
+             response no longer drops the user session.",
+            &commits,
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+}
