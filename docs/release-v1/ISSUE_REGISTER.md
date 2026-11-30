@@ -1,6 +1,6 @@
 # Issue Register
 
-Consolidated from hardening pass 1 records. Statuses re-checked on `hardening/2026-11-29` at backend HEAD `7293b13` and frontend submodule pin `b713aec`; every OPEN→FIXED change below cites the shipped commit and the changed file:line or a named test that exists in-tree. Final gate results are recorded in `TEST_EVIDENCE.md` and `RELEASE_READINESS_REPORT.md`; the history below was confirmed by code and commit reads.
+Consolidated from hardening pass 1 records. Statuses re-checked on `hardening/2026-11-29` at backend HEAD `5f0cf76` and frontend submodule pin `f5b1d35`; every OPEN→FIXED change below cites the shipped commit and the changed file:line or a named test that exists in-tree. Final gate results are recorded in `TEST_EVIDENCE.md` and `RELEASE_READINESS_REPORT.md`; the history below was confirmed by code and commit reads.
 
 ## Confirmed Issues
 
@@ -18,12 +18,12 @@ Consolidated from hardening pass 1 records. Statuses re-checked on `hardening/20
 | O-10 | Setup GitHub manifest endpoints lack handler auth gate | High | A api/auth | FIXED IN `b7ab150` | `src/api/setup.rs:1140` `github_manifest_page` and `:1238` `github_manifest_url` both call `require_setup_open_or_operator`; test `public_endpoints_setup_status_and_github_manifest` (`tests/full_backend.rs:510`, 401/403/200 after owner exists, pre-owner 200 retained), DB-gated | Unauthenticated callers can no longer write Redis state or generate manifests after setup; first-run wizard path preserved. |
 | O-11 | MCP OAuth callback does not bind session user to pending OAuth owner | High | A api/auth | FIXED IN `5485570`, `626c6bf` | `src/api/mcp_oauth.rs:137-148` `peek_state` → owner check → `consume_state` (wrong user gets 403 without burning the flow); `src/db/mcp_oauth.rs:49-59` `peek_state`; test `mcp_oauth_callback_rejects_another_users_pending_state` (`tests/full_backend.rs:3222`, also asserts state survives a wrong-user callback), DB-gated | A valid state can no longer be consumed by a different session owner. |
 | O-12 | Unmatched `/api/*` fallback bypasses protected router auth/rate-limit layers | Medium | A api/auth | FIXED IN `af1fe34` | `src/api/mod.rs:90` `.route("/api/{*rest}", any(api_not_found))` inside `protected_router()`, so layers from `build_router` (`:104-117`) apply; test `public_endpoints_spa_fallback_and_api_404` (`tests/full_backend.rs:443`) asserts 401 unauthenticated / 404 authenticated, DB-gated | Unmatched API paths now pass through auth and rate limiting; no protected handler data was ever returned by the old fallback. |
-| O-13 | Process-global registry offline mode is racy across contexts | Medium | C detectors/llm | OPEN | `src/registry/mod.rs:47-63` global `AtomicBool` written/read process-wide; prompt cites writers in `serve.rs:102`, `api/settings.rs:429-449`, `bot/commands.rs:1074-1094`, `bot/review/pipeline.rs:157-171` | Last-writer-wins can flip offline behavior across concurrent review/setup/command contexts. `210cb61` changed registry honesty, not the atomic's scope. Writer call sites recorded as reported. |
+| O-13 | Process-global registry offline mode is racy across contexts | Medium | C detectors/llm | OPEN | `src/registry/mod.rs:47-60` process-global `AtomicBool`; writers `src/serve.rs:98` (boot DB+env), `src/api/settings.rs:431` (dashboard), `src/bot/commands.rs:1139` (slash command DB+env), `src/bot/review/pipeline.rs:165` (per-review). `effective.offline` is not per-repo: resolved from global app_config + env at `src/bot/review/effective_policy.rs:119` via `src/db/config.rs:281-289` | No safe partial fix. Reading env only would fail open: `src/db/config.rs:385` skips mirroring when env is non-empty, so host `CODASAURUS_OFFLINE=0` with DB `true` would review online although boot logs offline (`src/serve.rs:87-98`). Task/thread-local overrides break at `spawn_blocking` (`src/bot/review/pipeline.rs:543`) and `JoinSet` (`src/registry/mod.rs:570-585`). Threading `offline: bool` needs ~15-20 signatures across detectors and registry; `src/detectors/secret_verify.rs:17` and `src/mcp/mod.rs:179` have no per-review context. Deleting `pipeline.rs:165` was not applied: three writers remain, a direct-SQL offline enable would break, and no test can fail before the deletion. |
 | O-15 | Frontend cannot re-enable LLM when provider is disabled | Medium | A api/auth | FIXED IN frontend `6918e3d` (pinned by backend `6d9965d`) | `codasaurus-frontend/src/routes/settings.tsx:294-297` a disabled provider counts as a changed draft, `:410-414` alert now instructs choosing a provider, `:447` key placeholder prompts for a new key, `:506` Save is no longer disabled by `disabledProvider`; frontend test `re-enables a disabled provider with a new key` (`codasaurus-frontend/src/tests/settings.test.tsx:383`, Vitest) | Users can re-enable inference from settings. Fix lives in the frontend submodule at pinned commit `9704884` (`6918e3d`), not in the backend tree. |
-| O-16 | Frontend MCP add-server fabricates custom id and saves via PUT upsert | Medium | A api/auth | OPEN | `codasaurus-frontend/src/routes/mcp.tsx:73` PUT upsert, `:405-407` fabricated `custom-<random>` id passed into the server dialog | Client-generated id/upsert path can create ambiguous server identity or collide with backend expectations. No fix in pinned submodule `9704884`; last change to this file is `beeefac`. |
+| O-16 | Frontend MCP add-server fabricates custom id and saves via PUT upsert | Medium | A api/auth | FIXED IN frontend `f5b1d35` (pinned by backend `5f0cf76`) | `codasaurus-frontend/src/routes/mcp.tsx:186` `newServerId` state, `:282-290` id generated once in the Add `onClick`, `:407-410` dialog uses the stored id (no render-time `Math.random`); regression test `reuses one server id when a failed save is retried` (`codasaurus-frontend/src/tests/mcp.test.tsx:145-184`, Vitest) failed before the fix (`AssertionError: expected '/api/mcp/servers/custom-02lb8co6' to be '/api/mcp/servers/custom-01anm6c3'`) and passes after | A failed save followed by a retry no longer mints a second `custom-` id, so the retry updates the intended server. PUT upsert stays the only create path; no backend endpoint was added. A name-derived slug was rejected: the PUT upsert (`src/api/mcp.rs:18-23`) could silently overwrite another custom server, and a slug is unstable while the name is edited. Fix lives in the frontend submodule, not the backend tree. |
 | O-17 | Frontend logout clears local user even when server logout fails | Medium | A api/auth | FIXED IN frontend `f610230` (pinned by backend `6d9965d`) | `codasaurus-frontend/src/components/layout/header.tsx:96-108` clears the local user only on success or 401, otherwise toasts and keeps the session; frontend tests `keeps the session and warns when the server rejects it` (`codasaurus-frontend/src/tests/users.test.tsx:544`) and `clears the session when the server says it is already gone` (`:558`, Vitest) | A failed logout no longer signs the user out locally while the server session is still active. Fix lives in the frontend submodule at pinned commit `9704884` (`f610230`), not in the backend tree. |
-| O-18 | Detector test gaps for graph/slop and limited named assertions | Medium | C detectors/llm | OPEN | `src/detectors/graph.rs` and `src/detectors/slop.rs` contain no `#[test]`/`mod tests` (0 test attributes each at HEAD); prompt reports only 6/18 detector ids have named assertions in integration/golden targets | Regressions in untested detectors can ship undetected. The 6/18 count is recorded as reported, not independently recounted. |
-| O-19 | Dead config write: `database_provider` | Low | B db/queue | OPEN | `src/serve.rs:65` and `src/api/setup.rs:582` write `database_provider`; grep shows no read sites | Harmless dead write/config noise; may confuse operators or future maintenance. |
+| O-18 | Detector test gaps for graph/slop and limited named assertions | Medium | C detectors/llm | FIXED IN `04ea439` | `src/detectors/graph.rs:171-240` `mod tests` with `flags_symbol_with_wide_blast_radius` (`:197`, assertion at `:216` pins `src/a.js::sharedHelper`) and `ignores_narrow_change_and_empty_input` (`:222`); `src/detectors/slop.rs:119-192` with `flags_vague_title_with_no_description` (`:138`) and `accepts_described_small_pr` (`:167`). Both files previously had zero test attributes; no production code changed | Graph blast-radius widening and slop title/description regressions now fail a named test instead of shipping undetected. The 6/18 named-assertion count was recorded as reported and not recounted. |
+| O-19 | Dead config write: `database_provider` | Low | B db/queue | FIXED IN `06dc412` | Deleted `let _ = crate::db::config::set_config(&pool, "database_provider", "postgres").await;` and its orphaned comment at former `src/serve.rs:63-65`, and `db::config::set_config(&state.pool, "database_provider", "postgres").await?;` at former `src/api/setup.rs:582`; verifying command `rg -n database_provider src tests` exits 1 (zero matches) | No runtime impact: setup status is derived from the live ping (`src/api/setup.rs:483-488`), not the key. Removes config noise that implied a switchable setting. |
 
 
 ## Changes landed since the `dcb63bb` reconciliation
@@ -69,3 +69,35 @@ tests, and `database_provider` still has only dead writes. All locally runnable 
 fresh disposable database; `cargo-deny` was not run locally (binary absent) and no CI run has
 occurred on this branch. The historical claim that `tests/full_backend.rs:3431` fails on a reused
 DB was not reproduced: the full suite passed twice against the same DB.
+
+## Reconciliation note (O-13..O-19, HEAD `5f0cf76`)
+
+Re-checked at backend HEAD `5f0cf76` and frontend pin `f5b1d35`. Three rows moved OPEN→FIXED:
+O-16 in frontend `f5b1d35` (reaching this tree via the pointer bump `5f0cf76`), O-18 in `04ea439`,
+O-19 in `06dc412`. O-13 stays OPEN with the reason in its row: four writers on the process-global
+`AtomicBool`, `effective.offline` resolved globally rather than per-repo, and every cheap exit
+(env-only read, task-local override, deleting `pipeline.rs:165`) either changes offline behavior or
+admits no failing test first. The two notes above describe earlier HEADs (`48f0e14`, `7293b13`) and
+remain accurate as history.
+
+| Gate | Exit |
+|---|---|
+| `cargo fmt --all -- --check` | 0 |
+| `cargo sort --check` | 0 |
+| `cargo clippy --locked --all-targets -- -D warnings` | 0 |
+| `cargo test --locked` | 0 |
+| `cargo machete` | 0 |
+| frontend `npm test` | 0 |
+| frontend `npm run build` | 0 |
+| frontend `npm run lint` | 0 |
+| `cargo audit` | not run |
+| `cargo-deny` | not run |
+
+`cargo test --locked` ran on a fresh disposable database `codasaurus_gate_20261130_151343`
+(127.0.0.1:55432, created and dropped): 585 tests / 13 binaries / 0 failed. Frontend `npm test`
+ran 156 tests; `npm run lint` reported 15 pre-existing warnings and 0 errors. Passing named tests:
+`detectors::graph::tests::flags_symbol_with_wide_blast_radius`,
+`detectors::graph::tests::ignores_narrow_change_and_empty_input`,
+`detectors::slop::tests::flags_vague_title_with_no_description`,
+`detectors::slop::tests::accepts_described_small_pr`, and frontend
+`mcp servers > reuses one server id when a failed save is retried`.
