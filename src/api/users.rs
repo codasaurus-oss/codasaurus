@@ -110,8 +110,8 @@ pub(crate) async fn create_invite(
         .as_ref()
         .map(|e| e.trim().to_lowercase())
         .filter(|e| !e.is_empty());
-    let use_oidc = super::auth::invite_requires_oidc(&access.organization_id);
-    if use_oidc && (!crate::oidc::OidcConfig::enabled() || email.is_none()) {
+    let use_oidc = super::auth::invite_requires_oidc(&state.pool, &access.organization_id).await;
+    if use_oidc && (!crate::oidc::OidcConfig::enabled(&state.pool).await || email.is_none()) {
         return Err(ApiError::bad_request(
             "An identity provider and an invite email are required",
         ));
@@ -306,7 +306,7 @@ pub(crate) async fn change_my_password(
     headers: HeaderMap,
     Json(body): Json<ChangePasswordBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if super::auth::provider_managed() {
+    if super::auth::provider_managed(&state.pool).await {
         return Err(ApiError::gone(
             "Change your password through the configured identity provider",
         ));

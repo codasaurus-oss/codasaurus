@@ -28,8 +28,8 @@ fn zitadel_managed() -> bool {
 /// Provider-managed auth is only active once the provider can actually start
 /// an OIDC flow. This keeps a fresh/local install recoverable when the
 /// optional ZITADEL mode is selected before its client credentials exist.
-pub(super) fn provider_managed() -> bool {
-    zitadel_managed() && crate::oidc::OidcConfig::enabled()
+pub(super) async fn provider_managed(pool: &db::DbPool) -> bool {
+    zitadel_managed() && crate::oidc::OidcConfig::enabled(pool).await
 }
 
 fn login_rate_limit() -> u32 {
@@ -218,7 +218,7 @@ pub(crate) async fn login(
     headers: axum::http::HeaderMap,
     Json(body): Json<LoginBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if provider_managed() {
+    if provider_managed(&state.pool).await {
         return Err(ApiError::gone(
             "Local password sign-in is disabled; use the configured ZITADEL sign-in",
         ));
@@ -307,12 +307,14 @@ pub(crate) async fn logout(
 }
 
 #[utoipa::path(get, path = "/api/auth/oidc/status", tag = "auth", responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
-pub(crate) async fn oidc_status() -> Json<serde_json::Value> {
+pub(crate) async fn oidc_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let enabled = crate::oidc::OidcConfig::enabled(&state.pool).await;
+    let managed = provider_managed(&state.pool).await;
     Json(json!({
-        "enabled": crate::oidc::OidcConfig::enabled(),
+        "enabled": enabled,
         "provider": if zitadel_managed() { "zitadel" } else { "oidc" },
-        "managed_by_provider": provider_managed(),
-        "local_password_enabled": !provider_managed(),
+        "managed_by_provider": managed,
+        "local_password_enabled": !managed,
     }))
 }
 
@@ -325,7 +327,8 @@ fn oidc_login_error(err: impl std::fmt::Display) -> ApiError {
 pub(crate) async fn oidc_login(
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let cfg = crate::oidc::OidcConfig::from_env()
+    let cfg = crate::oidc::OidcConfig::from_config(&state.pool)
+        .await
         .ok_or_else(|| ApiError::bad_request("OIDC is not configured"))?;
     let (url, _state) = crate::oidc::authorization_url(&cfg, &state.redis)
         .await
@@ -357,7 +360,8 @@ pub(crate) async fn oidc_callback(
     let code_verifier = crate::oidc::take_pending(&state.redis, &state_param)
         .await
         .ok_or_else(|| ApiError::bad_request("invalid or expired OIDC state"))?;
-    let cfg = crate::oidc::OidcConfig::from_env()
+    let cfg = crate::oidc::OidcConfig::from_config(&state.pool)
+        .await
         .ok_or_else(|| ApiError::bad_request("OIDC is not configured"))?;
     let identity = crate::oidc::exchange_code(&cfg, &code, &code_verifier)
         .await
@@ -420,7 +424,8 @@ pub(crate) async fn oidc_backchannel_logout(
     headers: axum::http::HeaderMap,
     axum::Form(body): axum::Form<BackchannelLogoutBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let config = crate::oidc::OidcConfig::from_env()
+    let config = crate::oidc::OidcConfig::from_config(&state.pool)
+        .await
         .ok_or_else(|| ApiError::not_found("OIDC is not configured"))?;
     super::rate_limit::check_webhook_rate_limit(&state.redis, peer.ip(), &headers).await?;
     let logout = crate::oidc::verify_logout_token(&config, &body.logout_token)
@@ -430,8 +435,8 @@ pub(crate) async fn oidc_backchannel_logout(
     Ok((StatusCode::OK, [(header::CACHE_CONTROL, "no-store")]))
 }
 
-pub(super) fn invite_requires_oidc(organization_id: &str) -> bool {
-    organization_id != db::DEFAULT_ORGANIZATION_ID || provider_managed()
+pub(super) async fn invite_requires_oidc(pool: &db::DbPool, organization_id: &str) -> bool {
+    organization_id != db::DEFAULT_ORGANIZATION_ID || provider_managed(pool).await
 }
 
 /// GET /api/auth/invite/:token
@@ -448,7 +453,7 @@ pub(crate) async fn invite_info(
         "role": invite.role,
         "expires_at": invite.expires_at,
         "email_locked": invite.email.is_some(),
-        "requires_oidc": invite_requires_oidc(&invite.organization_scope),
+        "requires_oidc": invite_requires_oidc(&state.pool, &invite.organization_scope).await,
     })))
 }
 
@@ -464,7 +469,7 @@ pub(crate) async fn accept_invite(
     let invite = db::invites::get_pending_by_token(&state.pool, &token)
         .await?
         .ok_or_else(|| ApiError::not_found("Invite not found or expired"))?;
-    if invite_requires_oidc(&invite.organization_scope) {
+    if invite_requires_oidc(&state.pool, &invite.organization_scope).await {
         return Err(ApiError::gone(
             "Sign in with the identity provider using the invited email",
         ));
