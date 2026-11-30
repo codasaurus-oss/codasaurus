@@ -2,7 +2,7 @@
 
 **One-line status:** PARTIAL — at backend HEAD `48f0e14` (frontend pin `9704884`) the register marks O-01/02/03/04/05/06/07/08/09/10/11/12/15/17 FIXED with named tests in-tree, but nothing was executed in this documentation pass (frontend fixes are in the submodule, several backend tests are DB-gated), O-13/16/18/19 remain OPEN, `cargo-deny` is BLOCKED locally (binary absent; CI installs it), real-backend browser E2E is in progress and NOT yet proven, and multi-org is NOT shipped; this is not a release-ready declaration.
 
-Scope of evidence: direct code reads at HEAD `9546a98` on `hardening/2026-11-29` (which includes the dispatch-time HEAD `626c6bf`) plus `git show` of each fix commit. Cargo was **not** run. Every test below was confirmed to exist by name in `src/` or `tests/`; existence is verified, pass/fail is not.
+Scope of evidence: direct code reads and `git log`/`git show` against the reconciled backend tree at `dcb63bb` on `hardening/2026-11-29` (frontend submodule pin `9704884`). Cargo was **not** run in this documentation pass; gate results recorded by another session are in `TEST_EVIDENCE.md`. Every test below was confirmed to exist by name in `src/`, `tests/` or `codasaurus-frontend/src/tests/`; existence is verified, pass/fail was not re-run in this pass.
 
 ## Verified in code (proving test identified; not executed here)
 
@@ -32,12 +32,12 @@ Scope of evidence: direct code reads at HEAD `9546a98` on `hardening/2026-11-29`
 
 ## Head moved during this pass
 
-Another session committed `9546a98` (O-09 Jira redirect fix) after the dispatch-time HEAD `626c6bf`; it is verified and folded into the tables above. Admission backpressure (O-07) was present only as uncommitted changes in `src/bot/mod.rs`/`src/bot/queue.rs` at the end of this pass — not committed, not verified, and deliberately not marked FIXED. Re-run this record if that work lands.
+Another session committed `9546a98` (O-09 Jira redirect fix) after the dispatch-time HEAD `626c6bf`; it is verified and folded into the tables above. The O-07 backpressure work then landed as `07b6c93`, the tracker redirect fallback was closed in `ef03940`, and the frontend pointer moved in `6d9965d` to pin `9704884`; the issue register was reconciled at `dcb63bb`. O-07 is now FIXED there with in-tree tests identified by name, not executed in this documentation pass.
 
 ## Open blockers
 
 1. No CI/local execution of the commands above, so the honest label for every fix is "code present, test exists, result unrecorded".
-2. O-07 (queue admission backpressure; in-progress, uncommitted), O-13 (process-global offline race), O-15/16/17 (frontend), O-18 (detector tests) and O-19 (dead config write) remain OPEN in `ISSUE_REGISTER.md`; `a543c13` designed backpressure but did not implement it.
+2. O-13 (process-global offline race), O-16 (frontend MCP id/upsert), O-18 (detector tests) and O-19 (dead config write) remain OPEN in `ISSUE_REGISTER.md`; O-07 was designed in `a543c13` and implemented in `07b6c93`, and O-15/O-17 are FIXED at frontend pin `9704884`.
 3. `SECURITY_FIX_SPECS.md` is a spec pinned at `5ce3521` and still describes S-1..S-4 as open; its "current state" sections are stale relative to HEAD even though the spec itself was implemented. `REVIEW_E2E_SPEC.md` likewise cites pre-marker line numbers in `github.rs`/`pipeline.rs`.
 
 ## Known unshipped items (explicitly out of this release)
