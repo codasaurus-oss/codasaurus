@@ -111,6 +111,8 @@ pub(crate) mod test_support {
         pub(crate) log: Arc<Mutex<Vec<(String, String, Value)>>>,
         pub(crate) reviews: Arc<Mutex<Vec<Value>>>,
         pub(crate) fail_next_post: Arc<AtomicBool>,
+        pub(crate) fail_next_post_with_500: Arc<AtomicBool>,
+        pub(crate) fail_post_without_storing: Arc<AtomicBool>,
         pub(crate) unverified: Arc<Mutex<HashSet<i64>>>,
         pub(crate) pull_request: Arc<Mutex<Option<Value>>>,
         pub(crate) files: Arc<Mutex<Vec<Value>>>,
@@ -124,6 +126,8 @@ pub(crate) mod test_support {
             log: Arc::new(Mutex::new(Vec::new())),
             reviews: Arc::new(Mutex::new(Vec::new())),
             fail_next_post: Arc::new(AtomicBool::new(false)),
+            fail_next_post_with_500: Arc::new(AtomicBool::new(false)),
+            fail_post_without_storing: Arc::new(AtomicBool::new(false)),
             unverified: Arc::new(Mutex::new(HashSet::new())),
             pull_request: Arc::new(Mutex::new(None)),
             files: Arc::new(Mutex::new(Vec::new())),
@@ -132,6 +136,8 @@ pub(crate) mod test_support {
         let logged = Arc::clone(&fake.log);
         let reviews = Arc::clone(&fake.reviews);
         let fail = Arc::clone(&fake.fail_next_post);
+        let fail_with_500 = Arc::clone(&fake.fail_next_post_with_500);
+        let fail_without_storing = Arc::clone(&fake.fail_post_without_storing);
         let unverified = Arc::clone(&fake.unverified);
         let pull_request = Arc::clone(&fake.pull_request);
         let files = Arc::clone(&fake.files);
@@ -141,6 +147,8 @@ pub(crate) mod test_support {
             let logged = Arc::clone(&logged);
             let reviews = Arc::clone(&reviews);
             let fail = Arc::clone(&fail);
+            let fail_with_500 = Arc::clone(&fail_with_500);
+            let fail_without_storing = Arc::clone(&fail_without_storing);
             let unverified = Arc::clone(&unverified);
             let pull_request = Arc::clone(&pull_request);
             let files = Arc::clone(&files);
@@ -206,10 +214,16 @@ pub(crate) mod test_support {
                     return Json(reviews.lock().unwrap().clone()).into_response();
                 }
                 if method == "POST" && route.ends_with("/reviews") {
+                    if fail_without_storing.swap(false, Ordering::SeqCst) {
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
                     let mut review = payload;
                     let id = next_id.fetch_add(1, Ordering::SeqCst);
                     review["id"] = json!(id);
                     reviews.lock().unwrap().push(review);
+                    if fail_with_500.swap(false, Ordering::SeqCst) {
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
                     if fail.swap(false, Ordering::SeqCst) {
                         return StatusCode::BAD_GATEWAY.into_response();
                     }
@@ -280,6 +294,9 @@ pub(crate) mod test_support {
             self.log.lock().unwrap().clear();
             self.reviews.lock().unwrap().clear();
             self.fail_next_post.store(false, Ordering::SeqCst);
+            self.fail_next_post_with_500.store(false, Ordering::SeqCst);
+            self.fail_post_without_storing
+                .store(false, Ordering::SeqCst);
             *self.pull_request.lock().unwrap() = None;
             self.files.lock().unwrap().clear();
             self.unverified.lock().unwrap().clear();
