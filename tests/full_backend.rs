@@ -3413,6 +3413,21 @@ async fn full_user_journey_bootstrap_auth_config_sync_review_teardown() {
     assert_eq!(repos.status, StatusCode::OK, "{}", repos.body);
     assert!(repos.body.contains(&repo.full_name), "{}", repos.body);
 
+    // A reused test database can still hold claimable jobs, so seed one from an
+    // older run to pin the claim below to this test's job.
+    let decoy_repo = unique("e2e-decoy-repo");
+    let decoy_id = queue::enqueue(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &decoy_repo,
+        1,
+        "e2e-decoy-sha",
+        Some(7),
+        "opened",
+    )
+    .await
+    .expect("enqueue decoy review");
+
     let job_id = queue::enqueue(
         &pool,
         db::DEFAULT_ORGANIZATION_ID,
@@ -3424,10 +3439,29 @@ async fn full_user_journey_bootstrap_auth_config_sync_review_teardown() {
     )
     .await
     .expect("enqueue review");
-    let claimed = queue::claim_next(&pool, 600)
-        .await
-        .expect("claim review")
-        .expect("queued review");
+    // claim_next orders globally (priority, run_at, id), so defer any earlier job
+    // instead of assuming the queue was empty before this test.
+    let claimed = 'claim: {
+        for _ in 0..64 {
+            // Ok(None) can mean a stale exhausted job was just dead-lettered, not that
+            // this test's job is gone, so keep claiming.
+            let Some(job) = queue::claim_next(&pool, 600).await.expect("claim review") else {
+                continue;
+            };
+            if job.id == job_id {
+                break 'claim job;
+            }
+            assert!(
+                queue::defer_for_sha_claim(&pool, job.id, &job.lease_id)
+                    .await
+                    .expect("defer non-matching review job"),
+                "non-matching review job {} lost its lease while deferring",
+                job.id
+            );
+        }
+        panic!("gave up claiming review job {job_id} after 64 claims");
+    };
+    // Only this test's job is expected here; the claim above is not repo-scoped.
     assert_eq!(claimed.id, job_id);
     assert!(queue::mark_done(&pool, job_id, &claimed.lease_id)
         .await
@@ -3439,8 +3473,8 @@ async fn full_user_journey_bootstrap_auth_config_sync_review_teardown() {
         .expect("persist review status");
     assert_eq!(status, "done");
 
-    sqlx::query("DELETE FROM review_jobs WHERE id = $1")
-        .bind(job_id)
+    sqlx::query("DELETE FROM review_jobs WHERE id = ANY($1)")
+        .bind(vec![job_id, decoy_id])
         .execute(pool.as_pg())
         .await
         .expect("teardown review");
