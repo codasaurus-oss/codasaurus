@@ -711,4 +711,187 @@ mod tests {
             "in-flight job was abandoned on shutdown"
         );
     }
+
+    /// Drive one queued job through the real worker: claim it with `FOR UPDATE
+    /// SKIP LOCKED`, exchange an installation token, fetch the PR and files from
+    /// the fake GitHub, run the detectors, persist the review, and publish one
+    /// PR review. This is the lifecycle step the webhook/publish test stops short
+    /// of; the single base override makes every worker-side read reachable.
+    #[tokio::test]
+    async fn claimed_job_runs_the_full_review_lifecycle() -> anyhow::Result<()> {
+        use crate::bot::BotConfig;
+        use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
+
+        let _guard = crate::db::TEST_POOL_LOCK.lock().await;
+        let fake = crate::github_api::test_support::fake();
+        fake.reset();
+
+        let pool = crate::db::create_pool(&crate::db::test_database_url()).await?;
+        // CONFIG_POOL is a OnceLock; the test database is the only pool used here.
+        crate::bot::set_config_pool(pool.clone());
+
+        let mut rng = rand10::rngs::SysRng;
+        let rsa_key = rsa::PrivateKey::new(&mut rng, 2048).expect("rsa key");
+        let private_key = rsa_key.to_pkcs1_pem(LineEnding::LF).expect("pem");
+        crate::bot::set_bot_config(BotConfig {
+            app_id: "5".into(),
+            private_key: private_key.to_string(),
+            webhook_secret: "worker-e2e-secret".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+        });
+
+        let unique = uuid::Uuid::new_v4().simple();
+        let repo_name = format!("acme/worker-e2e-{unique}");
+        let github_id = (uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64;
+        let installation_id = (uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64;
+        let repo = crate::db::repos::create_repo(
+            &pool,
+            crate::db::DEFAULT_ORGANIZATION_ID,
+            &crate::db::models::RepoCreate {
+                github_id: Some(github_id),
+                full_name: repo_name.clone(),
+                owner: "acme".into(),
+                name: format!("worker-e2e-{unique}"),
+                default_branch: Some("main".into()),
+                installation_id,
+                private: false,
+            },
+        )
+        .await?;
+        crate::db::installations::claim_for_organization(
+            &pool,
+            crate::db::DEFAULT_ORGANIZATION_ID,
+            installation_id,
+        )
+        .await?;
+        crate::db::repos::update_repo(
+            &pool,
+            crate::db::DEFAULT_ORGANIZATION_ID,
+            repo.id,
+            None,
+            Some(true),
+            None,
+        )
+        .await?;
+        // Keep the run offline and deterministic: only the IaC detector fires.
+        let config_json = serde_json::json!({
+            "llm_enabled": false,
+            "auto_describe": false,
+            "auto_review_diff": false,
+            "auto_labels": false,
+            "detectors": {
+                "hallucinated_imports": false, "phantom_deps": false,
+                "lockfile_drift": false, "license_drift": false,
+                "secrets": false, "todo_leaks": false,
+                "over_engineering": false, "boilerplate": false,
+                "vulnerabilities": false, "stale_api": false,
+                "risky_patterns": false, "graph": false,
+                "test_coverage": false, "dependency_confusion": false,
+                "dependency_vulns": false, "iac": true
+            }
+        })
+        .to_string();
+        sqlx::query("UPDATE repos SET config_json = $1 WHERE id = $2")
+            .bind(&config_json)
+            .bind(repo.id)
+            .execute(pool.as_pg())
+            .await?;
+
+        let pr_number = 5252;
+        let head_sha = format!("worker-head-{unique}");
+        *fake.pull_request.lock().unwrap() = Some(serde_json::json!({
+            "number": pr_number,
+            "title": "worker e2e",
+            "body": "",
+            "draft": false,
+            "user": {"login": "dev"},
+            "head": {"sha": head_sha, "ref": "feature"},
+            "base": {"sha": "base", "ref": "main", "repo": {"id": github_id}},
+        }));
+        *fake.files.lock().unwrap() = vec![serde_json::json!({
+            "filename": "main.tf",
+            "patch": "@@ -0,0 +1,1 @@\n+password = \"hunter2\"\n",
+        })];
+
+        // Negative priority makes this the first job the real claim picks even
+        // if another test left pending rows behind.
+        let job_id = crate::bot::queue::enqueue_with_priority(
+            &pool,
+            crate::bot::queue::NewReviewJob {
+                organization_id: crate::db::DEFAULT_ORGANIZATION_ID,
+                repo: &repo_name,
+                pr_number,
+                head_sha: &head_sha,
+                installation_id: Some(installation_id),
+                action: "opened",
+            },
+            -100,
+        )
+        .await?;
+        let job = crate::bot::queue::claim_next(&pool, super::lease_extension_secs(600))
+            .await?
+            .expect("a queued review job is claimed");
+        assert_eq!(job.id, job_id, "the worker claimed the job under test");
+        let claimed_status: String =
+            sqlx::query_scalar("SELECT status::text FROM review_jobs WHERE id = $1")
+                .bind(job.id)
+                .fetch_one(pool.as_pg())
+                .await?;
+        assert_eq!(claimed_status, "running");
+
+        super::process_claimed_job(pool.clone(), job, 600).await;
+
+        let status: String =
+            sqlx::query_scalar("SELECT status::text FROM review_jobs WHERE id = $1")
+                .bind(job_id)
+                .fetch_one(pool.as_pg())
+                .await?;
+        assert_eq!(status, "done", "the real worker completed the job");
+
+        let review_id: i64 = sqlx::query_scalar(
+            "SELECT id FROM reviews WHERE repo_id = $1 AND pr_number = $2 AND pr_head_sha = $3",
+        )
+        .bind(repo.id)
+        .bind(pr_number)
+        .bind(&head_sha)
+        .fetch_one(pool.as_pg())
+        .await?;
+        let findings: Vec<(String, String)> = sqlx::query_as(
+            "SELECT detector, message FROM findings WHERE review_id = $1 ORDER BY id",
+        )
+        .bind(review_id)
+        .fetch_all(pool.as_pg())
+        .await?;
+        let mut detectors: Vec<&str> = findings.iter().map(|(d, _)| d.as_str()).collect();
+        detectors.sort_unstable();
+        assert_eq!(
+            detectors,
+            ["iac", "policy"],
+            "unexpected findings: {findings:?}"
+        );
+        assert!(
+            findings.iter().any(|(detector, message)| detector == "iac"
+                && message.contains("plaintext secret/password")),
+            "the IaC finding is missing: {findings:?}"
+        );
+
+        let posts = fake.review_posts();
+        assert_eq!(posts.len(), 1, "exactly one published PR review");
+        let marker = crate::bot::review::github::review_marker(&head_sha, "findings");
+        assert!(posts[0]["body"]
+            .as_str()
+            .is_some_and(|body| body.contains(&marker)));
+        assert_eq!(posts[0]["commit_id"].as_str(), Some(head_sha.as_str()));
+
+        crate::bot::set_bot_config(BotConfig {
+            app_id: String::new(),
+            private_key: String::new(),
+            webhook_secret: String::new(),
+            host: "0.0.0.0".into(),
+            port: 3000,
+        });
+        fake.reset();
+        Ok(())
+    }
 }

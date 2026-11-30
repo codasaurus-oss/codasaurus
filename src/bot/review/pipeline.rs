@@ -1991,11 +1991,9 @@ mod tests {
     /// persistence path -> one publication to the fake GitHub -> the same review
     /// read back over the real HTTP API.
     ///
-    /// The worker/pipeline execution step is deliberately NOT driven here: its
-    /// GitHub reads use hard-coded `https://api.github.com` URLs with no test
-    /// seam, unlike the publish path's `set_github_api_base_for_tests`. Driving
-    /// it would require reshaping production code, so this test stops at the
-    /// real persistence and publication seams.
+    /// The full worker/pipeline execution is driven by the sibling test
+    /// `bot::worker::tests::claimed_job_runs_the_full_review_lifecycle`; the
+    /// single GitHub base override makes every worker-side read reachable.
     #[tokio::test]
     async fn signed_webhook_queue_persist_publish_and_http_review_read() -> anyhow::Result<()> {
         use axum::body::Body;
