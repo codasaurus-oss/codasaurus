@@ -61,6 +61,63 @@ fn test_bot_config() -> BotConfig {
     }
 }
 
+fn cli_output(args: &[&str]) -> (std::process::ExitStatus, String) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_codasaurus"))
+        .args(args)
+        .env("DATABASE_URL", common::database_url())
+        .output()
+        .expect("run codasaurus cli");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status, combined)
+}
+
+/// One-shot HTTP endpoint so the health CLI exercises a successful response.
+fn health_fixture() -> (u16, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind health fixture");
+    let port = listener
+        .local_addr()
+        .expect("health fixture address")
+        .port();
+    listener
+        .set_nonblocking(true)
+        .expect("health fixture nonblocking");
+    let handle = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut request = [0u8; 1024];
+                    let _ = stream.read(&mut request);
+                    let body = r#"{"status":"ok","db":true}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream
+                        .write_all(response.as_bytes())
+                        .expect("write health fixture response");
+                    return;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() > deadline {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("health fixture accept failed: {error}"),
+            }
+        }
+    });
+    (port, handle)
+}
+
 async fn app(pool: db::DbPool) -> Router {
     let redis = StateStore::connect(&redis_url())
         .await
@@ -3102,24 +3159,148 @@ fn cli_smoke_version_and_health() {
     let stdout = String::from_utf8_lossy(&version.stdout);
     assert!(stdout.contains("codasaurus v"), "version stdout: {stdout}");
 
-    let database_url = common::database_url();
-    let health = std::process::Command::new(binary)
-        .args(["health", "--host", "127.0.0.1", "--port", "1"])
-        .env("DATABASE_URL", database_url)
-        .output()
-        .expect("run codasaurus health");
-    let output = format!(
-        "{}{}",
-        String::from_utf8_lossy(&health.stdout),
-        String::from_utf8_lossy(&health.stderr)
-    );
+    let (port, fixture) = health_fixture();
+    let port = port.to_string();
+    let (status, output) = cli_output(&["health", "--host", "127.0.0.1", "--port", &port]);
+    fixture.join().expect("health fixture thread");
+    assert!(status.success(), "health exited with {status}: {output}");
     assert!(
-        health.status.success()
-            || output.contains("Health check error")
-            || output.contains("Health check failed"),
+        output.contains("Health check passed"),
         "health output: {output}"
     );
     assert!(!output.contains("panicked"), "health panicked: {output}");
+}
+
+#[tokio::test]
+async fn cli_queue_replay_schedule_and_reset_password() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = test_pool().await;
+    let repo = seed_repo(&pool).await;
+
+    let dead_sha = uuid::Uuid::new_v4().simple().to_string();
+    let dead_id: i64 = sqlx::query_scalar(
+        "INSERT INTO review_jobs (repo, pr_number, head_sha, action, status, attempts, priority, run_at, organization_id, repository_id)
+         VALUES ($1, $2, $3, 'opened', 'dead', 5, 100, NOW(), $4::text::uuid, $5)
+         RETURNING id",
+    )
+    .bind(&repo.full_name)
+    .bind(1_i64)
+    .bind(&dead_sha)
+    .bind(db::DEFAULT_ORGANIZATION_ID)
+    .bind(repo.id)
+    .fetch_one(pool.as_pg())
+    .await
+    .expect("seed dead review job");
+
+    let dead_id_arg = dead_id.to_string();
+    let (status, output) = cli_output(&[
+        "queue",
+        "replay",
+        "--organization",
+        db::DEFAULT_ORGANIZATION_ID,
+        "--id",
+        &dead_id_arg,
+    ]);
+    assert!(
+        status.success(),
+        "queue replay exited with {status}: {output}"
+    );
+    assert!(
+        output.contains(&format!("Requeued dead job {dead_id}")),
+        "queue replay output: {output}"
+    );
+    let replayed: (String, i32) =
+        sqlx::query_as("SELECT status, attempts FROM review_jobs WHERE id = $1")
+            .bind(dead_id)
+            .fetch_one(pool.as_pg())
+            .await
+            .expect("read replayed job");
+    assert_eq!(replayed, ("pending".to_string(), 0));
+    sqlx::query("DELETE FROM review_jobs WHERE id = $1")
+        .bind(dead_id)
+        .execute(pool.as_pg())
+        .await
+        .expect("teardown replayed job");
+
+    let schedule_sha = uuid::Uuid::new_v4().simple().to_string();
+    let (status, output) = cli_output(&[
+        "queue",
+        "schedule",
+        "--organization",
+        db::DEFAULT_ORGANIZATION_ID,
+        "--repo",
+        &repo.full_name,
+        "--pr",
+        "2",
+        "--sha",
+        &schedule_sha,
+        "--at",
+        "2099-01-01T00:00:00Z",
+        "--priority",
+        "7",
+    ]);
+    assert!(
+        status.success(),
+        "queue schedule exited with {status}: {output}"
+    );
+    assert!(
+        output.contains("Scheduled review job "),
+        "queue schedule output: {output}"
+    );
+    let scheduled: (String, i16, i64) = sqlx::query_as(
+        "SELECT status, priority, repository_id FROM review_jobs
+         WHERE organization_id = $1::text::uuid AND repo = $2 AND pr_number = 2 AND head_sha = $3",
+    )
+    .bind(db::DEFAULT_ORGANIZATION_ID)
+    .bind(&repo.full_name)
+    .bind(&schedule_sha)
+    .fetch_one(pool.as_pg())
+    .await
+    .expect("read scheduled job");
+    assert_eq!(scheduled, ("pending".to_string(), 7, repo.id));
+    sqlx::query(
+        "DELETE FROM review_jobs
+         WHERE organization_id = $1::text::uuid AND repo = $2 AND pr_number = 2 AND head_sha = $3",
+    )
+    .bind(db::DEFAULT_ORGANIZATION_ID)
+    .bind(&repo.full_name)
+    .bind(&schedule_sha)
+    .execute(pool.as_pg())
+    .await
+    .expect("teardown scheduled job");
+
+    let email = unique_email("cli-reset");
+    db::users::create_user(&pool, &email, PASSWORD, "owner")
+        .await
+        .expect("seed local user");
+    let new_password = "cli-reset-password-123";
+    let (status, output) = cli_output(&[
+        "reset-password",
+        "--email",
+        &email,
+        "--password",
+        new_password,
+    ]);
+    assert!(
+        status.success(),
+        "reset-password exited with {status}: {output}"
+    );
+    assert!(
+        output.contains(&format!("Password reset for {email}")),
+        "reset-password output: {output}"
+    );
+    assert!(db::users::verify_password(&pool, &email, new_password)
+        .await
+        .expect("verify reset password")
+        .is_some());
+    sqlx::query("DELETE FROM users WHERE email = $1")
+        .bind(&email)
+        .execute(pool.as_pg())
+        .await
+        .expect("teardown local user");
+    db::repos::delete_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
+        .await
+        .expect("teardown repo");
 }
 
 #[tokio::test]
