@@ -406,3 +406,127 @@ dashboard-e2e-real:
 ```
 
 A fresh database per run is what makes the seed deterministic; the job must not point `DATABASE_URL` at a shared instance.
+
+## Final gate at `7293b13` (2026-11-30)
+
+Backend HEAD `7293b1313dc12815026fb82b31125fe67fcb7755`, frontend submodule pin `b713aec`, branch
+`hardening/2026-11-29`. Fresh disposable database `codasaurus_finalgate_20261130` for the Rust
+suite and a second fresh database `codasaurus_e2e_final_20261130` for E2E, both on
+`127.0.0.1:55432` with the password from the ignored `.env`; Redis `redis://127.0.0.1:6379`.
+`DATABASE_URL` was deliberately **unset** for `cargo test` so `tests/common/mod.rs:1-15` could not
+trip the dedicated-DB assertion. Raw logs:
+`/private/var/folders/g9/0vx7hgvx6j14dnsbyk32dy2w0000gn/T/opencode/finalgate-7293b13/`.
+
+### Gate table (exact commands as run)
+
+| Command | Exit | Key output |
+| --- | ---: | --- |
+| `cargo fmt --all -- --check` | 0 | No output |
+| `cargo sort --check` | 0 | `Checking codasaurus...` |
+| `cargo clippy --locked --all-targets -- -D warnings` | 0 | ``Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.79s``; no warnings |
+| `cargo check --all-targets --locked` | 0 | ``Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.22s`` |
+| `cargo test --locked` | 0 | 13 `test result:` lines, **581 passed**, 0 failed, 0 ignored (all lines below) |
+| `cargo machete` | 0 | `cargo-machete didn't find any unused dependencies in this directory. Good job!` |
+| `cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0387` | 0 | `Loaded 1590 security advisories`, `Scanning Cargo.lock for vulnerabilities (410 crate dependencies)`, `error: couldn't check if the package is yanked: registry: request could not be completed in the allotted timeframe`, `warning: 1 allowed warning found` (chrono 0.4.45, RUSTSEC-2026-0543). Exit still 0. |
+| `cargo build --release --locked` | 0 | ``Finished `release` profile [optimized] target(s) in 2m 47s`` |
+| `cargo build --locked` (debug binary for E2E) | 0 | ``Finished `dev` profile ... in 20.30s`` |
+| `npm run lint` (in `codasaurus-frontend`) | 0 | Warnings only, no errors |
+| `npm test` (in `codasaurus-frontend`) | 0 | `Test Files 15 passed (15)`, `Tests 155 passed (155)`, `Duration 6.59s` |
+| `npm run build` (in `codasaurus-frontend`) | 0 | `✓ built in 488ms` |
+| `npx playwright test --config playwright.real.config.ts` | 0 | `Running 3 tests using 2 workers`, `3 passed (7.5s)`, `REAL_HTTP_CALLS count=36` |
+| `SKIP_E2E_WEBSERVER=1 E2E_BASE_URL=http://127.0.0.1:3199 npx playwright test --config playwright.real.config.ts` | 1 (expected) | `3 failed`, every failure `net::ERR_CONNECTION_REFUSED`, no `REAL_HTTP_CALLS` lines |
+| `cargo-deny check licenses bans sources` | NOT RUN | `cargo-deny: error: no such command: deny` — binary absent locally; CI installs it |
+
+`npm run lint` warnings (no errors): react `only-export-components` and `set-state-in-effect`
+across UI files; `react(purity)` `Math.random` at `src/routes/mcp.tsx:407`; `eslint(no-unused-vars)`
+unused `baseURL` at `src/tests/e2e-real/workspace-lifecycle.real.spec.ts:5`.
+
+### Every `cargo test --locked` result line (run 1)
+
+```
+     Running unittests src/lib.rs (target/debug/deps/codasaurus-2c0c6565b657d6a6)
+test result: ok. 461 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.62s
+     Running unittests src/main.rs (target/debug/deps/codasaurus-99d325bbf25f6f05)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/cross_tenant_isolation.rs (target/debug/deps/cross_tenant_isolation-0003638360235a0a)
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.61s
+     Running tests/detectors_integration.rs (target/debug/deps/detectors_integration-83c5eec01075a0cf)
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.52s
+     Running tests/docs_links.rs (target/debug/deps/docs_links-56f9b2513e21f686)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/full_backend.rs (target/debug/deps/full_backend-4bada8b4650eb531)
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 30.85s
+     Running tests/golden_detectors.rs (target/debug/deps/golden_detectors-986b58d480037df9)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+     Running tests/organization_migration.rs (target/debug/deps/organization_migration-ec85abdb866d40f1)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+     Running tests/postgres_smoke.rs (target/debug/deps/postgres_smoke-05d5c18bbf949b2f)
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.28s
+     Running tests/production_hardening.rs (target/debug/deps/production_hardening-fc61bb4d1fc417d1)
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.72s
+     Running tests/redis_state.rs (target/debug/deps/redis_state-6663e426d200a77d)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/user_journey_qa.rs (target/debug/deps/user_journey_qa-4a675e9ade68bf38)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.63s
+   Doc-tests codasaurus
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+Total: 461+3+10+19+1+34+3+1+20+24+4+1+0 = **581 passed**, 0 failed, 0 ignored.
+
+### Reused-DB check
+
+The full suite was run a **second time against the same database**: exit 0, all 13 targets again
+`0 failed; 0 ignored`, again 581 passed. The containing test
+`full_user_journey_bootstrap_auth_config_sync_review_teardown` (`tests/full_backend.rs:3350`) was
+also run twice in isolation with `--exact`: exit 0 both times (33 filtered out). The historical
+claim that `tests/full_backend.rs:3431` fails on a reused DB was therefore **not reproduced** at
+this HEAD.
+
+### Real-backend browser E2E (server up)
+
+Exit 0. Verbatim key output:
+
+```
+[WebServer]   ⚠ Webhook secret is empty — all GitHub events will return 401
+[WebServer]   → Run the setup wizard to configure your GitHub App
+
+Running 3 tests using 2 workers
+
+REAL_HTTP_CALLS count=36
+REAL_HTTP_CALLS GET /
+REAL_HTTP_CALLS GET /theme-init.js
+...
+REAL_HTTP_CALLS POST /api/auth/login
+REAL_HTTP_CALLS GET /api/auth/me
+REAL_HTTP_CALLS GET /api/setup/status
+REAL_HTTP_CALLS GET /api/organizations
+REAL_HTTP_CALLS GET /api/stats
+REAL_HTTP_CALLS GET /health
+REAL_HTTP_CALLS GET /api/repos
+  ✓  2 [chromium] › src/tests/e2e-real/critical-journey.real.spec.ts:16:1 › an owner signs in to the real backend and reaches the dashboard (2.7s)
+REAL_WORKSPACE_JOURNEY second_org=996c452b-98d5-4ce5-81e1-d72d887e665a repo=e2e/tenant-mx310kuv
+  ✓  1 [chromium] › src/tests/e2e-real/workspace-lifecycle.real.spec.ts:50:1 › an owner creates and switches workspaces through the browser and the data view follows (3.0s)
+  ✓  3 [chromium] › src/tests/e2e-real/critical-journey.real.spec.ts:59:1 › a wrong password is rejected without a session cookie (680ms)
+
+  3 passed (7.5s)
+```
+
+The 36 `REAL_HTTP_CALLS` lines comprise 24 JS/CSS/woff2 assets, `/codasaurus-logo.svg`, `GET /`,
+`GET /theme-init.js`, `/api/auth/me` twice, `/api/auth/oidc/status`, `POST /api/auth/login`, and
+authenticated reads `/api/setup/status`, `/api/organizations`, `/api/stats`, `/health`, `/api/repos`.
+Real traffic is counted, not mocked.
+
+### Server-down control
+
+Exit 1 (expected). Every journey fails at navigation:
+
+```
+Error: page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:3199/#/login
+  3 failed
+```
+
+No `REAL_HTTP_CALLS` lines appear. A suite that mocked `**/api/**` would still pass here; this one
+cannot reach a page at all. Both databases were dropped after the runs; parent and submodule were
+clean. `cargo audit` is a time-of-check result (advisory DB fetched over the network) and its yank
+check timed out in this run; neither `cargo-deny` nor CI has evidence at this HEAD.

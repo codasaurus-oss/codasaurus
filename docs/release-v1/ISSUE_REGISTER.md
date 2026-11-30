@@ -1,6 +1,6 @@
 # Issue Register
 
-Consolidated from hardening pass 1 records. Statuses re-checked on `hardening/2026-11-29` against backend HEAD `48f0e14` and frontend submodule pin `9704884`; every OPEN→FIXED change below cites the shipped commit and the changed file:line or a named test that exists in-tree (backend `src/`/`tests/`, frontend `codasaurus-frontend/src/tests/`). Tests were confirmed to exist by name; none were executed in this documentation pass (no cargo, npm or test run).
+Consolidated from hardening pass 1 records. Statuses re-checked on `hardening/2026-11-29` at backend HEAD `7293b13` and frontend submodule pin `b713aec`; every OPEN→FIXED change below cites the shipped commit and the changed file:line or a named test that exists in-tree. Final gate results are recorded in `TEST_EVIDENCE.md` and `RELEASE_READINESS_REPORT.md`; the history below was confirmed by code and commit reads.
 
 ## Confirmed Issues
 
@@ -25,6 +25,26 @@ Consolidated from hardening pass 1 records. Statuses re-checked on `hardening/20
 | O-18 | Detector test gaps for graph/slop and limited named assertions | Medium | C detectors/llm | OPEN | `src/detectors/graph.rs` and `src/detectors/slop.rs` contain no `#[test]`/`mod tests` (0 test attributes each at HEAD); prompt reports only 6/18 detector ids have named assertions in integration/golden targets | Regressions in untested detectors can ship undetected. The 6/18 count is recorded as reported, not independently recounted. |
 | O-19 | Dead config write: `database_provider` | Low | B db/queue | OPEN | `src/serve.rs:65` and `src/api/setup.rs:582` write `database_provider`; grep shows no read sites | Harmless dead write/config noise; may confuse operators or future maintenance. |
 
+
+## Changes landed since the `dcb63bb` reconciliation
+
+These rows record work that landed after the last register reconciliation. They are change records,
+not new defect claims. Every row cites a commit and a file:line; where no named test exists (a pure
+deletion, a manifest reorder, a CI edit), the verifying **command** is named instead of invented.
+
+| ID | Title | Severity | Owner | Status | Evidence (file:line / named test) | User impact |
+|---|---|---:|---|---|---|---|
+| O-20 | Multi-org tenant contract completed (ADR-0002 application layer) | High | B db/queue | FIXED IN `2b06876` | `migrations/0054_tenant_contract_expand.sql:2,6,19,26`, `0055_tenant_contract_backfill.sql`, `0056_review_checkpoint_ownership.sql:2-6`, `0057_membership_trigger_cutover.sql`, `0058_drop_bootstrap_constraints.sql:30,40`; test `cross_tenant_repo_read_is_denied` (`tests/cross_tenant_isolation.rs:262`), 10/10 passed in the final gate | Tenant rows now carry ownership and cross-tenant reads/writes/mutations are denied. RLS (`0059`) deliberately unshipped — see `RELEASE_READINESS.md`. |
+| O-21 | Stale worker could overwrite the current owner's persisted review result | High | B db/queue | FIXED IN `8d921bd` | `src/db/reviews.rs:239-247` lease-id `FOR SHARE` ownership fence; test `stale_worker_cannot_overwrite_the_current_owners_result` (`src/db/reviews.rs:551`) | A reclaimed worker could overwrite another worker's `passed`/`failed` verdict in the dashboard after both lease and SHA claim expired. |
+| O-22 | Command replies posted without a marker could duplicate on ambiguous failure | Medium | B db/queue | FIXED IN `6421574` | `src/bot/commands.rs:287-309` shared marker plus list-and-reconcile; test `ambiguous_command_post_retries_to_one_marked_comment` (`src/bot/commands.rs:1762`) | Ambiguous 5xx on a command reply could create duplicate user-visible comments. |
+| O-23 | OIDC issuer config had two authorities (env-first vs DB-first) | High | A api/auth | FIXED IN `b4a7153` | `src/oidc.rs:50-76` resolves via `config_or_env`; tests `runtime_issuer_uses_db_value_when_env_differs` (`src/oidc.rs:603`) and `runtime_issuer_falls_back_to_env_without_a_db_row` (`:643`) | The live OIDC client could use a different issuer than the dashboard's test-connection probe. |
+| O-24 | Unused `ReviewUpdate` model | Low | B db/queue | FIXED IN `7b6aeca` | `src/db/models.rs` — 7-line deletion; verifying command `cargo test --locked` (exit 0) and no `ReviewUpdate` references at HEAD | Dead public model; no runtime impact. |
+| O-25 | Multiple GitHub API base implementations | Medium | C detectors/llm | FIXED IN `8c7303d` | `src/github_api.rs:23` `base()` is the one authority, `:16` test override; tests `production_base_is_pinned` (`:51`) and `github_url_shapes_survive_consolidation` (`:56`) | Divergent bases could send calls to different GitHub hosts; all call sites now share one resolver. |
+| O-26 | No end-to-end proof of the worker-driven review lifecycle | High | B db/queue | FIXED IN `7293b13` | `src/bot/worker.rs:721` `claimed_job_runs_the_full_review_lifecycle`; companion `tests/full_backend.rs:3350` `full_user_journey_bootstrap_auth_config_sync_review_teardown` (enqueue/claim `:3428-3431`) from `9a52a50`, scoped by `a75dd63` | No test previously drove claim → review → persistence → HTTP read through the real worker. |
+| O-27 | No real-backend browser proof of workspace lifecycle | Medium | E frontend | FIXED IN frontend `b713aec` (pinned by backend `913f2c0`/`340bd1e`) | `codasaurus-frontend/src/tests/e2e-real/workspace-lifecycle.real.spec.ts:50` test `an owner creates and switches workspaces through the browser and the data view follows`; live E2E 3/3 passed, server-down control 3/3 failed | Workspace create/switch and tenant-scoped data view were previously covered only by mocked-API tests. Not wired into CI. |
+| O-28 | CI did not enforce manifest sort or unused-dependency checks | Medium | D ci/tooling | FIXED IN `ad0dcc5` | `.github/workflows/ci.yml:34,43,45` installs `cargo-sort`/`cargo-machete` and runs `cargo sort --check` / `cargo machete`; both exit 0 locally | Manifest/dependency drift could ship unnoticed. No CI evidence on this branch (nothing pushed). |
+| O-29 | `Cargo.toml` dependencies unsorted | Low | D ci/tooling | FIXED IN `ec7822e` | `Cargo.toml` reordered (58 insertions / 50 deletions); verifying command `cargo sort --check` exits 0 | Cosmetic drift; now gate-enforced by O-28. |
+
 ## Retracted / Not Defects
 
 | Item | Status | Evidence | Note |
@@ -38,3 +58,14 @@ Consolidated from hardening pass 1 records. Statuses re-checked on `hardening/20
 ## Reconciliation note
 
 Re-checked against backend HEAD `48f0e14` and frontend pin `9704884`. O-07 moved OPEN→FIXED in `07b6c93` (shipped code plus four in-tree tests). O-15 and O-17 moved OPEN→FIXED through frontend commits `6918e3d` and `f610230`, reaching this tree only via the submodule pointer bump `6d9965d` to `9704884`; their proving tests are in the submodule, not the backend tree. O-09 was already FIXED at `9546a98` and `ef03940` removed the `Client::new()` fallback that undid its redirect policy. O-13, O-16, O-18 and O-19 remain OPEN: no commit in `626c6bf..48f0e14` fixes them — `src/registry/mod.rs` still uses a process-global `AtomicBool`, the pinned `mcp.tsx` still PUT-upserts a fabricated `custom-` id, `src/detectors/graph.rs`/`src/detectors/slop.rs` still have zero test attributes, and `database_provider` still has only dead writes. `9704884` also adds a users-roster empty state, which is not a defect in this register. Rows O-01..O-06, O-08, O-10, O-11 and O-12 remain FIXED with the cited commits. No test was run in this pass: code and commits were read only.
+
+## Reconciliation note (final gate)
+
+Re-checked at backend HEAD `7293b13` and frontend pin `b713aec`. O-20..O-29 above record the work
+that landed after `dcb63bb`. O-13, O-16, O-18 and O-19 remain OPEN: the registry still uses a
+process-global `AtomicBool`, the pinned `mcp.tsx:407` still generates an id with `Math.random`
+(surfaced as a lint warning in the final gate), `src/detectors/graph.rs`/`slop.rs` still have no
+tests, and `database_provider` still has only dead writes. All locally runnable gates exited 0 on a
+fresh disposable database; `cargo-deny` was not run locally (binary absent) and no CI run has
+occurred on this branch. The historical claim that `tests/full_backend.rs:3431` fails on a reused
+DB was not reproduced: the full suite passed twice against the same DB.

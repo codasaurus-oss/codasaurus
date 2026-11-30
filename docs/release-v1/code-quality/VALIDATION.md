@@ -88,3 +88,51 @@ These were run to verify subagent claims before using them:
 2. For each implemented change, run the narrowest covering test named in `SEMANTIC_REDUNDANCY.md`'s ranking (cross-tenant isolation, production hardening lease tests, publication idempotency stub, env/setup tests), then `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked` with a dedicated `CODASAURUS_TEST_DATABASE_URL`/`REDIS_URL`, as `AGENTS.md` requires.
 3. For any dependency removal, confirm with a real unused-dependency tool first; never act on the grep table alone.
 4. Re-read `DEAD_CODE.md` after rustfmt: the four NEEDS-CHECK candidates may have moved again.
+
+## Final gate at `7293b13` (2026-11-30) — supersedes section 5 "NOT RUN"
+
+Section 5 above is historical: it was written while another session owned cargo. The final gate was
+executed on 2026-11-30 at backend HEAD `7293b13`, frontend pin `b713aec`, on a fresh disposable DB
+(`codasaurus_finalgate_20261130` at `127.0.0.1:55432`) and Redis `127.0.0.1:6379`. `DATABASE_URL`
+was unset for tests. Exact commands, exit codes and every test result line are in
+`docs/release-v1/TEST_EVIDENCE.md` ("Final gate at 7293b13"); counts are repeated here.
+
+| Command | Exit | Observed |
+| --- | ---: | --- |
+| `cargo fmt --all -- --check` | 0 | No output |
+| `cargo sort --check` | 0 | `Checking codasaurus...` |
+| `cargo clippy --locked --all-targets -- -D warnings` | 0 | No warnings |
+| `cargo check --all-targets --locked` | 0 | Clean |
+| `cargo test --locked` | 0 | 13 targets, **581 passed**, 0 failed, 0 ignored |
+| `cargo machete` | 0 | No unused dependencies found |
+| `cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0387` | 0 | 1590 advisories, 410 crates, 1 allowed warning (chrono unmaintained); yank-check registry timeout |
+| `cargo build --release --locked` | 0 | `Finished release profile ... in 2m 47s` |
+| `npm run lint` / `npm test` / `npm run build` | 0 / 0 / 0 | warnings only / 155 passed (15 files) / `built in 488ms` |
+| `npx playwright test --config playwright.real.config.ts` | 0 | `3 passed (7.5s)`, `REAL_HTTP_CALLS count=36` |
+| Server-down control | 1 (expected) | `3 failed`, all `ERR_CONNECTION_REFUSED` |
+| `cargo-deny check licenses bans sources` | NOT RUN | Binary absent locally (exit 127 on version probe) |
+
+The suite was run twice against the same DB: exit 0 both times, 581/0 each. The historical
+`full_backend.rs:3431` reused-DB failure was not reproduced at this HEAD.
+
+## Audit finding disposition at `7293b13`
+
+The independent review (`INDEPENDENT_REVIEW.md`, verdicts at `ad0dcc5`) triaged the duplication and
+dead-code audits. Disposition at this HEAD:
+
+| Finding | Review verdict | Disposition at `7293b13` |
+| --- | --- | --- |
+| Stale worker overwrites current owner's verdict (Claim 2 interleaving) | Real, narrower than the audit's "silent reset" framing | **Actionable → FIXED** in `8d921bd`; `src/db/reviews.rs:239-247`, test `:551`. Passes in the final gate. |
+| `oidc_issuer` resolved env-first in `oidc.rs`, DB-first in `settings.rs` (Claim 4; review's highest-risk change) | CONFIRMED, stronger than the audit's example | **Actionable → FIXED** in `b4a7153`; `src/oidc.rs:50-76`, tests `:603,643`. Passes in the final gate. |
+| Marker-less command replies (Claim 3, `commands.rs:279` at review time) | CONFIRMED, ambiguous 5xx can duplicate | **Actionable → FIXED** in `6421574`; `src/bot/commands.rs:287-309`, test `:1762`. Passes in the final gate. |
+| `ReviewUpdate` model with zero callers (Claim 2) | CONFIRMED | **Actionable → FIXED** in `7b6aeca`; deleted from `src/db/models.rs`. |
+| Tenant/repo identity and owner gate (Claim 1) | PARTLY — "five implementations" overstated | Application contract **completed** in `2b06876` with 10 cross-tenant tests passing; RLS still unshipped (`0059`). |
+| Owner-gate divergence as a HIGH security defect (S01/AC01) | **REJECTED** — same `m.role`, same actor, `admin` impossible under schema CHECKs | Not fixed; no fix needed. Cosmetic `normalize_role` retained. |
+| "Auto-fix publishes without the idempotency marker" (S24) | **REJECTED** — marker and `review_exists` pre-check present (`llm.rs:209-225`) | Not fixed as claimed; the real gap (no post-failure reconciliation at `llm.rs:233-249`) remains OPEN. |
+| `AUTO_IMPROVE_MAX_DIFF=0` two-meanings example (S11) | **NOT VERIFIED** — one consumer only | No change. |
+| "Five rank encodings" (S30/AC20) | PARTLY/REJECTED — two cited sites are label/count maps, not ranks; six real sort sites omitted | OPEN: severity-direction divergence remains; no single `rank()` contract introduced (naive unification would reverse orderings). |
+| `bot/mod.rs:1169` "lacks the github_id check" (S18) | **REJECTED** — `:1193` has it | No change. |
+| Duplicate delivery receipts / `exchange_installation_token` caller | Checked and rejected as bypasses | No change. |
+| Two retry engines | PARTLY — same backoff/jitter, differ in rate-limit headers and metrics | OPEN, documented, not consolidated. |
+| `get_token` "definition only" (DC02) | Stale evidence — has a test caller at `tests/full_backend.rs:3498` | No removal. Corrected in `DEAD_CODE.md`. |
+| jscpd/ast-grep rule imprecision (section 3) | Diagnostic only, not gates | Unchanged; `cargo-sort`/`cargo-machete` are now the CI-enforced gates (`ad0dcc5`). |
