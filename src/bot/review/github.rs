@@ -427,7 +427,7 @@ pub(crate) async fn post_or_update_comment(
 /// Inner implementation with an injectable API base and a pre-resolved stored
 /// id, so the reconciliation paths can be driven against a local stub.
 #[allow(clippy::too_many_arguments)]
-async fn post_or_update_comment_inner(
+pub(crate) async fn post_or_update_comment_inner(
     client: &reqwest::Client,
     auth_header: &str,
     api_base: &str,

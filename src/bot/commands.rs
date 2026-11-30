@@ -12,7 +12,7 @@ use super::review::{
 use super::worker::release_claim_best_effort;
 use super::{
     bot_db_pool, github_api_headers, pr_lock, prune_pr_lock, WebhookContext, WebhookPayload,
-    GITHUB_CLIENT, REVIEW_PERMITS, USER_AGENT,
+    GITHUB_CLIENT, REVIEW_PERMITS,
 };
 use crate::learning::store::LearningStore;
 
@@ -249,7 +249,9 @@ pub(crate) async fn handle_bot_command(
     match cmd {
         BotCommand::Review => spawn_review(ctx, pr_number, timeout_secs).await,
         BotCommand::Ignore(fp) => spawn_ignore_comment(ctx, pr_number, fp).await,
-        BotCommand::Help => spawn_simple_comment(ctx, pr_number, markdown::help_body()).await,
+        BotCommand::Help => {
+            spawn_simple_comment(ctx, pr_number, markdown::help_body(), "help").await
+        }
         BotCommand::Describe => spawn_describe(ctx, pr_number, timeout_secs).await,
         BotCommand::Improve => spawn_improve(ctx, pr_number, timeout_secs).await,
         BotCommand::Ask(q) => spawn_ask(ctx, pr_number, q, timeout_secs).await,
@@ -275,45 +277,55 @@ async fn post_issue_comment(
     repo: &str,
     pr: i64,
     body: &str,
+    kind: &str,
 ) -> anyhow::Result<()> {
-    post_issue_comment_kind(token, organization_id, repo, pr, body, None).await
+    post_issue_comment_kind(token, organization_id, repo, pr, body, kind).await
 }
 
-/// When `kind` is set, update the existing slot in place (same policy as walkthrough).
+/// Command replies use the same stable marker and list-and-reconcile policy as
+/// every other Codasaurus comment, so an ambiguous POST cannot duplicate them.
 async fn post_issue_comment_kind(
     token: &str,
-    organization_id: &str,
+    _organization_id: &str,
     repo: &str,
     pr: i64,
     body: &str,
-    kind: Option<&str>,
+    kind: &str,
 ) -> anyhow::Result<()> {
-    if let Some(kind) = kind {
-        if let Some(pool) = bot_db_pool() {
-            let client = github_client()?;
-            let state = Some(crate::state::ReviewState::for_organization(
-                pool,
-                organization_id,
-            ));
-            let auth = format!("Bearer {token}");
-            crate::bot::review::post_or_update_comment(client, &auth, repo, pr, body, &state, kind)
-                .await?;
-            return Ok(());
-        }
-    }
-    let client = github_client()?;
-    let url = format!("https://api.github.com/repos/{repo}/issues/{pr}/comments");
-    crate::retry::github_request(
-        &crate::retry::RetryConfig::api_default(),
-        "post_comment",
-        || {
-            client
-                .post(&url)
-                .header("Authorization", format!("Bearer {token}"))
-                .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", USER_AGENT)
-                .json(&serde_json::json!({"body": body}))
-        },
+    let auth = format!("Bearer {token}");
+    post_issue_comment_kind_inner(
+        github_client()?,
+        &auth,
+        "https://api.github.com",
+        repo,
+        pr,
+        body,
+        kind,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn post_issue_comment_kind_inner(
+    client: &reqwest::Client,
+    auth_header: &str,
+    api_base: &str,
+    repo: &str,
+    pr: i64,
+    body: &str,
+    kind: &str,
+) -> anyhow::Result<()> {
+    // No stored id: list by the shared comment marker before creating and
+    // again after an ambiguous failure, exactly like the review comment path.
+    crate::bot::review::github::post_or_update_comment_inner(
+        client,
+        auth_header,
+        api_base,
+        repo,
+        pr,
+        body,
+        Ok(None),
+        kind,
     )
     .await?;
     Ok(())
@@ -321,10 +333,10 @@ async fn post_issue_comment_kind(
 
 /// Reply when a `@codasaurus` command is ignored for ACL reasons.
 pub(crate) async fn notify_command_denied(ctx: WebhookContext, pr_number: i64, body: String) {
-    spawn_simple_comment(ctx, pr_number, body).await;
+    spawn_simple_comment(ctx, pr_number, body, "command-denied").await;
 }
 
-async fn spawn_simple_comment(ctx: WebhookContext, pr_number: i64, body: String) {
+async fn spawn_simple_comment(ctx: WebhookContext, pr_number: i64, body: String, kind: &str) {
     match get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await {
         Ok(token) => {
             if let Err(e) = post_issue_comment(
@@ -333,6 +345,7 @@ async fn spawn_simple_comment(ctx: WebhookContext, pr_number: i64, body: String)
                 &ctx.repo_full_name,
                 pr_number,
                 &body,
+                kind,
             )
             .await
             {
@@ -375,7 +388,7 @@ async fn spawn_wiki_comment(ctx: WebhookContext, pr_number: i64) {
                 &ctx.repo_full_name,
                 pr_number,
                 &body,
-                Some("wiki"),
+                "wiki",
             )
             .await
             {
@@ -393,6 +406,7 @@ async fn spawn_approve_rule(ctx: WebhookContext, pr_number: i64, id: Option<Stri
             ctx,
             pr_number,
             "### Codasaurus\n\nUsage: `@codasaurus approve-rule <rule-id>`".into(),
+            "approve-rule",
         )
         .await;
         return;
@@ -414,7 +428,7 @@ async fn spawn_approve_rule(ctx: WebhookContext, pr_number: i64, id: Option<Stri
                 &ctx.repo_full_name,
                 pr_number,
                 &body,
-                Some("wiki"),
+                "wiki",
             )
             .await
             {
@@ -460,7 +474,7 @@ async fn spawn_describe(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) 
             &ctx.repo_full_name,
             pr_number,
             &text,
-            Some("describe"),
+            "describe",
         )
         .await?;
 
@@ -536,7 +550,7 @@ async fn spawn_improve(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
                 &ctx.repo_full_name,
                 pr_number,
                 "### Codasaurus improve\n\nNo textual diffs available to improve.",
-                Some("improve"),
+                "improve",
             )
             .await?;
             return Ok::<_, anyhow::Error>(());
@@ -619,7 +633,7 @@ async fn spawn_improve(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
             &ctx.repo_full_name,
             pr_number,
             &text,
-            Some("improve"),
+            "improve",
         )
         .await?;
         Ok(())
@@ -662,7 +676,7 @@ async fn spawn_ask(ctx: WebhookContext, pr_number: i64, question: String, timeou
             &ctx.repo_full_name,
             pr_number,
             &text,
-            Some("ask"),
+            "ask",
         )
         .await
     })
@@ -775,7 +789,7 @@ async fn spawn_summarize(ctx: WebhookContext, pr_number: i64, timeout_secs: u64)
                 body.chars().take(600).collect::<String>()
             )
         };
-        post_issue_comment_kind(&token, &ctx.organization_id, &ctx.repo_full_name, pr_number, &text, Some("llm_summary")).await
+        post_issue_comment_kind(&token, &ctx.organization_id, &ctx.repo_full_name, pr_number, &text, "llm_summary").await
     })
     .await;
 }
@@ -812,7 +826,7 @@ async fn spawn_labels(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
             &ctx.repo_full_name,
             pr_number,
             &text,
-            Some("labels"),
+            "labels",
         )
         .await
     })
@@ -872,7 +886,7 @@ async fn spawn_changelog(ctx: WebhookContext, pr_number: i64, timeout_secs: u64)
             &ctx.repo_full_name,
             pr_number,
             &text,
-            Some("changelog"),
+            "changelog",
         )
         .await
     })
@@ -959,7 +973,7 @@ async fn spawn_add_docs(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) 
             &ctx.repo_full_name,
             pr_number,
             &text,
-            Some("add_docs"),
+            "add_docs",
         )
         .await
     })
@@ -974,6 +988,7 @@ async fn spawn_generate_tests(ctx: WebhookContext, pr_number: i64, timeout_secs:
             ctx,
             pr_number,
             "### Codasaurus generate-tests\n\n> Test generation is disabled for this repo. Enable `checks.test_generation` in `.codasaurus.toml` to use this command.\n".to_string(),
+            "generate-tests",
         )
         .await;
         return;
@@ -983,6 +998,7 @@ async fn spawn_generate_tests(ctx: WebhookContext, pr_number: i64, timeout_secs:
             ctx,
             pr_number,
             "### Codasaurus generate-tests\n\n> No LLM configured for this repo.\n".to_string(),
+            "generate-tests",
         )
         .await;
         return;
@@ -1075,7 +1091,7 @@ async fn spawn_generate_tests(ctx: WebhookContext, pr_number: i64, timeout_secs:
             &ctx.repo_full_name,
             pr_number,
             &text,
-            Some("generated_tests"),
+            "generated_tests",
         )
         .await
     })
@@ -1168,7 +1184,7 @@ async fn spawn_security(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) 
             &ctx.repo_full_name,
             pr_number,
             &text,
-            Some("security"),
+            "security",
         )
         .await
     })
@@ -1246,8 +1262,6 @@ async fn spawn_review(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
 async fn spawn_ignore_comment(ctx: WebhookContext, pr_number: i64, fingerprint: Option<String>) {
     match timeout(Duration::from_secs(120), async move {
         let token = get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await?;
-        let client = github_client()?;
-
         let body = if let Some(ref fp) = fingerprint {
             if let Some(pool) = bot_db_pool() {
                 let store = LearningStore::for_organization(pool, &ctx.organization_id);
@@ -1276,18 +1290,14 @@ async fn spawn_ignore_comment(ctx: WebhookContext, pr_number: i64, fingerprint: 
                 .to_string()
         };
 
-        let url = format!(
-            "https://api.github.com/repos/{}/issues/{}/comments",
-            ctx.repo_full_name, pr_number
-        );
-        crate::retry::github_request(&crate::retry::RetryConfig::api_default(), "post_ignore_comment", || {
-            client
-                .post(&url)
-                .header("Authorization", format!("Bearer {token}"))
-                .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", USER_AGENT)
-                .json(&serde_json::json!({"body": body}))
-        })
+        post_issue_comment_kind(
+            &token,
+            &ctx.organization_id,
+            &ctx.repo_full_name,
+            pr_number,
+            &body,
+            "ignore",
+        )
         .await?;
         Ok::<_, anyhow::Error>(())
     })
@@ -1343,7 +1353,7 @@ async fn spawn_digest(ctx: WebhookContext, pr_number: i64) {
             &ctx.repo_full_name,
             pr_number,
             &body,
-            Some("digest"),
+            "digest",
         )
         .await?;
         Ok::<_, anyhow::Error>(())
@@ -1420,7 +1430,7 @@ async fn spawn_impact(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
             &ctx.repo_full_name,
             pr_number,
             &text,
-            Some("impact"),
+            "impact",
         )
         .await?;
         Ok::<_, anyhow::Error>(())
@@ -1470,7 +1480,7 @@ async fn spawn_similar(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
             &ctx.repo_full_name,
             pr_number,
             &text,
-            Some("similar"),
+            "similar",
         )
         .await
     })
@@ -1515,6 +1525,7 @@ async fn spawn_fix(
                 &ctx.repo_full_name,
                 pr_number,
                 "### Codasaurus fix\n\n> Auto-fix is disabled.\n\nEnable `allow_auto_fix` in Settings or repo `config_json`.",
+                "fix",
             )
             .await?;
             return Ok(());
@@ -1580,7 +1591,7 @@ async fn spawn_fix(
             } else {
                 "### Codasaurus fix\n\n> No applyable codemods on this PR.\n\nEnable detectors that emit replacements (e.g. stale-api), then re-run review."
             };
-            post_issue_comment(&token, &ctx.organization_id, &ctx.repo_full_name, pr_number, msg).await?;
+            post_issue_comment(&token, &ctx.organization_id, &ctx.repo_full_name, pr_number, msg, "fix").await?;
             return Ok(());
         }
 
@@ -1652,7 +1663,7 @@ async fn spawn_fix(
                 applied.iter().map(|s| format!("- `{s}`")).collect::<Vec<_>>().join("\n")
             )
         };
-        post_issue_comment(&token, &ctx.organization_id, &ctx.repo_full_name, pr_number, &text).await
+        post_issue_comment(&token, &ctx.organization_id, &ctx.repo_full_name, pr_number, &text, "fix").await
     })
     .await;
 }
@@ -1745,5 +1756,96 @@ mod tests {
             Some(BotCommand::Fix(Some(fp))) => assert!(fp.starts_with("abcdef")),
             other => panic!("expected Fix(Some), got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn ambiguous_command_post_retries_to_one_marked_comment() {
+        use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let comments = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let posts = std::sync::Arc::new(AtomicUsize::new(0));
+        let store = std::sync::Arc::clone(&comments);
+        let counter = std::sync::Arc::clone(&posts);
+        let app = Router::new().fallback(move |request: Request| {
+            let store = std::sync::Arc::clone(&store);
+            let counter = std::sync::Arc::clone(&counter);
+            async move {
+                let (parts, body) = request.into_parts();
+                let bytes = axum::body::to_bytes(body, 1 << 20)
+                    .await
+                    .unwrap_or_default();
+                let payload = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .unwrap_or(serde_json::Value::Null);
+                match parts.method.as_str() {
+                    "GET" => Json(store.lock().unwrap().clone()).into_response(),
+                    "PATCH" => {
+                        let id = parts
+                            .uri
+                            .path()
+                            .rsplit('/')
+                            .next()
+                            .unwrap()
+                            .parse::<i64>()
+                            .unwrap_or(0);
+                        if let Some(comment) = store
+                            .lock()
+                            .unwrap()
+                            .iter_mut()
+                            .find(|c| c["id"].as_i64() == Some(id))
+                        {
+                            comment["body"] = payload["body"].clone();
+                        }
+                        Json(serde_json::json!({"id": id})).into_response()
+                    }
+                    "POST" => {
+                        let n = counter.fetch_add(1, Ordering::SeqCst);
+                        let id = 100 + n as i64;
+                        store.lock().unwrap().push(serde_json::json!({
+                            "id": id, "body": payload["body"].clone()
+                        }));
+                        if n == 0 {
+                            // The create landed, but the caller was told it failed.
+                            StatusCode::UNAUTHORIZED.into_response()
+                        } else {
+                            Json(serde_json::json!({"id": id})).into_response()
+                        }
+                    }
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = reqwest::Client::new();
+        let publish = || {
+            super::post_issue_comment_kind_inner(
+                &client,
+                "Bearer test",
+                &base,
+                "owner/repo",
+                7,
+                "### Codasaurus fix\n\nApplied one change.",
+                "fix",
+            )
+        };
+        assert!(
+            publish().await.is_err(),
+            "the ambiguous first POST must surface a failure"
+        );
+        publish()
+            .await
+            .expect("retry reconciles instead of duplicating");
+
+        let stored = comments.lock().unwrap().clone();
+        assert_eq!(stored.len(), 1, "retry duplicated the comment: {stored:?}");
+        assert!(stored[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("### Codasaurus fix"));
+        assert_eq!(posts.load(Ordering::SeqCst), 1, "comment was created twice");
+        server.abort();
     }
 }
