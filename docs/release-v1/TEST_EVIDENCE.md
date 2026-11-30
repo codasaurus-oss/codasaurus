@@ -281,3 +281,128 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 Crypto verification: the JWT signing path exercised by the crypto dependency is `github_jwt::tests::creates_a_signed_jwt_with_a_valid_key` (`src/github_jwt.rs:71-83`), which generates an RSA key at test time, calls `create_app_jwt`, and asserts a three-part JWT. It ran in the full suite as `test github_jwt::tests::creates_a_signed_jwt_with_a_valid_key ... ok`. Negative cases `rejects_invalid_pem` and `rejects_placeholder_pem` also ran green in the same lib target.
 
 Only gate not executable here is `cargo-deny`: the binary is absent, so licenses/bans/sources policy was not checked locally. This is a tooling gap, not a policy violation; CI installs `cargo-deny` in its own job.
+
+## Real-backend browser E2E: live proof and full gate
+
+Date: 2026-11-30. Backend parent HEAD `cb1b7b5`; frontend submodule pin `937c91f`. This section supersedes the "Layer 4: Real-backend browser E2E — **None**" claim at :52-54 and the design-only config sketch at :190-207. Those paragraphs are historical and are not edited here.
+
+### What exists
+
+- Spec: `codasaurus-frontend/src/tests/e2e-real/critical-journey.real.spec.ts` — two tests, at `:16` (owner sign-in) and `:59` (wrong-password negative control).
+- Config: `codasaurus-frontend/playwright.real.config.ts` — one chromium project, starts the real backend via `webServer`, never mocks `**/api/**`.
+- Commands, env and scope limits: `codasaurus-frontend/docs/E2E.md:52-72`.
+- **Not wired into CI.** `.github/workflows/ci.yml` contains no job, step or script that invokes `playwright.real.config.ts`; the suite runs only when invoked by hand as in `E2E.md`.
+
+### Assertions proven
+
+1. **Owner sign-in (positive).** The browser reaches `/#/login`, submits the seeded owner credentials, and a real `POST /api/auth/login` returns 200. The `codasaurus_session` cookie is present, the dashboard renders, and `GET /api/auth/me` reports `authenticated=true` with the seeded owner email.
+2. **Wrong password (negative control).** The wrong-password login returns 401, the UI shows `Sign-in failed`, the URL stays at `/#/login`, and the test asserts **no** `codasaurus_session` cookie is set — so a green run cannot come from a permissive cookie or a stubbed 200.
+
+### Live run (server up)
+
+Environment: fresh disposable database on `127.0.0.1:55432` (`codasaurus_e2e_real_1796006107`, password from the ignored `.env`, not recorded), Redis at `127.0.0.1:6379`, backend built with `cargo build --locked`, SPA built with `npm run build`. The database was dropped after both runs; parent and submodule were clean.
+
+- Command: `npx playwright test --config playwright.real.config.ts` (from `codasaurus-frontend`).
+- Result: exit **0**, `Running 2 tests using 1 worker`, `2 passed (7.3s)`; test 1 `2.4s`, test 2 `613ms`.
+- Real traffic is counted, not mocked. Verbatim:
+
+```
+REAL_HTTP_CALLS count=36
+```
+
+  The 36 lines comprise 24 JS/CSS/woff2 assets, `/codasaurus-logo.svg`, `GET /` and `GET /theme-init.js`, `GET /api/auth/me` twice, `GET /api/auth/oidc/status`, `POST /api/auth/login`, and authenticated UI reads `GET /api/setup/status`, `GET /api/organizations`, `GET /api/stats`, `GET /health`, `GET /api/repos`. Both logins-the-real-endpoint and the authenticated reads are observable server-side.
+
+### Server-down control (proves it is not mocked)
+
+Command:
+
+```bash
+SKIP_E2E_WEBSERVER=1 E2E_BASE_URL=http://127.0.0.1:3199 npx playwright test --config playwright.real.config.ts
+```
+
+Result: exit **1**, `2 failed`; both tests report
+
+```
+Error: page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:3199/#/login
+```
+
+and the log contains **no** `REAL_HTTP_CALLS` lines. A suite that still mocked `**/api/**` would pass here; this one cannot reach a page at all.
+
+### Full gate on the integrated tree at `cb1b7b5`
+
+Nine commands, all exit 0:
+
+| Command | Exit | Key output |
+| --- | ---: | --- |
+| `cargo fmt --check` | 0 | No output. |
+| `cargo check --all-targets --locked` | 0 | `Finished dev profile ... in 13.93s`. No `CODASAURUS_SKIP_FRONTEND_BUILD`, so `build.rs` built the SPA for real; its build-script output at `target/debug/build/codasaurus-*/output` logged `✓ 3442 modules transformed`. |
+| `cargo clippy --locked --all-targets -- -D warnings` | 0 | `Finished dev profile ... in 14.69s`, no warnings. |
+| `cargo test --locked` | 0 | 12 `test result:` lines, 554 passed, 0 failed, 0 ignored (below). |
+| `cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0387` | 0 | 1590 advisories loaded; `warning: 1 allowed warning found` — chrono 0.4.45 unmaintained (`RUSTSEC-2026-0543`). Non-failing. |
+| `cargo build --release --locked` | 0 | `Finished release profile [optimized] target(s) in 2m 33s`. |
+| `npm test` (frontend) | 0 | `Test Files 15 passed (15)`, `Tests 155 passed (155)`. |
+| `npm run build` (frontend) | 0 | `✓ 3442 modules transformed.`, `✓ built in 474ms`. |
+| `npm run lint` (frontend) | 0 | Warnings only (react `only-export-components`, `set-state-in-effect`), no errors. |
+
+`cargo test --locked` per target:
+
+```
+src/lib.rs                         test result: ok. 445 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.15s
+src/main.rs                        test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+tests/detectors_integration.rs     test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.45s
+tests/docs_links.rs                test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+tests/full_backend.rs              test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.09s
+tests/golden_detectors.rs          test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+tests/organization_migration.rs    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+tests/postgres_smoke.rs            test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.78s
+tests/production_hardening.rs      test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.73s
+tests/redis_state.rs               test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+tests/user_journey_qa.rs           test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.76s
+Doc-tests codasaurus               test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+Caveat: `cargo-audit` fetches the advisory database over the network (`Fetching advisory database from https://github.com/RustSec/advisory-db.git`), so the audit verdict is time-of-check — a new advisory after this run is not covered. `cargo-deny` remains BLOCKED on this host (binary absent), as recorded above. Raw logs: `/private/var/folders/g9/0vx7hgvx6j14dnsbyk32dy2w0000gn/T/opencode/ci-gate-cb1b7b5` (gate) and `e2e_run1_live.log` / `e2e_run2_serverdown.log` (E2E).
+
+### PROPOSED CI wiring
+
+PROPOSED — NOT APPLIED; `.github/workflows/ci.yml` was deliberately not edited. No such job exists today. Action versions and the Postgres image must be matched to the existing `test` job in `ci.yml` when this is applied. The service password below is a throwaway value for a disposable CI container, not a credential from `.env`.
+
+```yaml
+dashboard-e2e-real:
+  runs-on: ubuntu-latest
+  services:
+    postgres:
+      image: postgres:19  # match the image used by the existing CI test job
+      env:
+        POSTGRES_USER: codasaurus
+        POSTGRES_PASSWORD: ci-only
+        POSTGRES_DB: codasaurus_e2e_real
+      ports: ["55432:5432"]
+      options: >-
+        --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+    redis:
+      image: redis:7
+      ports: ["6379:6379"]
+      options: >-
+        --health-cmd "redis-cli ping" --health-interval 10s --health-timeout 5s --health-retries 5
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+    - uses: dtolnay/rust-toolchain@stable
+    - run: cargo build --locked
+    - run: npm ci && npm run build
+      working-directory: codasaurus-frontend
+    - run: npx playwright install --with-deps chromium
+      working-directory: codasaurus-frontend
+    - run: npx playwright test --config playwright.real.config.ts
+      working-directory: codasaurus-frontend
+      env:
+        DATABASE_URL: postgres://codasaurus:ci-only@127.0.0.1:55432/codasaurus_e2e_real
+        REDIS_URL: redis://127.0.0.1:6379
+```
+
+A fresh database per run is what makes the seed deterministic; the job must not point `DATABASE_URL` at a shared instance.
