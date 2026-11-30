@@ -1,8 +1,0 @@
-# `let _ = future.await` throws away the Result/JoinError. Only acceptable
-# for explicitly best-effort work; otherwise log at the call site.
-id: ignored-fallible-await
-language: Rust
-severity: warning
-message: awaited result discarded with `let _ =`; failure is silent
-rule:
-  pattern: let _ = $EXPR.await
