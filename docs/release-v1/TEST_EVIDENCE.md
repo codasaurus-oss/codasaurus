@@ -747,13 +747,42 @@ alone would pass both before and after the fix.
 | `[data-slot="badge"][data-variant="destructive"]` with text `blocking`; `[data-slot="badge"][data-variant="outline"]` with text `warning` and class `text-warning` | `src/features/reviews/findings-by-file.tsx:32-40,58-64` (`severityTone`), `src/components/common/status-badge.tsx:5-27` (tone → variant/class), `src/components/ui/badge.tsx:29-48` (`data-slot`, `data-variant`) |
 | Web-first `expect(...).toHaveText(["blocking","warning","info"])` on `tbody tr td:first-child`; API severities compared to the same literal | `src/features/reviews/findings-by-file.tsx:156-178` (Severity is the first column) |
 
-**Finding, not a blocker:** the Reviews list does not render `pr_title` at all —
-it shows PR number, repository, author, status and timestamps
-(`src/routes/reviews.tsx:110-153`). The title is rendered only on the detail page
-(`src/routes/review-detail.tsx:194-196`). The spec therefore asserts the seeded
-review is listed by its unique PR number, repository and status, then asserts the
-title on the detail page. Forcing a title onto the list would have required a
-production change, which was explicitly out of scope.
+### Gap closed: `pr_title` in the Reviews list (2026-11-30)
+
+The finding above is fixed. The list endpoint already returned a nullable `pr_title`
+(`src/db/reviews.rs:95` `SELECT r.*`; `codasaurus-frontend/src/lib/api/schemas.ts:234`), so no backend
+or `src/` file changed. Frontend submodule `2c5d165b82b74e9b0b3dc9a70185d33601574bd8` (parent pointer
+`55c654ccf722a9411e47d1f9792c81260ad574a3`, branch `hardening/2026-11-29`) renders it at
+`codasaurus-frontend/src/routes/reviews.tsx:129-135` as a muted second line inside the existing PR
+link, class `block max-w-64 truncate text-muted-foreground` (copied from `learning.tsx:123-128`), with
+the `title` attribute only for a real title and the fallback `Untitled pull request` from
+`review-detail.tsx:195`. The title renders inside the existing link, so row and link structure is
+unchanged; the PR number stays in the link's accessible name (three existing exact link-name
+assertions were updated for the added text).
+
+Unit coverage: `src/tests/reviews.test.tsx:325-333` (title, tooltip, truncate class — the class
+assertion was added after review flagged it unpinned) and `:334-355` (`pr_title` null and `""`).
+
+Fail-then-pass on the same assertion, fresh disposable database each time
+(`src/tests/e2e-real/review-visibility.real.spec.ts:103`, `await expect(row).toContainText(prTitle)`):
+
+| Run | Database | Exit | Evidence |
+| --- | --- | ---: | --- |
+| before | `codasaurus_title_list_1796046077` | 1 | row text `#46148e2e/review-mx3bi5bfe2e-reviewerpassed11/30/2026, 7:10:28 PM11/30/2026, 7:12:28 PM` — no title |
+| after | `codasaurus_title_final_1796046354` | 0 | `5 passed (6.5s)`, incl. `REAL_REVIEW_JOURNEY review=1 pr=#46362 page=blocking,warning,info api=blocking,warning,info` |
+
+Gates on the final tree — frontend only, because no `src/` file changed and no cargo gate was rerun:
+
+| Command | Exit | Key output | Result |
+| --- | ---: | --- | --- |
+| `npm run build` | 0 | `✓ built in 690ms` | PASS |
+| `npm test` | 0 | 15 files / 159 tests | PASS |
+| `npm run lint` | 0 | 14 pre-existing warnings, 0 errors | PASS |
+| `npx playwright test --config playwright.config.ts` (mocked) | 0 | `10 passed (7.0s)` | PASS |
+
+The live run and the frontend rows of the Gates table that follow are the pre-fix pass at pin
+`64399c9`; the numbers above are the final tree. The password came from the ignored `.env` and is not
+recorded; both databases were disposable, never the shared `codasaurus` database.
 
 ### Live run (server up)
 

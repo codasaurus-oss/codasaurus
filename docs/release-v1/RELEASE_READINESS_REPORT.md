@@ -1,6 +1,6 @@
 # Release Readiness Report — v1
 
-**Decision: PARTIAL. Do not release.** Backend HEAD `d221b39`, frontend submodule pin `64399c9`,
+**Decision: PARTIAL. Do not release.** Backend HEAD `d221b39`, frontend submodule pin `2c5d165` (was `64399c9`),
 branch `hardening/2026-11-29`. The branch has no upstream, so nothing has been pushed and CI has
 never executed on this tree. Every gate below ran locally on 2026-11-30 against fresh disposable
 databases on `127.0.0.1:55432`, never the shared `codasaurus` database. This is one maintainer's
@@ -48,6 +48,13 @@ model from `src/db/models.rs`.
 group comments to their crates. Submodule `64399c9` adds the real-backend review-visibility journey
 (`codasaurus-frontend/src/tests/e2e-real/review-visibility.real.spec.ts:80`), carried by `cd916ea`;
 the workspace lifecycle, settings persistence and critical journeys sit alongside it at the same pin.
+
+The pin then moved to `2c5d165` (parent `55c654c`, branch `hardening/2026-11-29`) to render `pr_title`
+as a muted second line in the Reviews list, closing the detail-only title gap. The list endpoint
+already returned a nullable `pr_title` (`src/db/reviews.rs:95`, `codasaurus-frontend/src/lib/api/schemas.ts:234`),
+so no backend file changed; `TEST_EVIDENCE.md` records the fail-then-pass E2E at
+`review-visibility.real.spec.ts:103`.
+
 `09c79c6` corrects the stale `database_provider` claim in `hardening/ARCHITECTURE.md:19`.
 
 ## 2. How it was verified (commands actually executed)
@@ -97,6 +104,12 @@ behind: `/api/setup/status` returned `admin:true`, global-setup skipped owner cr
 got 401. Re-running against a second fresh disposable database gave 5/5. CI uses a fresh test
 database, so this was a local-only harness artefact, not a product defect. Local Node is v26.13.1
 against the Node 22 stated in `AGENTS.md`; lint, test and build still passed.
+
+The pin bump to `2c5d165` re-ran the frontend gates on the final tree: `npm run build` 0
+(`✓ built in 690ms`), `npm test` 0 (15 files / 159 tests), `npm run lint` 0 (14 pre-existing warnings,
+0 errors), mocked `npx playwright test --config playwright.config.ts` 0 (`10 passed (7.0s)`), and the
+real-backend suite 0 (`5 passed (6.5s)`). The Rust gates above were not rerun because no `src/` file
+changed; their numbers are from `d221b39` + pin `64399c9`.
 
 ## 3. What was independently reviewed (and what that review rejected)
 
@@ -206,19 +219,15 @@ requests per endpoint):
     (`tests/full_backend.rs:3307`) still takes no serialisation guard; `0f90339` scoped only the
     journey test at `:3350`, not this one. Running the suite concurrently with itself can still
     contend on shared rows.
-11. **The Reviews LIST does not render `pr_title`.** The title is detail-only
-    (`codasaurus-frontend/src/routes/reviews.tsx:110-153` vs
-    `codasaurus-frontend/src/routes/review-detail.tsx:194-196`), reported at `TEST_EVIDENCE.md:750-756`
-    and deliberately not patched.
-12. **Severity ordering is user-visible.** Findings now order `blocking → warning → info` instead of
+11. **Severity ordering is user-visible.** Findings now order `blocking → warning → info` instead of
     alphabetically (`blocking, info, warning`); no test pins the old order, only the new one
     (O-30 / `333503e`; `TEST_EVIDENCE.md:661-819`). The 25-item prior-review LLM memory changes with it.
-13. **Two retry engines remain.** They share backoff/jitter but differ in rate-limit header handling
+12. **Two retry engines remain.** They share backoff/jitter but differ in rate-limit header handling
     and metrics; not consolidated.
-14. **Full review pipeline E2E is still absent.** No test calls `review_pr_with_options` end-to-end;
+13. **Full review pipeline E2E is still absent.** No test calls `review_pr_with_options` end-to-end;
     `REVIEW_E2E_SPEC.md` is a spec, not an implementation. Check-run creation has no GitHub
     idempotency key (`src/bot/github_extra.rs:347-348`), and inline finding comments can fail open
     to a duplicate when the comment list fails (`src/bot/review/github.rs:237-243`).
-15. **Live integrations remain unproven:** OIDC/ZITADEL, semantic retrieval effectiveness, learning
+14. **Live integrations remain unproven:** OIDC/ZITADEL, semantic retrieval effectiveness, learning
     rule effect on emitted findings, readiness fail-closed branches, and named assertions for 10
     inline-only detectors. Do not infer production behaviour from the local password-auth E2E.
