@@ -3,7 +3,7 @@ use crate::state::ReviewState;
 use anyhow::Result;
 use std::fmt::Write;
 
-use super::github::{post_or_update_comment, review_exists};
+use super::github::{post_or_update_comment, review_exists_with_marker};
 
 /// Marks the body of the LLM auto-fix suggestion review so its own idempotency
 /// check never collides with the Tier-1 review already posted for the same commit.
@@ -206,16 +206,9 @@ async fn post_auto_fix_suggestions(
         return Ok(());
     }
 
-    if review_exists(
-        client,
-        auth_header,
-        repo_name,
-        pr_number,
-        head_sha,
-        Some(AUTO_FIX_MARKER),
-    )
-    .await
-    .unwrap_or(false)
+    if review_exists_with_marker(client, auth_header, repo_name, pr_number, AUTO_FIX_MARKER)
+        .await
+        .unwrap_or(false)
     {
         return Ok(());
     }
@@ -229,7 +222,8 @@ async fn post_auto_fix_suggestions(
         "event": "COMMENT",
         "comments": comments,
     });
-    let review_url = format!("https://api.github.com/repos/{repo_name}/pulls/{pr_number}/reviews");
+    let review_url =
+        crate::github_api::url(&format!("/repos/{repo_name}/pulls/{pr_number}/reviews"));
     let resp = client
         .post(&review_url)
         .header("Authorization", auth_header)
@@ -243,8 +237,38 @@ async fn post_auto_fix_suggestions(
         .await?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        tracing::warn!(status = %status, body = %body.chars().take(400).collect::<String>(), "auto-fix suggestion review POST failed");
+        let body = resp
+            .text()
+            .await
+            .unwrap_or_default()
+            .chars()
+            .take(400)
+            .collect::<String>();
+        let error = anyhow::anyhow!("GitHub API create_auto_fix_review returned {status}: {body}");
+        // Ambiguous failure: the create may have landed server-side. Re-list by
+        // marker and reconcile instead of re-POSTing; surface the original error
+        // only when no marked review exists.
+        return match review_exists_with_marker(
+            client,
+            auth_header,
+            repo_name,
+            pr_number,
+            AUTO_FIX_MARKER,
+        )
+        .await
+        {
+            Ok(true) => {
+                tracing::warn!(
+                    status = %status,
+                    "reconciled auto-fix suggestion review posted by an earlier attempt"
+                );
+                Ok(())
+            }
+            Ok(false) => Err(error),
+            Err(list_error) => Err(error.context(format!(
+                "also failed to reconcile auto-fix reviews by marker: {list_error}"
+            ))),
+        };
     }
     Ok(())
 }
@@ -306,4 +330,77 @@ pub(crate) async fn generate_and_post_summary(
     .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{post_auto_fix_suggestions, AUTO_FIX_MARKER};
+    use crate::llm::{LlmIssue, LlmReplacement};
+    use std::sync::atomic::Ordering;
+
+    fn issue() -> LlmIssue {
+        LlmIssue {
+            severity: "warning".into(),
+            category: "correctness".into(),
+            file: "src/lib.rs".into(),
+            line: 3,
+            description: "off-by-one".into(),
+            suggestion: None,
+            confidence: "high".into(),
+            rationale: None,
+            replacement: Some(LlmReplacement {
+                original: "let n = 0;".into(),
+                replacement: "let n = 1;".into(),
+            }),
+        }
+    }
+
+    async fn post(pr_number: i64) -> anyhow::Result<()> {
+        post_auto_fix_suggestions(
+            &reqwest::Client::new(),
+            "Bearer test",
+            "acme/repo",
+            pr_number,
+            "auto-fix-head",
+            &[issue()],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn failed_post_that_stored_the_review_is_reconciled() {
+        let _guard = crate::db::TEST_POOL_LOCK.lock().await;
+        let fake = crate::github_api::test_support::fake();
+        fake.reset();
+        // The fake records the create, then answers the POST with a 500.
+        fake.fail_next_post_with_500.store(true, Ordering::SeqCst);
+
+        post(11).await.expect("a stored review must reconcile");
+
+        assert!(
+            !fake.fail_next_post_with_500.load(Ordering::SeqCst),
+            "the POST must have been the one answered with 500"
+        );
+        assert_eq!(fake.review_posts().len(), 1);
+        assert!(fake.review_posts()[0]["body"]
+            .as_str()
+            .is_some_and(|body| body.contains(AUTO_FIX_MARKER)));
+        fake.reset();
+    }
+
+    #[tokio::test]
+    async fn failed_post_without_a_stored_review_surfaces_the_error() {
+        let _guard = crate::db::TEST_POOL_LOCK.lock().await;
+        let fake = crate::github_api::test_support::fake();
+        fake.reset();
+        fake.fail_post_without_storing.store(true, Ordering::SeqCst);
+
+        let error = post(12)
+            .await
+            .expect_err("an unstored review must surface the POST failure");
+
+        assert!(error.to_string().contains("500"), "{error}");
+        assert!(fake.reviews.lock().unwrap().is_empty());
+        fake.reset();
+    }
 }

@@ -104,8 +104,9 @@ pub fn reverify_llm_issues(
                 return None;
             }
 
-            let sev = issue.severity.to_ascii_lowercase();
-            if issue.line == 0 && sev != "info" {
+            let raw_sev = issue.severity.to_ascii_lowercase();
+            let sev = crate::severity::parse_external_severity(&raw_sev);
+            if issue.line == 0 && sev != Some("info") {
                 return None;
             }
 
@@ -126,7 +127,8 @@ pub fn reverify_llm_issues(
                     let any_hit = tokens
                         .iter()
                         .any(|t| content_l.contains(&t.to_ascii_lowercase()));
-                    if !any_hit && (issue.line == 0 || sev == "critical") {
+                    // The gateway's `critical` label keeps its stricter overlap requirement.
+                    if !any_hit && (issue.line == 0 || raw_sev == "critical") {
                         tracing::debug!(
                             file = %issue.file,
                             "dropping LLM issue with no patch token overlap"
@@ -139,10 +141,12 @@ pub fn reverify_llm_issues(
             let mut out = issue.clone();
             // Merge-blocking severity requires high confidence on the auto-post path.
             // Normalize Tier-1 "blocking" into the LLM "critical" label for display.
-            if (sev == "critical" || sev == "blocking") && conf < 3 {
+            if sev == Some("blocking") && conf < 3 {
                 out.severity = "warning".into();
             }
-            if sev == "blocking" && out.severity == "blocking" {
+            // Only Tier-1-originated `blocking` is rewritten to the `critical` display label;
+            // a native LLM `critical` must stay `critical`.
+            if raw_sev == "blocking" && out.severity == "blocking" {
                 out.severity = "critical".into();
             }
 
@@ -258,6 +262,67 @@ mod tests {
         let kept = reverify_llm_issues(&issues, &["src/a.rs".into()], &[]);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].severity, "warning");
+    }
+
+    #[test]
+    fn critical_label_keeps_stricter_overlap_and_tier1_blocking_keeps_critical_display() {
+        let known = ["src/a.rs".to_string()];
+        let no_overlap = [("src/a.rs".to_string(), "fn main() {}".to_string())];
+        let overlap = [("src/a.rs".to_string(), "// sql injection sink".to_string())];
+
+        let dropped = reverify_llm_issues(
+            &[issue(
+                "src/a.rs",
+                "high",
+                "critical",
+                3,
+                "SQL injection via string concat on query",
+            )],
+            &known,
+            &no_overlap,
+        );
+        assert!(dropped.is_empty());
+
+        let kept = reverify_llm_issues(
+            &[issue(
+                "src/a.rs",
+                "high",
+                "critical",
+                3,
+                "SQL injection via string concat on query",
+            )],
+            &known,
+            &overlap,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].severity, "critical");
+
+        let blocking = reverify_llm_issues(
+            &[issue(
+                "src/a.rs",
+                "high",
+                "blocking",
+                3,
+                "SQL injection via string concat on query",
+            )],
+            &known,
+            &overlap,
+        );
+        assert_eq!(blocking.len(), 1);
+        assert_eq!(blocking[0].severity, "critical");
+
+        let unknown = reverify_llm_issues(
+            &[issue(
+                "src/a.rs",
+                "high",
+                "major",
+                0,
+                "SQL injection via string concat on query",
+            )],
+            &known,
+            &[],
+        );
+        assert!(unknown.is_empty());
     }
 
     #[test]

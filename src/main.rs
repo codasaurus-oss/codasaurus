@@ -69,12 +69,18 @@ enum Commands {
 enum QueueCommands {
     /// Replay a dead-lettered review job
     Replay {
+        /// Organization UUID that owns the job
+        #[arg(long)]
+        organization: String,
         /// review_jobs.id
         #[arg(long)]
         id: i64,
     },
     /// Schedule a review job at a future time
     Schedule {
+        /// Organization UUID that owns the repository
+        #[arg(long)]
+        organization: String,
         #[arg(long)]
         repo: String,
         #[arg(long)]
@@ -152,12 +158,15 @@ fn main() -> Result<()> {
         Commands::Version => {
             println!("codasaurus v{}", env!("CARGO_PKG_VERSION"));
         }
-        Commands::Queue(QueueCommands::Replay { id }) => {
+        Commands::Queue(QueueCommands::Replay { organization, id }) => {
             let database_url = database_url()?;
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
                 let pool = db::create_pool(&database_url).await?;
-                let ok = codasaurus::bot::queue::replay_dead_job(&pool, *id).await?;
+                if !db::repos::organization_exists(&pool, organization).await? {
+                    anyhow::bail!("unknown organization: {organization}");
+                }
+                let ok = codasaurus::bot::queue::replay_dead_job(&pool, organization, *id).await?;
                 pool.close().await;
                 println!(
                     "{}",
@@ -171,6 +180,7 @@ fn main() -> Result<()> {
             })?;
         }
         Commands::Queue(QueueCommands::Schedule {
+            organization,
             repo,
             pr,
             sha,
@@ -182,9 +192,19 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
                 let pool = db::create_pool(&database_url).await?;
-                let id =
-                    codasaurus::bot::queue::schedule_review(&pool, repo, *pr, sha, when, *priority)
-                        .await?;
+                if !db::repos::organization_exists(&pool, organization).await? {
+                    anyhow::bail!("unknown organization: {organization}");
+                }
+                let id = codasaurus::bot::queue::schedule_review(
+                    &pool,
+                    organization,
+                    repo,
+                    *pr,
+                    sha,
+                    when,
+                    *priority,
+                )
+                .await?;
                 pool.close().await;
                 println!("Scheduled review job {id} for {when}");
                 Ok::<(), anyhow::Error>(())

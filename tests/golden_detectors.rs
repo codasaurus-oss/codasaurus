@@ -73,7 +73,12 @@ fn run_case(name: &str) {
 
     let path = format!("golden/{name}/{}", input.0);
     let parsed = parser::parse_file(&path, &input.1).expect("parse fixture");
-    let findings = detectors::run_all(&[parsed], &all_checks_config(), None);
+    let findings = detectors::run_all(
+        &[parsed],
+        &all_checks_config(),
+        codasaurus::db::DEFAULT_ORGANIZATION_ID,
+        None,
+    );
     let detectors_hit: Vec<&str> = findings
         .findings
         .iter()

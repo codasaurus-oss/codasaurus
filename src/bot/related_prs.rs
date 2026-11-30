@@ -272,9 +272,9 @@ async fn collect_related_for_path(
 ) -> Vec<(i64, String)> {
     let mut out = Vec::new();
     let encoded = crate::util::url_encode_path(path);
-    let url = format!(
-        "https://api.github.com/repos/{repo}/commits?path={encoded}&per_page={MAX_COMMITS_PER_PATH}"
-    );
+    let url = crate::github_api::url(&format!(
+        "/repos/{repo}/commits?path={encoded}&per_page={MAX_COMMITS_PER_PATH}"
+    ));
 
     let _permit = match sem.acquire().await {
         Ok(p) => p,
@@ -301,7 +301,7 @@ async fn collect_related_for_path(
         let sem = sem.clone();
         pull_handles.push(tokio::spawn(async move {
             let _permit = sem.acquire().await.ok()?;
-            let pulls_url = format!("https://api.github.com/repos/{repo}/commits/{sha}/pulls");
+            let pulls_url = crate::github_api::url(&format!("/repos/{repo}/commits/{sha}/pulls"));
             match fetch_json_array(&client, &headers, &pulls_url).await {
                 Ok(pulls) if !pulls.is_empty() => {
                     let mut items = Vec::new();

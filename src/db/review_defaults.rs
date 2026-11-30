@@ -8,14 +8,16 @@ pub(crate) struct ReviewDefaults {
 
 pub(crate) async fn for_repository(
     pool: &DbPool,
+    organization_id: &str,
     repo_id: i64,
 ) -> Result<Option<ReviewDefaults>, sqlx::Error> {
     sqlx::query_as(
         "SELECT d.strictness, d.revision
          FROM repos r JOIN organization_review_defaults d USING (organization_id)
-         WHERE r.id = $1",
+         WHERE r.organization_id = $2::text::uuid AND r.id = $1",
     )
     .bind(repo_id)
+    .bind(organization_id)
     .fetch_optional(pool.as_pg())
     .await
 }

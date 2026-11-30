@@ -29,11 +29,7 @@ pub struct ReviewState {
 }
 
 impl ReviewState {
-    pub fn from_pool(pool: &DbPool) -> Self {
-        Self::for_organization(pool, crate::db::DEFAULT_ORGANIZATION_ID)
-    }
-
-    pub(crate) fn for_organization(pool: &DbPool, organization_id: &str) -> Self {
+    pub fn for_organization(pool: &DbPool, organization_id: &str) -> Self {
         Self {
             pool: pool.clone(),
             organization_id: organization_id.to_owned(),
@@ -230,7 +226,7 @@ mod tests {
         .bind(&fixture)
         .fetch_one(pool.as_pg())
         .await?;
-        let first = ReviewState::from_pool(&pool);
+        let first = ReviewState::for_organization(&pool, crate::db::DEFAULT_ORGANIZATION_ID);
         let second = ReviewState::for_organization(&pool, &organization);
         let repo = format!("fixture/{fixture}");
         let sha = "same-head";

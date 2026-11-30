@@ -107,10 +107,10 @@ pub async fn fetch_repo_file(
     };
 
     let encoded = crate::util::url_encode_path(path);
-    let url = format!(
-        "https://api.github.com/repos/{repo}/contents/{encoded}?ref={}",
+    let url = crate::github_api::url(&format!(
+        "/repos/{repo}/contents/{encoded}?ref={}",
         crate::util::url_encode(git_ref)
-    );
+    ));
 
     let resp = retry_async(
         &RetryConfig::api_default(),
@@ -175,10 +175,10 @@ pub async fn fetch_repo_file_with_sha(
     }
     let encoded = crate::util::url_encode_path(path);
 
-    let url = format!(
-        "https://api.github.com/repos/{repo}/contents/{encoded}?ref={}",
+    let url = crate::github_api::url(&format!(
+        "/repos/{repo}/contents/{encoded}?ref={}",
         crate::util::url_encode(git_ref)
-    );
+    ));
     let resp = retry_async(
         &RetryConfig::api_default(),
         "fetch_repo_file_sha",
@@ -220,7 +220,7 @@ pub async fn put_repo_file(
     message: &str,
 ) -> Result<()> {
     let encoded = crate::util::url_encode_path(path);
-    let url = format!("https://api.github.com/repos/{repo}/contents/{encoded}");
+    let url = crate::github_api::url(&format!("/repos/{repo}/contents/{encoded}"));
     let b64 = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
     let body = serde_json::json!({
         "message": message,

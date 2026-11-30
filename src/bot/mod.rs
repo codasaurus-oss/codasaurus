@@ -4,6 +4,7 @@
 //! comment rendering. Persistence remains in [`crate::db`], while pure finding
 //! generation stays in [`crate::detectors`].
 
+use axum::response::{IntoResponse, Response};
 use axum::{http::StatusCode, Json};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -119,13 +120,15 @@ pub struct BotConfig {
 pub(crate) struct WebhookContext {
     cfg: BotConfig,
     inst_id: Option<i64>,
+    organization_id: String,
     repo_full_name: String,
 }
 
 impl WebhookContext {
-    fn from_payload(cfg: BotConfig, payload: &WebhookPayload) -> Self {
+    fn from_payload(cfg: BotConfig, payload: &WebhookPayload, organization_id: String) -> Self {
         Self {
             inst_id: payload.installation.as_ref().map(|i| i.id),
+            organization_id,
             repo_full_name: payload
                 .repo
                 .as_ref()
@@ -140,6 +143,10 @@ impl WebhookContext {
 static BOT_CONFIG: std::sync::RwLock<Option<BotConfig>> = std::sync::RwLock::new(None);
 pub(crate) static CONFIG_POOL: std::sync::OnceLock<crate::db::DbPool> = std::sync::OnceLock::new();
 static WORKER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WORKER_HANDLES: std::sync::OnceLock<tokio::sync::Mutex<Option<worker::WorkerHandles>>> =
+    std::sync::OnceLock::new();
+static SHUTDOWN_RX: std::sync::OnceLock<tokio::sync::watch::Receiver<bool>> =
+    std::sync::OnceLock::new();
 
 pub fn set_bot_config(config: BotConfig) {
     *BOT_CONFIG.write().expect("BOT_CONFIG lock poisoned") = Some(config);
@@ -155,12 +162,76 @@ pub(crate) fn current_bot_config() -> Option<BotConfig> {
     BOT_CONFIG.read().expect("BOT_CONFIG lock poisoned").clone()
 }
 
+/// Store the process shutdown receiver so late-started workers (setup wizard)
+/// observe the same signal as serve-started workers.
+pub fn install_shutdown_receiver(rx: tokio::sync::watch::Receiver<bool>) {
+    let _ = SHUTDOWN_RX.set(rx);
+}
+
+/// Shutdown receiver for worker startup. Defaults to pre-shut-down so test
+/// routers never spawn unstoppable loops.
+pub fn shutdown_receiver() -> tokio::sync::watch::Receiver<bool> {
+    SHUTDOWN_RX
+        .get()
+        .cloned()
+        .unwrap_or_else(|| tokio::sync::watch::channel(true).1)
+}
+
 /// Start durable queue workers once. Safe to call after wizard GitHub setup.
-pub fn ensure_review_worker(pool: crate::db::DbPool) {
+pub fn ensure_review_worker(pool: crate::db::DbPool, shutdown: tokio::sync::watch::Receiver<bool>) {
     if WORKER_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    worker::start_review_worker(pool);
+    let handles = worker::start_review_worker(pool, shutdown);
+    let cell = WORKER_HANDLES.get_or_init(|| tokio::sync::Mutex::new(None));
+    if let Ok(mut guard) = cell.try_lock() {
+        *guard = Some(handles);
+    }
+}
+
+/// Await worker/listener completion with a bounded deadline. On expiry, logs
+/// the abandoned workers; it does not silently proceed.
+pub async fn drain_workers(pool: &crate::db::DbPool, deadline: std::time::Duration) {
+    let Some(cell) = WORKER_HANDLES.get() else {
+        return;
+    };
+    let mut handles = cell.lock().await;
+    let Some(handles) = handles.take() else {
+        return;
+    };
+    let mut join_set = tokio::task::JoinSet::new();
+    if let Some(listener) = handles.listener {
+        join_set.spawn(async move {
+            let _ = listener.await;
+            "listener".to_string()
+        });
+    }
+    for (idx, worker) in handles.workers.into_iter().enumerate() {
+        join_set.spawn(async move {
+            let _ = worker.await;
+            format!("worker-{idx}")
+        });
+    }
+
+    let total = join_set.len();
+    let drain = async { while join_set.join_next().await.is_some() {} };
+    if tokio::time::timeout(deadline, drain).await.is_err() {
+        let remaining = join_set.len();
+        let abandoned_jobs: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM review_jobs WHERE status = 'running' ORDER BY id")
+                .fetch_all(pool.as_pg())
+                .await
+                .unwrap_or_default();
+        tracing::error!(
+            remaining_workers = remaining,
+            total_workers = total,
+            deadline_secs = deadline.as_secs(),
+            ?abandoned_jobs,
+            "worker drain deadline exceeded; abandoning in-flight review workers (jobs may reclaim after lease expiry)"
+        );
+        join_set.abort_all();
+        while join_set.join_next().await.is_some() {}
+    }
 }
 
 pub fn set_config_pool(pool: crate::db::DbPool) {
@@ -174,12 +245,13 @@ pub(crate) fn bot_db_pool() -> Option<&'static crate::db::DbPool> {
 /// Opt-in org flag, overridden by an explicit repo `config_json` value.
 pub(crate) async fn repo_or_global_flag(
     pool: &crate::db::DbPool,
+    organization_id: &str,
     repo_full_name: &str,
     key: &str,
 ) -> bool {
     let (global, repo) = tokio::join!(
         crate::db::config::get_config(pool, key),
-        crate::db::repos::get_repo_by_full_name(pool, repo_full_name),
+        crate::db::repos::get_organization_repo_by_full_name(pool, organization_id, repo_full_name),
     );
     let mut enabled = global
         .ok()
@@ -488,10 +560,47 @@ fn pr_author_login(payload: &WebhookPayload) -> &str {
         .unwrap_or("")
 }
 
+/// Webhook errors are part of the HTTP contract: GitHub retries 503s, and a
+/// backpressure 503 carries `Retry-After` so retries are paced.
+#[derive(Debug)]
+pub(crate) enum WebhookError {
+    Status(StatusCode),
+    Backpressure,
+}
+
+impl From<StatusCode> for WebhookError {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}
+
+impl IntoResponse for WebhookError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(status) => status.into_response(),
+            Self::Backpressure => {
+                let mut response = (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "status": "unavailable",
+                        "reason": "queue_backpressure"
+                    })),
+                )
+                    .into_response();
+                response.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static("30"),
+                );
+                response
+            }
+        }
+    }
+}
+
 pub(crate) async fn handle_webhook(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, WebhookError> {
     let mut config = BOT_CONFIG.read().expect("BOT_CONFIG lock poisoned").clone();
 
     if config
@@ -514,7 +623,7 @@ pub(crate) async fn handle_webhook(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if !verify::verify_signature(&config.webhook_secret, &body, sig) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(StatusCode::UNAUTHORIZED.into());
     }
 
     let delivery_id = headers
@@ -523,7 +632,7 @@ pub(crate) async fn handle_webhook(
         .unwrap_or("");
     if delivery_id.is_empty() {
         tracing::warn!("rejecting webhook without X-GitHub-Delivery");
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     let event = headers
         .get("x-github-event")
@@ -647,14 +756,11 @@ pub(crate) async fn handle_webhook(
         let cmd = commands::parse_bot_command(comment_body);
 
         if let Some(cmd) = cmd {
-            // Commands still use the instance workspace until their review and index
-            // operations carry explicit ownership.
-            let organization = webhook_repository_organization(&payload).await;
-            if organization.as_deref() != Some(db::DEFAULT_ORGANIZATION_ID) {
+            let Some(organization_id) = webhook_repository_organization(&payload).await else {
                 return Ok(Json(
                     serde_json::json!({"status": "ok", "ignored": "repository_unconnected"}),
                 ));
-            }
+            };
             let is_pr = payload
                 .issue
                 .as_ref()
@@ -675,7 +781,11 @@ pub(crate) async fn handle_webhook(
                     "ignoring command from unauthorized commenter"
                 );
                 if is_pr && pr_number > 0 {
-                    let ctx = WebhookContext::from_payload(config.clone(), &payload);
+                    let ctx = WebhookContext::from_payload(
+                        config.clone(),
+                        &payload,
+                        organization_id.clone(),
+                    );
                     let notice = format!(
                         "### Codasaurus\n\n\
                          Commands are limited to the **repo owner**, org **members**, \
@@ -689,7 +799,7 @@ pub(crate) async fn handle_webhook(
                     });
                 }
             } else if is_pr && pr_number > 0 {
-                let ctx = WebhookContext::from_payload(config.clone(), &payload);
+                let ctx = WebhookContext::from_payload(config.clone(), &payload, organization_id);
                 let timeout_secs =
                     crate::bot_runtime::BotRuntimeConfig::default().review_timeout_secs;
                 tokio::spawn(async move {
@@ -853,13 +963,17 @@ pub(crate) static REVIEW_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> =
         tokio::sync::Semaphore::new(n.max(1))
     });
 
-/// Shared repo-sync loop for `installation.created` and `installation_repositories.added`.
-async fn sync_installation_repos(
+/// Shared repo-sync loop for `installation.created`, `installation_repositories.added`,
+/// and the claim flow's post-commit sync.
+pub(crate) async fn sync_installation_repos(
     pool: &crate::db::DbPool,
     inst_id: i64,
     repos: &[serde_json::Value],
-) -> Result<Option<u64>, sqlx::Error> {
-    if !db::installations::claim_default(pool, inst_id).await? {
+) -> Result<Option<(String, u64)>, sqlx::Error> {
+    let Some(organization_id) = db::installations::owner_organization(pool, inst_id).await? else {
+        return Ok(None);
+    };
+    if !db::installations::claim_for_organization(pool, &organization_id, inst_id).await? {
         return Ok(None);
     }
     let creates: Vec<RepoCreate> = repos
@@ -878,9 +992,9 @@ async fn sync_installation_repos(
             })
         })
         .collect();
-    Ok(Some(
-        db::repos::upsert_repos_from_installation(pool, &creates).await?,
-    ))
+    let synced =
+        db::repos::upsert_repos_from_installation(pool, &organization_id, &creates).await?;
+    Ok(Some((organization_id, synced)))
 }
 
 async fn handle_installation_created(
@@ -899,9 +1013,10 @@ async fn handle_installation_created(
         }
     };
     match sync_installation_repos(pool, inst_id, &repos).await {
-        Ok(Some(count)) => {
+        Ok(Some((organization_id, count))) => {
             crate::db::audit::log_event(
                 pool,
+                &organization_id,
                 "installation.created",
                 None,
                 Some("installation"),
@@ -935,7 +1050,7 @@ async fn handle_repos_added(installation: Option<InstallationInfo>, repos: Vec<s
         None => return,
     };
     match sync_installation_repos(pool, inst_id, &repos).await {
-        Ok(Some(count)) => tracing::info!(count, "synced added repos"),
+        Ok(Some((_, count))) => tracing::info!(count, "synced added repos"),
         Ok(None) => {}
         Err(error) => tracing::warn!(%error, "repository sync failed"),
     }
@@ -944,7 +1059,26 @@ async fn handle_repos_added(installation: Option<InstallationInfo>, repos: Vec<s
 async fn ingest_review_delivery(
     payload: &WebhookPayload,
     delivery_id: &str,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, WebhookError> {
+    let Some(pool) = bot_db_pool() else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE.into());
+    };
+    ingest_review_delivery_with_pool(
+        pool,
+        payload,
+        delivery_id,
+        crate::env::u64("CODASAURUS_QUEUE_MAX_READY", 10_000).max(1),
+    )
+    .await
+}
+
+/// Admission path. `max_ready` is injected so the shedding decision is testable.
+async fn ingest_review_delivery_with_pool(
+    pool: &db::DbPool,
+    payload: &WebhookPayload,
+    delivery_id: &str,
+    max_ready: u64,
+) -> Result<Json<serde_json::Value>, WebhookError> {
     let repo = payload.repo.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
     let github_id = repo["id"]
         .as_i64()
@@ -953,7 +1087,7 @@ async fn ingest_review_delivery(
     let full_name = repo["full_name"].as_str().ok_or(StatusCode::BAD_REQUEST)?;
     let (owner, name) = full_name.split_once('/').ok_or(StatusCode::BAD_REQUEST)?;
     if owner.is_empty() || name.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     let pr = payload
         .pull_request
@@ -967,11 +1101,58 @@ async fn ingest_review_delivery(
         .as_str()
         .filter(|sha| !sha.is_empty())
         .ok_or(StatusCode::BAD_REQUEST)?;
-    let pool = bot_db_pool().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let installation = payload
+    let Some(installation) = payload
         .installation
         .as_ref()
-        .map(|installation| installation.id);
+        .map(|installation| installation.id)
+    else {
+        return Ok(Json(
+            serde_json::json!({"status": "ok", "skipped": "installation_unavailable"}),
+        ));
+    };
+    let organization_id = match db::installations::owner_organization(pool, installation).await {
+        Ok(Some(organization_id)) => organization_id,
+        Ok(None) => {
+            return Ok(Json(
+                serde_json::json!({"status": "ok", "skipped": "installation_unavailable"}),
+            ));
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not resolve installation owner");
+            return Err(StatusCode::SERVICE_UNAVAILABLE.into());
+        }
+    };
+
+    // Shed load before the enqueue CTE can record the delivery receipt: GitHub
+    // must retry rather than treat a shed delivery as accepted.
+    let depth = match tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        queue::runnable_depth(pool),
+    )
+    .await
+    {
+        Ok(Ok(depth)) => depth,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, %delivery_id, "queue depth check failed");
+            return Err(StatusCode::SERVICE_UNAVAILABLE.into());
+        }
+        Err(_) => {
+            tracing::warn!(%delivery_id, "queue depth check timed out");
+            return Err(StatusCode::SERVICE_UNAVAILABLE.into());
+        }
+    };
+    if depth >= max_ready as i64 {
+        tracing::warn!(
+            %delivery_id,
+            repo = %full_name,
+            pr = pr_number,
+            depth,
+            limit = max_ready,
+            "queue admission backpressure"
+        );
+        return Err(WebhookError::Backpressure);
+    }
+
     let span = tracing::info_span!(
         target: crate::telemetry::OTEL_TARGET,
         "webhook.pull_request",
@@ -986,31 +1167,28 @@ async fn ingest_review_delivery(
                 (bool, i64, Option<i64>),
                 "SELECT active, installation_id, github_id FROM repos
                  WHERE organization_id = ?::text::uuid AND full_name = ?",
-                db::DEFAULT_ORGANIZATION_ID,
+                &organization_id,
                 full_name
             )?;
             let Some((active, stored_installation, stored_github_id)) = existing else {
-                let Some(installation_id) = installation else {
-                    return Ok::<_, anyhow::Error>(
-                        serde_json::json!({"status": "ok", "skipped": "installation_unavailable"}),
-                    );
-                };
                 let discovered = db::repos::discover_from_pull_request(
                     pool,
-                    db::DEFAULT_ORGANIZATION_ID,
+                    &organization_id,
                     &RepoCreate {
                         github_id: Some(github_id),
                         full_name: full_name.into(),
                         owner: owner.into(),
                         name: name.into(),
                         default_branch: repo["default_branch"].as_str().map(String::from),
-                        installation_id,
+                        installation_id: installation,
                         private: repo["private"].as_bool().unwrap_or(false),
                     },
                 )
                 .await?;
                 let reason = if discovered { "repository_paused" } else { "connection_unavailable" };
-                return Ok(serde_json::json!({"status": "ok", "skipped": reason}));
+                return Ok::<_, anyhow::Error>(
+                    serde_json::json!({"status": "ok", "skipped": reason}),
+                );
             };
             if stored_github_id != Some(github_id) {
                 return Ok(serde_json::json!({"status": "ok", "skipped": "repository_identity_unverified"}));
@@ -1018,9 +1196,13 @@ async fn ingest_review_delivery(
             if !active {
                 return Ok(serde_json::json!({"status": "ok", "skipped": "repository_paused"}));
             }
-            let installation = installation.unwrap_or(stored_installation);
             if (stored_installation > 0 && stored_installation != installation)
-                || !db::installations::claim_default(pool, installation).await?
+                || !db::installations::claim_for_organization(
+                    pool,
+                    &organization_id,
+                    installation,
+                )
+                .await?
             {
                 return Ok(
                     serde_json::json!({"status": "ok", "skipped": "installation_unavailable"}),
@@ -1028,12 +1210,15 @@ async fn ingest_review_delivery(
             }
             match queue::enqueue_delivery(
                 pool,
+                queue::NewReviewJob {
+                    organization_id: &organization_id,
+                    repo: full_name,
+                    pr_number,
+                    head_sha: sha,
+                    installation_id: Some(installation),
+                    action: &payload.action,
+                },
                 queue::VerifiedDelivery { id: delivery_id, github_id },
-                full_name,
-                pr_number,
-                sha,
-                Some(installation),
-                &payload.action,
             )
             .await?
             {
@@ -1057,9 +1242,9 @@ async fn ingest_review_delivery(
         Ok(Ok(body)) => Ok(Json(body)),
         Ok(Err(error)) => {
             tracing::warn!(%error, "failed to persist pull request delivery");
-            Err(StatusCode::SERVICE_UNAVAILABLE)
+            Err(StatusCode::SERVICE_UNAVAILABLE.into())
         }
-        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE.into()),
     }
 }
 
@@ -1202,5 +1387,215 @@ mod author_acl_tests {
             serde_json::from_str(r#"{"zen":"Keep it simple.","hook_id":1}"#)
                 .expect("ping payload must parse");
         assert!(payload.action.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod ingress_backpressure_tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::http::header::RETRY_AFTER;
+
+    async fn pool() -> db::DbPool {
+        db::create_pool(&db::test_database_url()).await.unwrap()
+    }
+
+    fn pr_payload(repo: &db::models::Repo, sha: &str) -> WebhookPayload {
+        WebhookPayload {
+            action: "opened".into(),
+            pull_request: Some(serde_json::json!({"number": 7, "head": {"sha": sha}})),
+            repo: Some(serde_json::json!({
+                "id": repo.github_id.unwrap(),
+                "full_name": repo.full_name,
+            })),
+            installation: Some(InstallationInfo {
+                id: repo.installation_id,
+            }),
+            comment: None,
+            issue: None,
+            reaction: None,
+            thread: None,
+            sender: None,
+            repositories: None,
+            repositories_added: None,
+            repositories_removed: None,
+            after: None,
+            commits: None,
+        }
+    }
+
+    async fn seed_repo(pool: &db::DbPool) -> db::models::Repo {
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let github_id = (uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64;
+        assert!(db::installations::claim_for_organization(
+            pool,
+            db::DEFAULT_ORGANIZATION_ID,
+            github_id
+        )
+        .await
+        .unwrap());
+        let repo = db::repos::create_repo(
+            pool,
+            db::DEFAULT_ORGANIZATION_ID,
+            &db::models::RepoCreate {
+                github_id: Some(github_id),
+                full_name: format!("fixture/{unique}"),
+                owner: "fixture".into(),
+                name: unique,
+                default_branch: None,
+                installation_id: github_id,
+                private: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(db::repos::update_repo(
+            pool,
+            db::DEFAULT_ORGANIZATION_ID,
+            repo.id,
+            None,
+            Some(true),
+            None,
+        )
+        .await
+        .unwrap());
+        repo
+    }
+
+    async fn cleanup(pool: &db::DbPool, repo: &db::models::Repo, delivery_id: &str) {
+        sqlx::query("DELETE FROM webhook_deliveries WHERE delivery_id = $1")
+            .bind(delivery_id)
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+        db::repos::delete_repo(pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM github_installations WHERE id = $1")
+            .bind(repo.installation_id)
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn over_limit_rejects_without_enqueueing_or_consuming_receipt() {
+        let _guard = db::TEST_POOL_LOCK.lock().await;
+        let pool = pool().await;
+        let repo = seed_repo(&pool).await;
+        let filler = format!("fixture/filler-{}", uuid::Uuid::new_v4().simple());
+        // `running` with a live lease: runnable, and not reclaimable by workers.
+        sqlx::query(
+            "INSERT INTO review_jobs (repo, pr_number, head_sha, status, queue_name, run_at,
+                                       lease_id, leased_until, organization_id)
+             VALUES ($1, 1, $2, 'running', 'reviews', NOW(), gen_random_uuid(),
+                     NOW() + INTERVAL '1 hour', $3::text::uuid)",
+        )
+        .bind(&filler)
+        .bind(format!("sha-{filler}"))
+        .bind(db::DEFAULT_ORGANIZATION_ID)
+        .execute(pool.as_pg())
+        .await
+        .unwrap();
+
+        let delivery_id = format!("backpressure-{}", uuid::Uuid::new_v4().simple());
+        let sha = format!("over-limit-{}", uuid::Uuid::new_v4().simple());
+        let payload = pr_payload(&repo, &sha);
+        let response = ingest_review_delivery_with_pool(&pool, &payload, &delivery_id, 1)
+            .await
+            .unwrap_err()
+            .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get(RETRY_AFTER).unwrap(),
+            axum::http::HeaderValue::from_static("30")
+        );
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("queue_backpressure"));
+
+        let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_jobs WHERE head_sha = $1")
+            .bind(&sha)
+            .fetch_one(pool.as_pg())
+            .await
+            .unwrap();
+        assert_eq!(jobs, 0, "a shed delivery must not enqueue work");
+        let receipt: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM webhook_deliveries WHERE delivery_id = $1)",
+        )
+        .bind(&delivery_id)
+        .fetch_one(pool.as_pg())
+        .await
+        .unwrap();
+        assert!(!receipt, "a shed delivery must not consume its receipt");
+
+        sqlx::query("DELETE FROM review_jobs WHERE repo = $1")
+            .bind(&filler)
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+        cleanup(&pool, &repo, &delivery_id).await;
+    }
+
+    #[tokio::test]
+    async fn under_limit_enqueues_and_consumes_receipt() {
+        let _guard = db::TEST_POOL_LOCK.lock().await;
+        let pool = pool().await;
+        let repo = seed_repo(&pool).await;
+        let delivery_id = format!("admitted-{}", uuid::Uuid::new_v4().simple());
+        let sha = format!("under-limit-{}", uuid::Uuid::new_v4().simple());
+        let payload = pr_payload(&repo, &sha);
+        let body = ingest_review_delivery_with_pool(&pool, &payload, &delivery_id, 10_000)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(body["status"], "ok");
+        assert!(body["job_id"].is_i64(), "{body}");
+
+        let (jobs, receipt): (i64, bool) = sqlx::query_as(
+            "SELECT
+               (SELECT COUNT(*) FROM review_jobs WHERE head_sha = $1),
+               EXISTS(SELECT FROM webhook_deliveries WHERE delivery_id = $2)",
+        )
+        .bind(&sha)
+        .bind(&delivery_id)
+        .fetch_one(pool.as_pg())
+        .await
+        .unwrap();
+        assert_eq!(jobs, 1);
+        assert!(receipt);
+        cleanup(&pool, &repo, &delivery_id).await;
+    }
+
+    #[tokio::test]
+    async fn depth_check_failure_fails_closed() {
+        let pool = pool().await;
+        pool.close().await;
+        let repo = db::models::Repo {
+            id: 0,
+            github_id: Some(1),
+            full_name: "fixture/closed".into(),
+            owner: "fixture".into(),
+            name: "closed".into(),
+            default_branch: None,
+            installation_id: 1,
+            installation_status: None,
+            private: true,
+            active: true,
+            config_json: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let err = ingest_review_delivery_with_pool(
+            &pool,
+            &pr_payload(&repo, "closed-sha"),
+            "closed-delivery",
+            10_000,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            WebhookError::Status(StatusCode::SERVICE_UNAVAILABLE)
+        ));
     }
 }

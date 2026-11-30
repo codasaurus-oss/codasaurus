@@ -3,6 +3,7 @@
 use crate::bot_runtime::BotRuntimeConfig;
 use crate::config::Config;
 use crate::detectors::{Finding, Findings};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -286,19 +287,14 @@ pub fn compute_finding_progress(
     }
 
     // Prefer blocking / warning order in each bucket.
-    let rank = |s: &str| match s {
-        "blocking" => 0,
-        "warning" => 1,
-        _ => 2,
-    };
     for bucket in [
         &mut progress.resolved,
         &mut progress.still_open,
         &mut progress.newly_found,
     ] {
         bucket.sort_by(|a, b| {
-            rank(&a.severity)
-                .cmp(&rank(&b.severity))
+            Reverse(crate::severity::severity_rank(&a.severity))
+                .cmp(&Reverse(crate::severity::severity_rank(&b.severity)))
                 .then(a.label.cmp(&b.label))
         });
     }
@@ -506,16 +502,14 @@ fn write_findings_table(
     if rows.is_empty() {
         return;
     }
-    let rank = |s: &str| match s {
-        "blocking" => 0,
-        "warning" => 1,
-        _ => 2,
-    };
     rows.sort_by(|a, b| {
         let ar = a.status == Some("resolved");
         let br = b.status == Some("resolved");
         ar.cmp(&br)
-            .then(rank(&a.severity).cmp(&rank(&b.severity)))
+            .then(
+                Reverse(crate::severity::severity_rank(&a.severity))
+                    .cmp(&Reverse(crate::severity::severity_rank(&b.severity))),
+            )
             .then(a.label.cmp(&b.label))
     });
     let shown = rows.len().min(8);
@@ -566,11 +560,7 @@ fn ordered_checklist_findings(findings: &[Finding]) -> Vec<&Finding> {
         .iter()
         .filter(|f| should_surface_in_checklist(f))
         .collect();
-    ordered.sort_by_key(|f| match f.severity {
-        "blocking" => 0,
-        "warning" => 1,
-        _ => 2,
-    });
+    ordered.sort_by_key(|f| Reverse(crate::severity::severity_rank(f.severity)));
     ordered
 }
 
@@ -1218,6 +1208,23 @@ mod tests {
         }
     }
 
+    fn sev_finding(severity: &'static str, file: &str) -> Finding {
+        Finding {
+            detector: "secrets".into(),
+            severity,
+            file: file.into(),
+            line: 1,
+            column: 0,
+            message: format!("{severity} issue"),
+            suggestion: None,
+            evidence: None,
+            codemod: None,
+            confidence: None,
+            judge_rationale: None,
+            reachability: None,
+        }
+    }
+
     #[test]
     fn short_fp_len() {
         assert_eq!(short_fp(&inline_finding("secrets", "x", None)).len(), 12);
@@ -1543,6 +1550,62 @@ mod tests {
         assert!(p.resolved[0].label.contains("Secret"));
         assert_eq!(p.still_open.len(), 1);
         assert!(p.newly_found.is_empty());
+    }
+
+    #[test]
+    fn progress_buckets_sort_blocking_before_warning_before_info() {
+        let current = vec![
+            sev_finding("info", "a.rs"),
+            sev_finding("blocking", "b.rs"),
+            sev_finding("warning", "c.rs"),
+        ];
+        let prior = vec![(
+            "9:deadbeefdeadbeefdeadbeefdeadbeef".to_string(),
+            "old".to_string(),
+            "info".to_string(),
+        )];
+        let p = compute_finding_progress(&current, &prior).expect("progress");
+        let sevs: Vec<&str> = p.newly_found.iter().map(|i| i.severity.as_str()).collect();
+        assert_eq!(sevs, vec!["blocking", "warning", "info"]);
+    }
+
+    #[test]
+    fn findings_table_orders_blocking_before_warning_before_info() {
+        let progress = FindingProgress {
+            resolved: vec![],
+            still_open: vec![],
+            newly_found: vec![
+                ProgressItem {
+                    label: "info one".into(),
+                    severity: "info".into(),
+                },
+                ProgressItem {
+                    label: "blocking one".into(),
+                    severity: "blocking".into(),
+                },
+                ProgressItem {
+                    label: "warning one".into(),
+                    severity: "warning".into(),
+                },
+            ],
+        };
+        let mut body = String::new();
+        write_findings_table(&mut body, &[], Some(&progress));
+        let pos = |s: &str| body.find(s).expect(s);
+        assert!(pos("blocking one") < pos("warning one"));
+        assert!(pos("warning one") < pos("info one"));
+    }
+
+    #[test]
+    fn checklist_orders_blocking_before_warning_before_info() {
+        let findings = vec![
+            sev_finding("info", "i.rs"),
+            sev_finding("blocking", "b.rs"),
+            sev_finding("warning", "w.rs"),
+        ];
+        let ordered = ordered_checklist_findings(&findings);
+        let sevs: Vec<&str> = ordered.iter().map(|f| f.severity).collect();
+        assert_eq!(sevs, vec!["blocking", "warning", "info"]);
     }
 
     #[test]

@@ -61,6 +61,63 @@ fn test_bot_config() -> BotConfig {
     }
 }
 
+fn cli_output(args: &[&str]) -> (std::process::ExitStatus, String) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_codasaurus"))
+        .args(args)
+        .env("DATABASE_URL", common::database_url())
+        .output()
+        .expect("run codasaurus cli");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status, combined)
+}
+
+/// One-shot HTTP endpoint so the health CLI exercises a successful response.
+fn health_fixture() -> (u16, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind health fixture");
+    let port = listener
+        .local_addr()
+        .expect("health fixture address")
+        .port();
+    listener
+        .set_nonblocking(true)
+        .expect("health fixture nonblocking");
+    let handle = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut request = [0u8; 1024];
+                    let _ = stream.read(&mut request);
+                    let body = r#"{"status":"ok","db":true}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream
+                        .write_all(response.as_bytes())
+                        .expect("write health fixture response");
+                    return;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() > deadline {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("health fixture accept failed: {error}"),
+            }
+        }
+    });
+    (port, handle)
+}
+
 async fn app(pool: db::DbPool) -> Router {
     let redis = StateStore::connect(&redis_url())
         .await
@@ -175,6 +232,7 @@ async fn seed_repo(pool: &db::DbPool) -> db::models::Repo {
     let name = unique("repo");
     db::repos::create_repo(
         pool,
+        db::DEFAULT_ORGANIZATION_ID,
         &db::models::RepoCreate {
             github_id: Some((uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64),
             full_name: format!("acme/{name}"),
@@ -443,17 +501,40 @@ async fn public_endpoints_health_docs_branding() {
 async fn public_endpoints_spa_fallback_and_api_404() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = test_pool().await;
-    let app = app(pool).await;
+    let app = app(pool.clone()).await;
 
     let spa = call(&app, req("GET", "/some/unknown/path", None, None)).await;
     assert_eq!(spa.status, StatusCode::NOT_FOUND, "{}", spa.body);
 
-    let api_404 = call(&app, req("GET", "/api/some/unknown/path", None, None)).await;
-    assert_eq!(api_404.status, StatusCode::NOT_FOUND, "{}", api_404.body);
-    assert!(
-        api_404.body.contains("\"error\":\"not_found\""),
+    let unauthenticated = call(&app, req("GET", "/api/some/unknown/path", None, None)).await;
+    assert_eq!(
+        unauthenticated.status,
+        StatusCode::UNAUTHORIZED,
         "{}",
-        api_404.body
+        unauthenticated.body
+    );
+    assert!(
+        unauthenticated.body.contains("Authentication required"),
+        "{}",
+        unauthenticated.body
+    );
+
+    let (_email, token, _id) = seed_user(&pool, "viewer").await;
+    let authenticated = call(
+        &app,
+        req("GET", "/api/some/unknown/path", Some(&token), None),
+    )
+    .await;
+    assert_eq!(
+        authenticated.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        authenticated.body
+    );
+    assert!(
+        authenticated.body.contains("\"error\":\"not_found\""),
+        "{}",
+        authenticated.body
     );
 }
 
@@ -487,6 +568,11 @@ async fn public_endpoints_metrics_token_gate() {
 async fn public_endpoints_setup_status_and_github_manifest() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = test_pool().await;
+    // Other serialized tests seed owners; this case needs the pre-owner wizard path.
+    sqlx::query("DELETE FROM users WHERE role IN ('owner', 'admin')")
+        .execute(pool.as_pg())
+        .await
+        .unwrap();
     let app = app(pool.clone()).await;
 
     let status = call(&app, req("GET", "/api/setup/status", None, None)).await;
@@ -640,6 +726,31 @@ async fn public_endpoints_setup_status_and_github_manifest() {
         with_code.body
     );
     assert!(with_code.body.contains(nonce));
+
+    // Once an owner exists, manifest generation is bootstrap-operator only.
+    let viewer_token = seed_user(&pool, "viewer").await.1;
+    let operator_token = seed_operator(&pool).await;
+    for uri in [
+        "/api/setup/github/manifest-page",
+        "/api/setup/github/manifest-url",
+    ] {
+        let anon = call(&app, req("GET", uri, None, None)).await;
+        assert_eq!(
+            anon.status,
+            StatusCode::UNAUTHORIZED,
+            "{uri}: {}",
+            anon.body
+        );
+        let viewer = call(&app, req("GET", uri, Some(&viewer_token), None)).await;
+        assert_eq!(
+            viewer.status,
+            StatusCode::FORBIDDEN,
+            "{uri}: {}",
+            viewer.body
+        );
+        let operator = call(&app, req("GET", uri, Some(&operator_token), None)).await;
+        assert_eq!(operator.status, StatusCode::OK, "{uri}: {}", operator.body);
+    }
 }
 
 #[tokio::test]
@@ -1118,10 +1229,17 @@ async fn auth_endpoints_invite_info_and_invalid_token() {
     let pool = test_pool().await;
     let (owner_email, _token, _id) = seed_user(&pool, "owner").await;
     let guest = unique_email("guest");
-    let (_invite, raw) =
-        db::invites::create_invite(&pool, Some(&guest), "viewer", &owner_email, 7, "[]")
-            .await
-            .unwrap();
+    let (_invite, raw) = db::invites::create_invite(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        Some(&guest),
+        "viewer",
+        &owner_email,
+        7,
+        "[]",
+    )
+    .await
+    .unwrap();
     let app = app(pool.clone()).await;
 
     let info = call(
@@ -1313,7 +1431,10 @@ async fn repo_endpoints_list_detail_update_sync_and_delete() {
     .await;
     assert_eq!(update.status, StatusCode::OK, "{}", update.body);
     assert!(update.body.contains("\"status\":\"ok\""), "{}", update.body);
-    let updated = db::repos::get_repo(&pool, repo.id).await.unwrap().unwrap();
+    let updated = db::repos::get_organization_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         updated.config_json.as_deref(),
         Some("{\"review_strictness\":\"strict\"}")
@@ -1349,7 +1470,10 @@ async fn repo_endpoints_list_detail_update_sync_and_delete() {
     )
     .await;
     assert_eq!(pause.status, StatusCode::OK, "{}", pause.body);
-    let paused = db::repos::get_repo(&pool, repo.id).await.unwrap().unwrap();
+    let paused = db::repos::get_organization_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!paused.active);
     assert_eq!(paused.config_json, updated.config_json);
     assert_eq!(paused.default_branch, updated.default_branch);
@@ -1390,10 +1514,12 @@ async fn repo_endpoints_list_detail_update_sync_and_delete() {
     )
     .await;
     assert_eq!(delete.status, StatusCode::OK, "{}", delete.body);
-    assert!(db::repos::get_repo(&pool, doomed.id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db::repos::get_organization_repo(&pool, db::DEFAULT_ORGANIZATION_ID, doomed.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let gone = call(
         &app,
         req(
@@ -1520,9 +1646,10 @@ async fn review_endpoints_list_detail_findings_sarif_and_dismiss() {
     let review = seed_review(&pool, repo.id).await;
     let old_rationale = "fixture0123456789abcdefghijklmnopqrstuvwxyz";
     sqlx::query(
-        "INSERT INTO findings (review_id, file_path, severity, detector, message, judge_rationale)
-         VALUES ($1, 'legacy.rs', 'warning', 'secrets', 'Check this finding', $2)",
+        "INSERT INTO findings (organization_id, review_id, file_path, severity, detector, message, judge_rationale)
+         VALUES ($1::text::uuid, $2, 'legacy.rs', 'warning', 'secrets', 'Check this finding', $3)",
     )
+    .bind(db::DEFAULT_ORGANIZATION_ID)
     .bind(review.id)
     .bind(format!("Matched token {old_rationale}"))
     .execute(pool.as_pg())
@@ -2848,6 +2975,13 @@ async fn webhook_acknowledges_review_only_after_atomic_enqueue() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = test_pool().await;
     let repo = seed_repo(&pool).await;
+    assert!(db::installations::claim_for_organization(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        repo.installation_id
+    )
+    .await
+    .unwrap());
     db::repos::update_repo(
         &pool,
         db::DEFAULT_ORGANIZATION_ID,
@@ -2936,16 +3070,18 @@ async fn signed_pull_request_discovers_only_repositories_from_owned_installation
     .execute(pool.as_pg())
     .await
     .unwrap();
-    assert!(db::installations::claim_default(&pool, owned)
-        .await
-        .unwrap());
+    assert!(
+        db::installations::claim_for_organization(&pool, db::DEFAULT_ORGANIZATION_ID, owned)
+            .await
+            .unwrap()
+    );
     let app = app(pool.clone()).await;
     let name = format!("acme/{}", unique("discovered"));
     let github_id = (uuid::Uuid::new_v4().as_u128() & i64::MAX as u128) as i64;
-    let request = |installation| {
+    let request = |installation, repo_name: &str, repo_github_id: i64| {
         let body = serde_json::json!({
             "action": "opened",
-            "repository": {"id": github_id, "full_name": name, "private": true},
+            "repository": {"id": repo_github_id, "full_name": repo_name, "private": true},
             "installation": {"id": installation},
             "pull_request": {"number": 1, "head": {"sha": "first"}},
         })
@@ -2953,29 +3089,55 @@ async fn signed_pull_request_discovers_only_repositories_from_owned_installation
         webhook_request(&body, "pull_request", &sign(&body))
     };
 
-    let declined = call(&app, request(foreign)).await;
+    let declined = call(&app, request(foreign, &name, github_id)).await;
     assert_eq!(declined.status, StatusCode::OK, "{}", declined.body);
     assert!(
-        declined.body.contains("connection_unavailable"),
+        declined.body.contains("repository_paused"),
         "{}",
         declined.body
     );
-    assert!(db::repos::get_repo_by_full_name(&pool, &name)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(db::repos::get_organization_repo_by_full_name(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &name
+    )
+    .await
+    .unwrap()
+    .is_none());
+    // The foreign installation is owned by its own organization, so discovery
+    // happens there, not in the instance workspace.
+    let foreign_org: String =
+        sqlx::query_scalar("SELECT organization_id::text FROM github_installations WHERE id = $1")
+            .bind(foreign)
+            .fetch_one(pool.as_pg())
+            .await
+            .unwrap();
+    assert!(
+        db::repos::get_organization_repo_by_full_name(&pool, &foreign_org, &name)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
-    let discovered = call(&app, request(owned)).await;
+    // Repo full names are globally unique, so use a distinct name for the
+    // instance workspace's discovery of its own installation.
+    let owned_name = format!("acme/{}", unique("discovered-owned"));
+    let owned_github_id = (uuid::Uuid::new_v4().as_u128() & i64::MAX as u128) as i64;
+    let discovered = call(&app, request(owned, &owned_name, owned_github_id)).await;
     assert_eq!(discovered.status, StatusCode::OK, "{}", discovered.body);
     assert!(
         discovered.body.contains("repository_paused"),
         "{}",
         discovered.body
     );
-    let repo = db::repos::get_repo_by_full_name(&pool, &name)
-        .await
-        .unwrap()
-        .unwrap();
+    let repo = db::repos::get_organization_repo_by_full_name(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &owned_name,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(!repo.active);
     assert!(repo.private);
     assert_eq!(repo.installation_id, owned);
@@ -2997,28 +3159,153 @@ fn cli_smoke_version_and_health() {
     let stdout = String::from_utf8_lossy(&version.stdout);
     assert!(stdout.contains("codasaurus v"), "version stdout: {stdout}");
 
-    let database_url = common::database_url();
-    let health = std::process::Command::new(binary)
-        .args(["health", "--host", "127.0.0.1", "--port", "1"])
-        .env("DATABASE_URL", database_url)
-        .output()
-        .expect("run codasaurus health");
-    let output = format!(
-        "{}{}",
-        String::from_utf8_lossy(&health.stdout),
-        String::from_utf8_lossy(&health.stderr)
-    );
+    let (port, fixture) = health_fixture();
+    let port = port.to_string();
+    let (status, output) = cli_output(&["health", "--host", "127.0.0.1", "--port", &port]);
+    fixture.join().expect("health fixture thread");
+    assert!(status.success(), "health exited with {status}: {output}");
     assert!(
-        health.status.success()
-            || output.contains("Health check error")
-            || output.contains("Health check failed"),
+        output.contains("Health check passed"),
         "health output: {output}"
     );
     assert!(!output.contains("panicked"), "health panicked: {output}");
 }
 
 #[tokio::test]
+async fn cli_queue_replay_schedule_and_reset_password() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = test_pool().await;
+    let repo = seed_repo(&pool).await;
+
+    let dead_sha = uuid::Uuid::new_v4().simple().to_string();
+    let dead_id: i64 = sqlx::query_scalar(
+        "INSERT INTO review_jobs (repo, pr_number, head_sha, action, status, attempts, priority, run_at, organization_id, repository_id)
+         VALUES ($1, $2, $3, 'opened', 'dead', 5, 100, NOW(), $4::text::uuid, $5)
+         RETURNING id",
+    )
+    .bind(&repo.full_name)
+    .bind(1_i64)
+    .bind(&dead_sha)
+    .bind(db::DEFAULT_ORGANIZATION_ID)
+    .bind(repo.id)
+    .fetch_one(pool.as_pg())
+    .await
+    .expect("seed dead review job");
+
+    let dead_id_arg = dead_id.to_string();
+    let (status, output) = cli_output(&[
+        "queue",
+        "replay",
+        "--organization",
+        db::DEFAULT_ORGANIZATION_ID,
+        "--id",
+        &dead_id_arg,
+    ]);
+    assert!(
+        status.success(),
+        "queue replay exited with {status}: {output}"
+    );
+    assert!(
+        output.contains(&format!("Requeued dead job {dead_id}")),
+        "queue replay output: {output}"
+    );
+    let replayed: (String, i32) =
+        sqlx::query_as("SELECT status, attempts FROM review_jobs WHERE id = $1")
+            .bind(dead_id)
+            .fetch_one(pool.as_pg())
+            .await
+            .expect("read replayed job");
+    assert_eq!(replayed, ("pending".to_string(), 0));
+    sqlx::query("DELETE FROM review_jobs WHERE id = $1")
+        .bind(dead_id)
+        .execute(pool.as_pg())
+        .await
+        .expect("teardown replayed job");
+
+    let schedule_sha = uuid::Uuid::new_v4().simple().to_string();
+    let (status, output) = cli_output(&[
+        "queue",
+        "schedule",
+        "--organization",
+        db::DEFAULT_ORGANIZATION_ID,
+        "--repo",
+        &repo.full_name,
+        "--pr",
+        "2",
+        "--sha",
+        &schedule_sha,
+        "--at",
+        "2099-01-01T00:00:00Z",
+        "--priority",
+        "7",
+    ]);
+    assert!(
+        status.success(),
+        "queue schedule exited with {status}: {output}"
+    );
+    assert!(
+        output.contains("Scheduled review job "),
+        "queue schedule output: {output}"
+    );
+    let scheduled: (String, i16, i64) = sqlx::query_as(
+        "SELECT status, priority, repository_id FROM review_jobs
+         WHERE organization_id = $1::text::uuid AND repo = $2 AND pr_number = 2 AND head_sha = $3",
+    )
+    .bind(db::DEFAULT_ORGANIZATION_ID)
+    .bind(&repo.full_name)
+    .bind(&schedule_sha)
+    .fetch_one(pool.as_pg())
+    .await
+    .expect("read scheduled job");
+    assert_eq!(scheduled, ("pending".to_string(), 7, repo.id));
+    sqlx::query(
+        "DELETE FROM review_jobs
+         WHERE organization_id = $1::text::uuid AND repo = $2 AND pr_number = 2 AND head_sha = $3",
+    )
+    .bind(db::DEFAULT_ORGANIZATION_ID)
+    .bind(&repo.full_name)
+    .bind(&schedule_sha)
+    .execute(pool.as_pg())
+    .await
+    .expect("teardown scheduled job");
+
+    let email = unique_email("cli-reset");
+    db::users::create_user(&pool, &email, PASSWORD, "owner")
+        .await
+        .expect("seed local user");
+    let new_password = "cli-reset-password-123";
+    let (status, output) = cli_output(&[
+        "reset-password",
+        "--email",
+        &email,
+        "--password",
+        new_password,
+    ]);
+    assert!(
+        status.success(),
+        "reset-password exited with {status}: {output}"
+    );
+    assert!(
+        output.contains(&format!("Password reset for {email}")),
+        "reset-password output: {output}"
+    );
+    assert!(db::users::verify_password(&pool, &email, new_password)
+        .await
+        .expect("verify reset password")
+        .is_some());
+    sqlx::query("DELETE FROM users WHERE email = $1")
+        .bind(&email)
+        .execute(pool.as_pg())
+        .await
+        .expect("teardown local user");
+    db::repos::delete_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
+        .await
+        .expect("teardown repo");
+}
+
+#[tokio::test]
 async fn manual_default_branch_survives_sync() {
+    let _guard = TEST_SERIAL.lock().await;
     let pool = test_pool().await;
     let repo = seed_repo(&pool).await;
     db::repos::update_repo(
@@ -3033,6 +3320,7 @@ async fn manual_default_branch_survives_sync() {
     .unwrap();
     let synced = db::repos::create_repo(
         &pool,
+        db::DEFAULT_ORGANIZATION_ID,
         &db::models::RepoCreate {
             github_id: repo.github_id,
             full_name: repo.full_name.clone(),
@@ -3046,7 +3334,10 @@ async fn manual_default_branch_survives_sync() {
     .await
     .unwrap();
     assert_eq!(synced.default_branch.as_deref(), Some("develop"));
-    let stored = db::repos::get_repo(&pool, repo.id).await.unwrap().unwrap();
+    let stored = db::repos::get_organization_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(stored.default_branch.as_deref(), Some("develop"));
     db::repos::delete_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
         .await
@@ -3106,6 +3397,7 @@ async fn full_user_journey_bootstrap_auth_config_sync_review_teardown() {
 
     let repo = db::repos::create_repo(
         &pool,
+        db::DEFAULT_ORGANIZATION_ID,
         &db::models::RepoCreate {
             github_id: Some((uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64),
             full_name: format!("e2e/{repo_name}"),
@@ -3122,13 +3414,55 @@ async fn full_user_journey_bootstrap_auth_config_sync_review_teardown() {
     assert_eq!(repos.status, StatusCode::OK, "{}", repos.body);
     assert!(repos.body.contains(&repo.full_name), "{}", repos.body);
 
-    let job_id = queue::enqueue(&pool, &repo.full_name, 1, "e2e-sha", Some(7), "opened")
-        .await
-        .expect("enqueue review");
-    let claimed = queue::claim_next(&pool, 600)
-        .await
-        .expect("claim review")
-        .expect("queued review");
+    // A reused test database can still hold claimable jobs, so seed one from an
+    // older run to pin the claim below to this test's job.
+    let decoy_repo = unique("e2e-decoy-repo");
+    let decoy_id = queue::enqueue(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &decoy_repo,
+        1,
+        "e2e-decoy-sha",
+        Some(7),
+        "opened",
+    )
+    .await
+    .expect("enqueue decoy review");
+
+    let job_id = queue::enqueue(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &repo.full_name,
+        1,
+        "e2e-sha",
+        Some(7),
+        "opened",
+    )
+    .await
+    .expect("enqueue review");
+    // claim_next orders globally (priority, run_at, id), so defer any earlier job
+    // instead of assuming the queue was empty before this test.
+    let claimed = 'claim: {
+        for _ in 0..64 {
+            // Ok(None) can mean a stale exhausted job was just dead-lettered, not that
+            // this test's job is gone, so keep claiming.
+            let Some(job) = queue::claim_next(&pool, 600).await.expect("claim review") else {
+                continue;
+            };
+            if job.id == job_id {
+                break 'claim job;
+            }
+            assert!(
+                queue::defer_for_sha_claim(&pool, job.id, &job.lease_id)
+                    .await
+                    .expect("defer non-matching review job"),
+                "non-matching review job {} lost its lease while deferring",
+                job.id
+            );
+        }
+        panic!("gave up claiming review job {job_id} after 64 claims");
+    };
+    // Only this test's job is expected here; the claim above is not repo-scoped.
     assert_eq!(claimed.id, job_id);
     assert!(queue::mark_done(&pool, job_id, &claimed.lease_id)
         .await
@@ -3140,8 +3474,8 @@ async fn full_user_journey_bootstrap_auth_config_sync_review_teardown() {
         .expect("persist review status");
     assert_eq!(status, "done");
 
-    sqlx::query("DELETE FROM review_jobs WHERE id = $1")
-        .bind(job_id)
+    sqlx::query("DELETE FROM review_jobs WHERE id = ANY($1)")
+        .bind(vec![job_id, decoy_id])
         .execute(pool.as_pg())
         .await
         .expect("teardown review");
@@ -3163,4 +3497,53 @@ async fn full_user_journey_bootstrap_auth_config_sync_review_teardown() {
     db::config::delete_config(&pool, "llm_model")
         .await
         .expect("teardown configuration");
+}
+
+#[tokio::test]
+async fn mcp_oauth_callback_rejects_another_users_pending_state() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = test_pool().await;
+    let app = app(pool.clone()).await;
+
+    let (_owner_email, _owner_token, owner_id) = seed_user(&pool, "owner").await;
+    let (_other_email, other_token, _) = seed_user(&pool, "owner").await;
+    let state_value = unique("oauth-state");
+    let server_id = unique("mcp-server");
+    db::mcp_oauth::save_state(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &state_value,
+        owner_id,
+        &server_id,
+        "verifier",
+    )
+    .await
+    .unwrap();
+
+    let uri = format!("/api/mcp/oauth/callback?code=c&state={state_value}");
+    let resp = call(&app, req("GET", &uri, Some(&other_token), None)).await;
+    assert_eq!(resp.status, StatusCode::FORBIDDEN, "{}", resp.body);
+    assert!(
+        resp.body
+            .contains("OAuth state belongs to a different user"),
+        "{}",
+        resp.body
+    );
+    assert!(
+        db::mcp_oauth::get_token(&pool, &server_id, owner_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "no token may be written for the initiator"
+    );
+    assert!(
+        db::mcp_oauth::peek_state(&pool, &state_value)
+            .await
+            .unwrap()
+            .is_some(),
+        "a wrong user must not burn another user's pending flow"
+    );
+    db::mcp_oauth::consume_state(&pool, &state_value)
+        .await
+        .unwrap();
 }

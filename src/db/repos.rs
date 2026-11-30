@@ -1,7 +1,5 @@
 use crate::db::models::*;
-use crate::db::{
-    db_execute, db_fetch_all, db_fetch_one, db_fetch_optional, DbPool, DEFAULT_ORGANIZATION_ID,
-};
+use crate::db::{db_execute, db_fetch_all, db_fetch_one, db_fetch_optional, DbPool};
 
 pub async fn list_repos(pool: &DbPool, organization_id: &str) -> Result<Vec<Repo>, sqlx::Error> {
     db_fetch_all!(
@@ -15,7 +13,7 @@ pub async fn list_repos(pool: &DbPool, organization_id: &str) -> Result<Vec<Repo
     )
 }
 
-pub(crate) async fn get_organization_repo(
+pub async fn get_organization_repo(
     pool: &DbPool,
     organization_id: &str,
     id: i64,
@@ -32,23 +30,7 @@ pub(crate) async fn get_organization_repo(
     )
 }
 
-pub async fn get_repo(pool: &DbPool, id: i64) -> Result<Option<Repo>, sqlx::Error> {
-    db_fetch_optional!(pool, Repo, "SELECT * FROM repos WHERE id = ?", id)
-}
-
-pub async fn get_repo_by_full_name(
-    pool: &DbPool,
-    full_name: &str,
-) -> Result<Option<Repo>, sqlx::Error> {
-    db_fetch_optional!(
-        pool,
-        Repo,
-        "SELECT * FROM repos WHERE full_name = ?",
-        full_name
-    )
-}
-
-pub(crate) async fn get_organization_repo_by_full_name(
+pub async fn get_organization_repo_by_full_name(
     pool: &DbPool,
     organization_id: &str,
     full_name: &str,
@@ -82,8 +64,23 @@ pub(crate) async fn connected_organization(
     .await
 }
 
-pub async fn create_repo(pool: &DbPool, repo: &RepoCreate) -> Result<Repo, sqlx::Error> {
-    create_repo_with_active(pool, repo, false).await
+/// True when the organization exists; operator CLI inputs must name a real workspace.
+pub async fn organization_exists(
+    pool: &DbPool,
+    organization_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM organizations WHERE id = $1::text::uuid)")
+        .bind(organization_id)
+        .fetch_one(pool.as_pg())
+        .await
+}
+
+pub async fn create_repo(
+    pool: &DbPool,
+    organization_id: &str,
+    repo: &RepoCreate,
+) -> Result<Repo, sqlx::Error> {
+    create_repo_with_active(pool, organization_id, repo, false).await
 }
 
 /// Discover a paused repository from a signed PR delivery. Only an already
@@ -119,14 +116,15 @@ pub(crate) async fn discover_from_pull_request(
 
 async fn create_repo_with_active(
     pool: &DbPool,
+    organization_id: &str,
     repo: &RepoCreate,
     active: bool,
 ) -> Result<Repo, sqlx::Error> {
     db_fetch_one!(
         pool,
         Repo,
-        "INSERT INTO repos (github_id, full_name, owner, name, default_branch, installation_id, private, active)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        "INSERT INTO repos (organization_id, github_id, full_name, owner, name, default_branch, installation_id, private, active)
+         VALUES (?::text::uuid, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(full_name) DO UPDATE SET
            github_id = COALESCE(repos.github_id, excluded.github_id),
            installation_id = excluded.installation_id,
@@ -137,6 +135,7 @@ async fn create_repo_with_active(
          WHERE repos.organization_id = excluded.organization_id
            AND (repos.github_id IS NULL OR repos.github_id = excluded.github_id)
          RETURNING *",
+        organization_id,
         repo.github_id,
         &repo.full_name,
         &repo.owner,
@@ -161,43 +160,53 @@ pub(crate) async fn sync_started_at(
 /// reconciled before conflicting rows are retried individually.
 pub async fn upsert_repos(
     pool: &DbPool,
+    organization_id: &str,
     repos: &[RepoCreate],
     sync_started_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<u64, sqlx::Error> {
-    upsert_repos_batch(pool, repos, Some(sync_started_at)).await
+    upsert_repos_batch(pool, organization_id, repos, Some(sync_started_at)).await
 }
 
 /// Bulk registration for installation webhooks, which activate repos by default.
 pub async fn upsert_repos_from_installation(
     pool: &DbPool,
+    organization_id: &str,
     repos: &[RepoCreate],
 ) -> Result<u64, sqlx::Error> {
-    upsert_repos_batch(pool, repos, None).await
+    upsert_repos_batch(pool, organization_id, repos, None).await
 }
 
 async fn upsert_repos_batch(
     pool: &DbPool,
+    organization_id: &str,
     repos: &[RepoCreate],
     sync_started_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<u64, sqlx::Error> {
     let active = sync_started_at.is_none();
     let mut total = 0u64;
     for chunk in repos.chunks(500) {
-        let mut query = sqlx::QueryBuilder::new(
-            "INSERT INTO repos (github_id, full_name, owner, name, default_branch, installation_id, private, active) ",
-        );
-        query.push_values(chunk, |mut row, repo| {
-            row.push_bind(repo.github_id)
-                .push_bind(&repo.full_name)
-                .push_bind(&repo.owner)
-                .push_bind(&repo.name)
-                .push_bind(&repo.default_branch)
-                .push_bind(repo.installation_id)
-                .push_bind(repo.private)
-                .push_bind(active);
-        });
-        query.push(
-            " ON CONFLICT(full_name) DO UPDATE SET
+        let github_ids: Vec<Option<i64>> = chunk.iter().map(|repo| repo.github_id).collect();
+        let full_names: Vec<&str> = chunk.iter().map(|repo| repo.full_name.as_str()).collect();
+        let owners: Vec<&str> = chunk.iter().map(|repo| repo.owner.as_str()).collect();
+        let names: Vec<&str> = chunk.iter().map(|repo| repo.name.as_str()).collect();
+        let branches: Vec<Option<&str>> = chunk
+            .iter()
+            .map(|repo| repo.default_branch.as_deref())
+            .collect();
+        let installations: Vec<i64> = chunk.iter().map(|repo| repo.installation_id).collect();
+        let private_flags: Vec<bool> = chunk.iter().map(|repo| repo.private).collect();
+        let result = sqlx::query(
+            "INSERT INTO repos (
+                organization_id, github_id, full_name, owner, name,
+                default_branch, installation_id, private, active
+             )
+             SELECT $1::text::uuid, github_id, full_name, owner, name,
+                    default_branch, installation_id, private, $9::bool
+             FROM UNNEST($2::bigint[], $3::text[], $4::text[], $5::text[],
+                         $6::text[], $7::bigint[], $8::bool[])
+                 AS t(github_id, full_name, owner, name, default_branch,
+                      installation_id, private)
+             ON CONFLICT(full_name) DO UPDATE SET
                github_id = COALESCE(repos.github_id, excluded.github_id),
                installation_id = excluded.installation_id,
                private = excluded.private,
@@ -205,8 +214,19 @@ async fn upsert_repos_batch(
                updated_at = CURRENT_TIMESTAMP
              WHERE repos.organization_id = excluded.organization_id
                AND (repos.github_id IS NULL OR repos.github_id = excluded.github_id)",
-        );
-        match query.build().execute(pool.as_pg()).await {
+        )
+        .bind(organization_id)
+        .bind(&github_ids)
+        .bind(&full_names)
+        .bind(&owners)
+        .bind(&names)
+        .bind(&branches)
+        .bind(&installations)
+        .bind(&private_flags)
+        .bind(active)
+        .execute(pool.as_pg())
+        .await;
+        match result {
             Ok(result) => total += result.rows_affected(),
             Err(error) => {
                 tracing::warn!(error = %error, "bulk repo upsert failed; retrying rows");
@@ -218,7 +238,7 @@ async fn upsert_repos_batch(
                 let mut remaining = Vec::new();
                 for repo in chunk {
                     if let Some(started_at) = reconcile_since {
-                        if reconcile_repo_location(pool, repo, started_at).await? {
+                        if reconcile_repo_location(pool, organization_id, repo, started_at).await? {
                             total += 1;
                             continue;
                         }
@@ -226,7 +246,10 @@ async fn upsert_repos_batch(
                     remaining.push(repo);
                 }
                 for repo in remaining {
-                    if create_repo_with_active(pool, repo, active).await.is_ok() {
+                    if create_repo_with_active(pool, organization_id, repo, active)
+                        .await
+                        .is_ok()
+                    {
                         total += 1;
                     }
                 }
@@ -241,6 +264,7 @@ async fn upsert_repos_batch(
 /// installations to be owned by the same workspace.
 async fn reconcile_repo_location(
     pool: &DbPool,
+    organization_id: &str,
     repo: &RepoCreate,
     sync_started_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool, sqlx::Error> {
@@ -274,7 +298,7 @@ async fn reconcile_repo_location(
     .bind(repo.private)
     .bind(github_id)
     .bind(repo.installation_id)
-    .bind(DEFAULT_ORGANIZATION_ID)
+    .bind(organization_id)
     .bind(sync_started_at)
     .execute(pool.as_pg())
     .await;

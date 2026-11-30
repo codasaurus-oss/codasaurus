@@ -7,6 +7,33 @@ use sqlx::{Connection, PgConnection, PgTransaction};
 
 const BOOTSTRAP_ID: &str = "00000000-0000-4000-8000-000000000001";
 
+/// Tenant-owned tables that carried the bootstrap ownership contract.
+const TENANT_TABLES: [&str; 23] = [
+    "agent_events",
+    "audit_log",
+    "dismissals",
+    "dismissed_findings",
+    "finding_baseline",
+    "findings",
+    "index_status",
+    "invites",
+    "learned_rules",
+    "mcp_oauth_states",
+    "mcp_oauth_tokens",
+    "pr_diff_lines",
+    "pre_merge_check_runs",
+    "quality_gates",
+    "repo_edges",
+    "repo_symbols",
+    "repos",
+    "review_comments",
+    "review_jobs",
+    "reviewed_commits",
+    "reviews",
+    "webhook_deliveries",
+    "repo_symbol_embeddings",
+];
+
 #[tokio::test]
 async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyhow::Result<()> {
     let mut connection = PgConnection::connect(&common::database_url()).await?;
@@ -92,13 +119,6 @@ async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyho
 
     rejects(
         &mut tx,
-        "INSERT INTO review_jobs (repo, pr_number, head_sha, organization_id)
-         SELECT 'example/repo', 2, 'second', id FROM organizations WHERE slug = 'second'",
-        "23514",
-    )
-    .await?;
-    rejects(
-        &mut tx,
         "INSERT INTO team_memberships (organization_id, team_id, user_id)
          SELECT teams.organization_id, teams.id, users.id
          FROM teams JOIN organizations ON organizations.id = teams.organization_id CROSS JOIN users
@@ -159,10 +179,82 @@ async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyho
         .await?;
     for migration in FILE_MIGRATOR
         .iter()
-        .filter(|migration| (35..=53).contains(&migration.version))
+        .filter(|migration| (35..=58).contains(&migration.version))
     {
         sqlx::raw_sql(&migration.sql).execute(&mut *tx).await?;
     }
+
+    // 0058 lifts the bootstrap contract: a second-org row now inserts, and the
+    // composite repository key still rejects a cross-org repository.
+    let second_id: String =
+        sqlx::query_scalar("SELECT id::text FROM organizations WHERE slug = 'second'")
+            .fetch_one(&mut *tx)
+            .await?;
+    let second_job_owner: String = sqlx::query_scalar(
+        "INSERT INTO review_jobs (repo, pr_number, head_sha, organization_id)
+         SELECT 'example/repo', 2, 'second-org', id FROM organizations WHERE slug = 'second'
+         RETURNING organization_id::text",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(second_job_owner, second_id);
+    rejects(
+        &mut tx,
+        "INSERT INTO review_jobs (repo, pr_number, head_sha, organization_id, repository_id)
+         SELECT 'example/repo', 3, 'cross-tenant', o.id, r.id
+         FROM organizations o CROSS JOIN repos r
+         WHERE o.slug = 'second' AND r.full_name = 'example/repo'",
+        "23503",
+    )
+    .await?;
+
+    let tenant_tables: Vec<String> = TENANT_TABLES
+        .iter()
+        .map(|table| (*table).to_string())
+        .collect();
+    let present: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables
+         WHERE table_schema = current_schema() AND table_name = ANY($1)",
+    )
+    .bind(tenant_tables.clone())
+    .fetch_all(&mut *tx)
+    .await?;
+    for table in TENANT_TABLES {
+        // Installations without pgvector never create the embeddings table.
+        if table == "repo_symbol_embeddings" {
+            continue;
+        }
+        assert!(
+            present.iter().any(|name| name == table),
+            "{table} missing from the migrated schema"
+        );
+    }
+    let legacy_checks: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.table_constraints
+         WHERE table_schema = current_schema()
+           AND constraint_name = 'legacy_bootstrap_organization'
+           AND table_name = ANY($1)",
+    )
+    .bind(tenant_tables.clone())
+    .fetch_all(&mut *tx)
+    .await?;
+    assert!(
+        legacy_checks.is_empty(),
+        "legacy bootstrap CHECK survives on {legacy_checks:?}"
+    );
+    let defaulted: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.columns
+         WHERE table_schema = current_schema()
+           AND column_name = 'organization_id' AND column_default IS NOT NULL
+           AND table_name = ANY($1)",
+    )
+    .bind(tenant_tables)
+    .fetch_all(&mut *tx)
+    .await?;
+    assert!(
+        defaulted.is_empty(),
+        "bootstrap column DEFAULT survives on {defaulted:?}"
+    );
     let history: (Option<String>, String) = sqlx::query_as(
         "SELECT r.policy_revision, f.message FROM reviews r JOIN findings f ON f.review_id = r.id",
     )
@@ -222,13 +314,7 @@ async fn organization_expansion_preserves_v32_data_and_legacy_writers() -> anyho
             .await?;
     assert_eq!(legacy_count, 0);
 
-    // Exercise the constraints that will remain after the legacy checks are lifted.
-    sqlx::raw_sql(
-        "ALTER TABLE reviews DROP CONSTRAINT legacy_bootstrap_organization;
-         ALTER TABLE findings DROP CONSTRAINT legacy_bootstrap_organization;",
-    )
-    .execute(&mut *tx)
-    .await?;
+    // 0058 dropped the legacy checks; the organization edges still reject it.
     rejects(
         &mut tx,
         "INSERT INTO reviews (organization_id, repo_id, pr_number)

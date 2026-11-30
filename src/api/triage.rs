@@ -185,7 +185,7 @@ async fn github_review(
         .as_ref()
         .ok_or_else(|| ApiError::internal("GitHub client unavailable"))?;
     let mut url =
-        reqwest::Url::parse("https://api.github.com/").map_err(ApiError::internal_error)?;
+        reqwest::Url::parse(&crate::github_api::url("/")).map_err(ApiError::internal_error)?;
     url.path_segments_mut()
         .map_err(|()| ApiError::internal("Invalid GitHub API URL"))?
         .extend([

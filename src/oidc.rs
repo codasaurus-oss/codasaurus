@@ -44,28 +44,38 @@ impl fmt::Debug for OidcConfig {
 }
 
 impl OidcConfig {
-    /// Load from env. Returns None if issuer/client_id missing (OIDC disabled).
-    pub fn from_env() -> Option<Self> {
-        let issuer = std::env::var("OIDC_ISSUER")
-            .or_else(|_| std::env::var("ZITADEL_ISSUER"))
-            .ok()?
+    /// Resolve runtime OIDC settings through the same DB-first authority as the
+    /// dashboard. Returns None if issuer/client_id are missing (OIDC disabled).
+    pub async fn from_config(pool: &crate::db::DbPool) -> Option<Self> {
+        use crate::db::config::config_or_env;
+        let issuer = config_or_env(pool, "oidc_issuer", "OIDC_ISSUER")
+            .await
+            .or_else(|| std::env::var("ZITADEL_ISSUER").ok())?
             .trim_end_matches('/')
             .to_string();
-        let client_id = std::env::var("OIDC_CLIENT_ID")
-            .or_else(|_| std::env::var("ZITADEL_CLIENT_ID"))
-            .ok()?;
+        let client_id = config_or_env(pool, "oidc_client_id", "OIDC_CLIENT_ID")
+            .await
+            .or_else(|| std::env::var("ZITADEL_CLIENT_ID").ok())?;
         if issuer.is_empty() || client_id.is_empty() {
             return None;
         }
-        let client_secret = std::env::var("OIDC_CLIENT_SECRET")
-            .or_else(|_| std::env::var("ZITADEL_CLIENT_SECRET"))
+        let client_secret = config_or_env(pool, "oidc_client_secret", "OIDC_CLIENT_SECRET")
+            .await
+            .or_else(|| std::env::var("ZITADEL_CLIENT_SECRET").ok())
             .unwrap_or_default();
-        let redirect_uri = std::env::var("OIDC_REDIRECT_URI").unwrap_or_else(|_| {
-            let base =
-                std::env::var("PUBLIC_URL").unwrap_or_else(|_| "http://localhost:3000".into());
-            format!("{}/api/auth/oidc/callback", base.trim_end_matches('/'))
-        });
-        let scopes = std::env::var("OIDC_SCOPES").unwrap_or_else(|_| "openid email profile".into());
+        let redirect_uri = match config_or_env(pool, "oidc_redirect_uri", "OIDC_REDIRECT_URI").await
+        {
+            Some(uri) => uri,
+            None => {
+                let base = config_or_env(pool, "public_url", "PUBLIC_URL")
+                    .await
+                    .unwrap_or_else(|| "http://localhost:3000".into());
+                format!("{}/api/auth/oidc/callback", base.trim_end_matches('/'))
+            }
+        };
+        let scopes = config_or_env(pool, "oidc_scopes", "OIDC_SCOPES")
+            .await
+            .unwrap_or_else(|| "openid email profile".into());
         Some(Self {
             issuer,
             client_id,
@@ -75,8 +85,8 @@ impl OidcConfig {
         })
     }
 
-    pub fn enabled() -> bool {
-        Self::from_env().is_some()
+    pub async fn enabled(pool: &crate::db::DbPool) -> bool {
+        Self::from_config(pool).await.is_some()
     }
 
     fn require_client_secret(&self) -> Result<()> {
@@ -580,6 +590,83 @@ mod tests {
                 .is_err()
         );
         server.abort();
+        Ok(())
+    }
+
+    static OIDC_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn oidc_test_pool() -> anyhow::Result<crate::db::DbPool> {
+        Ok(crate::db::create_pool(&crate::db::test_database_url()).await?)
+    }
+
+    #[tokio::test]
+    async fn runtime_issuer_uses_db_value_when_env_differs() -> anyhow::Result<()> {
+        let _env = OIDC_ENV_LOCK.lock().await;
+        let _db = crate::db::TEST_POOL_LOCK.lock().await;
+        let pool = oidc_test_pool().await?;
+        let previous = [
+            ("OIDC_ISSUER", std::env::var("OIDC_ISSUER").ok()),
+            ("OIDC_CLIENT_ID", std::env::var("OIDC_CLIENT_ID").ok()),
+        ];
+        let env_issuer = "https://env.example.test";
+        let db_issuer = "https://db.example.test";
+        std::env::set_var("OIDC_ISSUER", env_issuer);
+        std::env::set_var("OIDC_CLIENT_ID", "fixture-client");
+        crate::db::config::set_config(&pool, "oidc_issuer", db_issuer).await?;
+
+        let resolved = OidcConfig::from_config(&pool)
+            .await
+            .expect("OIDC configured");
+        assert_eq!(
+            resolved.issuer, db_issuer,
+            "DB setting must be the runtime authority"
+        );
+        let dashboard = crate::db::config::config_or_env(&pool, "oidc_issuer", "OIDC_ISSUER")
+            .await
+            .expect("dashboard resolver");
+        assert_eq!(
+            resolved.issuer, dashboard,
+            "one authority for both consumers"
+        );
+
+        crate::db::config::delete_config(&pool, "oidc_issuer").await?;
+        for (key, value) in previous {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn runtime_issuer_falls_back_to_env_without_a_db_row() -> anyhow::Result<()> {
+        let _env = OIDC_ENV_LOCK.lock().await;
+        let _db = crate::db::TEST_POOL_LOCK.lock().await;
+        let pool = oidc_test_pool().await?;
+        let previous_issuer = std::env::var("OIDC_ISSUER").ok();
+        let previous_client = std::env::var("OIDC_CLIENT_ID").ok();
+        crate::db::config::delete_config(&pool, "oidc_issuer").await?;
+        let env_issuer = "https://env-only.example.test";
+        std::env::set_var("OIDC_ISSUER", env_issuer);
+        std::env::set_var("OIDC_CLIENT_ID", "fixture-client");
+
+        let resolved = OidcConfig::from_config(&pool)
+            .await
+            .expect("OIDC configured");
+        assert_eq!(
+            resolved.issuer, env_issuer,
+            "env is the fallback without a DB row"
+        );
+
+        match previous_issuer {
+            Some(value) => std::env::set_var("OIDC_ISSUER", value),
+            None => std::env::remove_var("OIDC_ISSUER"),
+        }
+        match previous_client {
+            Some(value) => std::env::set_var("OIDC_CLIENT_ID", value),
+            None => std::env::remove_var("OIDC_CLIENT_ID"),
+        }
         Ok(())
     }
 }

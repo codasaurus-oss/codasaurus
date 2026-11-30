@@ -1,0 +1,14 @@
+# ApiError::Internal(msg) puts msg straight into the JSON error body
+# (src/api/errors.rs:30). Only internal_error()/upstream() log privately.
+id: api-error-internal-leak
+language: Rust
+severity: error
+message: ApiError::internal/Internal echoes $MSG to the client; use ApiError::internal_error() or ApiError::upstream()
+rule:
+  any:
+    - pattern: ApiError::internal($MSG)
+    - pattern: ApiError::Internal($MSG)
+constraints:
+  MSG:
+    not:
+      kind: string_literal

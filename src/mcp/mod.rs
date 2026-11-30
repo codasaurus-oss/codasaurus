@@ -16,8 +16,8 @@ use tokio::task::JoinSet;
 
 const MAX_CONCURRENT_MCP_FETCHES: usize = 4;
 
-/// Default-deny write-looking tools because PR content can steer the model.
-/// This is a heuristic safety net, not a replacement for operator allowlisting.
+/// Default-deny write-looking tool names because PR content can steer the model.
+/// This name heuristic is the only tool-name gate; the real controls are which servers are enabled, per-repo `checks.mcp_tools`, and offline mode.
 fn is_write_tool(name: &str) -> bool {
     const WRITE_PREFIXES: &[&str] = &[
         "create",

@@ -26,6 +26,7 @@ pub struct OAuthToken {
 
 pub async fn save_state(
     pool: &DbPool,
+    organization_id: &str,
     state: &str,
     owner_id: i64,
     server_id: &str,
@@ -33,17 +34,30 @@ pub async fn save_state(
 ) -> Result<(), sqlx::Error> {
     db_execute!(
         pool,
-        "INSERT INTO mcp_oauth_states (state, owner_id, server_id, code_verifier)
-         VALUES (?, ?, ?, ?)
+        "INSERT INTO mcp_oauth_states (organization_id, state, owner_id, server_id, code_verifier)
+         VALUES (?::text::uuid, ?, ?, ?, ?)
          ON CONFLICT (state) DO UPDATE SET
            owner_id = excluded.owner_id, server_id = excluded.server_id,
            code_verifier = excluded.code_verifier, created_at = now()",
+        organization_id,
         state,
         owner_id,
         server_id,
         verifier
     )?;
     Ok(())
+}
+
+/// Non-destructive read of a pending state, used to check ownership before
+/// consuming it. A wrong user must not burn another user's flow.
+pub async fn peek_state(pool: &DbPool, state: &str) -> Result<Option<OAuthState>, sqlx::Error> {
+    sqlx::query_as::<_, OAuthState>(
+        "SELECT * FROM mcp_oauth_states WHERE state = $1
+         AND created_at > now() - interval '10 minutes'",
+    )
+    .bind(state)
+    .fetch_optional(pool.as_pg())
+    .await
 }
 
 /// Single-use state consumption; states older than ten minutes are ignored.

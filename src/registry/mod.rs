@@ -32,8 +32,10 @@ mod pypi;
 #[derive(Clone, Copy)]
 enum PkgCacheVal {
     Exists(bool),
-    /// Network/unknown failure — do not treat as "package missing".
-    SoftFail,
+    /// Registry responded but status/shape was unknown — not a transport failure.
+    Unknown,
+    /// Transport/transient failure — do not treat as "package missing".
+    Failed,
 }
 
 static CACHE_TTL: AtomicU64 = AtomicU64::new(3600);
@@ -242,10 +244,16 @@ pub async fn check_package_async(registry: &str, package: &str) -> Result<Option
                         return Ok(Some(*exists));
                     }
                 }
-                PkgCacheVal::SoftFail => {
+                PkgCacheVal::Unknown => {
                     if age < Duration::from_secs(SOFT_FAIL_TTL_SECS) {
                         crate::metrics::record_registry_cache_hit();
                         return Ok(None);
+                    }
+                }
+                PkgCacheVal::Failed => {
+                    if age < Duration::from_secs(SOFT_FAIL_TTL_SECS) {
+                        crate::metrics::record_registry_cache_hit();
+                        return Err(anyhow::anyhow!("registry lookup failed (cached soft-fail)"));
                     }
                 }
             }
@@ -275,8 +283,11 @@ pub async fn check_package_async(registry: &str, package: &str) -> Result<Option
             Ok(Some(exists)) => {
                 cache.insert(cache_key, (PkgCacheVal::Exists(*exists), Instant::now()));
             }
-            Ok(None) | Err(_) => {
-                cache.insert(cache_key, (PkgCacheVal::SoftFail, Instant::now()));
+            Ok(None) => {
+                cache.insert(cache_key, (PkgCacheVal::Unknown, Instant::now()));
+            }
+            Err(_) => {
+                cache.insert(cache_key, (PkgCacheVal::Failed, Instant::now()));
             }
         }
         if cache.len() > CACHE_MAX_SIZE {
@@ -613,7 +624,9 @@ fn evict_cache(cache: &mut HashMap<String, (PkgCacheVal, Instant)>) {
     let ttl = Duration::from_secs(get_cache_ttl());
     let now = Instant::now();
     cache.retain(|_, &mut (val, time)| match val {
-        PkgCacheVal::SoftFail => now.duration_since(time) < Duration::from_secs(SOFT_FAIL_TTL_SECS),
+        PkgCacheVal::Unknown | PkgCacheVal::Failed => {
+            now.duration_since(time) < Duration::from_secs(SOFT_FAIL_TTL_SECS)
+        }
         PkgCacheVal::Exists(_) => now.duration_since(time) < ttl,
     });
 
@@ -1088,6 +1101,62 @@ mod tests {
             .unwrap();
         set_offline_mode(false);
         assert!(r.is_none());
+    }
+
+    #[tokio::test]
+    async fn cached_failure_preserves_provenance() {
+        let key = "npm:codasaurus-cache-provenance-failed".to_string();
+        {
+            let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
+            cache.insert(key, (PkgCacheVal::Failed, Instant::now()));
+        }
+        let err = check_package_async("npm", "codasaurus-cache-provenance-failed")
+            .await
+            .expect_err("cached failure should return Err");
+        assert!(err.to_string().contains("cached soft-fail"), "{err:#}");
+        let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
+        cache.remove("npm:codasaurus-cache-provenance-failed");
+    }
+
+    #[tokio::test]
+    async fn cached_unknown_returns_none() {
+        let key = "npm:codasaurus-cache-provenance-unknown".to_string();
+        {
+            let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
+            cache.insert(key, (PkgCacheVal::Unknown, Instant::now()));
+        }
+        let r = check_package_async("npm", "codasaurus-cache-provenance-unknown")
+            .await
+            .unwrap();
+        assert_eq!(r, None);
+        let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
+        cache.remove("npm:codasaurus-cache-provenance-unknown");
+    }
+
+    #[tokio::test]
+    async fn cached_exists_unaffected() {
+        let present = "npm:codasaurus-cache-provenance-present".to_string();
+        let absent = "npm:codasaurus-cache-provenance-absent".to_string();
+        {
+            let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
+            cache.insert(present, (PkgCacheVal::Exists(true), Instant::now()));
+            cache.insert(absent, (PkgCacheVal::Exists(false), Instant::now()));
+        }
+        assert_eq!(
+            check_package_async("npm", "codasaurus-cache-provenance-present")
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            check_package_async("npm", "codasaurus-cache-provenance-absent")
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
+        cache.remove("npm:codasaurus-cache-provenance-present");
+        cache.remove("npm:codasaurus-cache-provenance-absent");
     }
 }
 

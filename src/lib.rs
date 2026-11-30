@@ -27,6 +27,7 @@ pub mod mcp;
 pub mod parser;
 
 // Authentication and provider integrations used by the application boundary.
+pub(crate) mod github_api;
 pub mod github_jwt;
 pub mod oidc;
 pub mod retry;
@@ -43,6 +44,7 @@ pub(crate) mod gates;
 pub(crate) mod graph;
 pub(crate) mod metrics;
 pub(crate) mod registry;
+pub(crate) mod severity;
 pub(crate) mod storage;
 pub(crate) mod telemetry;
 pub(crate) mod util;

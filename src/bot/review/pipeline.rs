@@ -25,6 +25,8 @@ pub struct ReviewOptions {
     pub force_draft: bool,
     /// Bypass completed same-SHA claim (slash `@codasaurus review`).
     pub force_rereview: bool,
+    /// Queue lease the caller must still own when it persists the verdict.
+    pub job_lease: Option<String>,
 }
 
 impl Default for ReviewOptions {
@@ -34,6 +36,7 @@ impl Default for ReviewOptions {
             auto_review_diff: true,
             force_draft: false,
             force_rereview: false,
+            job_lease: None,
         }
     }
 }
@@ -71,6 +74,7 @@ pub(crate) async fn review_pr_with_options(
     let head_sha = super::github::pull_request_head(pr)?;
 
     let pool = crate::bot::CONFIG_POOL.get();
+    let job_lease = options.job_lease.clone();
 
     // Honor dashboard active toggle (single fetch; reused for config overlay below).
     let db_repo = if let Some(pool) = pool {
@@ -92,9 +96,13 @@ pub(crate) async fn review_pr_with_options(
         }
     }
 
-    let effective =
-        super::effective_policy::EffectiveReviewPolicy::load(pool, db_repo.as_ref(), options)
-            .await?;
+    let effective = super::effective_policy::EffectiveReviewPolicy::load(
+        pool,
+        organization_id,
+        db_repo.as_ref(),
+        options,
+    )
+    .await?;
     let policy_snapshot = effective.snapshot();
     let options = &effective.options;
 
@@ -215,8 +223,14 @@ pub(crate) async fn review_pr_with_options(
 
     let repo_id = db_repo.as_ref().map(|repo| repo.id);
     if let (Some(pool), Some(repo_id)) = (pool, repo_id) {
-        if let Some((review_id, payload)) =
-            crate::db::reviews::pending_github_check(pool, repo_id, pr_number, head_sha).await?
+        if let Some((review_id, payload)) = crate::db::reviews::pending_github_check(
+            pool,
+            organization_id,
+            repo_id,
+            pr_number,
+            head_sha,
+        )
+        .await?
         {
             let check = serde_json::from_value(payload).context("invalid saved GitHub check")?;
             return finish_review(review_id, Some(check)).await;
@@ -268,8 +282,14 @@ pub(crate) async fn review_pr_with_options(
             .iter()
             .map(|(path, lines)| (*path, lines))
             .collect();
-        if let Err(e) =
-            crate::baseline::save_pr_diff_lines_batch(pool, repo_name, pr_number, &batch).await
+        if let Err(e) = crate::baseline::save_pr_diff_lines_batch(
+            pool,
+            organization_id,
+            repo_name,
+            pr_number,
+            &batch,
+        )
+        .await
         {
             tracing::warn!(error = %e, "save pr_diff_lines failed");
         }
@@ -327,7 +347,8 @@ pub(crate) async fn review_pr_with_options(
     };
 
     let pr_author = pr["user"]["login"].as_str().unwrap_or("");
-    let commits_url = format!("https://api.github.com/repos/{repo_name}/pulls/{pr_number}/commits");
+    let commits_url =
+        crate::github_api::url(&format!("/repos/{repo_name}/pulls/{pr_number}/commits"));
     let (fetched_critical, commit_messages) = tokio::join!(
         async {
             if critical_paths.is_empty() {
@@ -777,7 +798,12 @@ pub(crate) async fn review_pr_with_options(
     if let (Some(pool), Some(store)) = (pool, &learning) {
         let (instructions, prior, dismissed) = tokio::join!(
             crate::db::config::get_config(pool, "custom_instructions"),
-            load_prior_findings(pool, db_repo.as_ref().map(|repo| repo.id), pr_number),
+            load_prior_findings(
+                pool,
+                organization_id,
+                db_repo.as_ref().map(|repo| repo.id),
+                pr_number,
+            ),
             store.recent_maintainer_dismissals(Some(repo_name), 25),
         );
         prior_findings = prior;
@@ -916,47 +942,27 @@ pub(crate) async fn review_pr_with_options(
         )
         .await?;
         if repo_flags.auto_approve && !gate_blocks_review {
-            let already_approved = super::github::review_exists(
+            let sha_short = head_sha.get(..7).unwrap_or(head_sha);
+            let review_body = serde_json::json!({
+                "commit_id": head_sha,
+                "body": format!(
+                    "### Codasaurus\n\nCommit `{sha_short}` looks clear on Tier-1 checks. \
+                     A maintainer still needs to merge."
+                ),
+                "event": "APPROVE",
+            });
+            if let Err(e) = publish_pr_review(
                 client,
                 &auth_header,
                 repo_name,
                 pr_number,
                 head_sha,
-                None,
+                "approve",
+                &review_body,
             )
             .await
-            .unwrap_or(false);
-            if already_approved {
-                tracing::info!(
-                    repo = repo_name,
-                    pr_number,
-                    sha = head_sha,
-                    "PR review already exists for commit; skipping duplicate APPROVE"
-                );
-            } else {
-                let sha_short = head_sha.get(..7).unwrap_or(head_sha);
-                let review_body = serde_json::json!({
-                    "commit_id": head_sha,
-                    "body": format!(
-                        "### Codasaurus\n\nCommit `{sha_short}` looks clear on Tier-1 checks. \
-                         A maintainer still needs to merge."
-                    ),
-                    "event": "APPROVE",
-                });
-                match post_pr_review(
-                    client,
-                    &auth_header,
-                    repo_name,
-                    pr_number,
-                    &review_body,
-                    "post_pr_approve",
-                )
-                .await
-                {
-                    Ok(resp) if resp.status().is_success() => {}
-                    Ok(resp) => tracing::warn!(status = %resp.status(), "auto APPROVE failed"),
-                    Err(e) => tracing::warn!(error = %e, "auto APPROVE failed"),
-                }
+            {
+                tracing::warn!(error = %e, "auto APPROVE failed");
             }
         }
         let check = policy_pack.create_check_run.then(|| {
@@ -966,7 +972,7 @@ pub(crate) async fn review_pr_with_options(
                 Some((&gate_result, block_on_gate_failure)),
             )
         });
-        let review_id = persist_review(
+        let Some(review_id) = persist_review(
             repo_id,
             repo_name,
             pr_number,
@@ -977,8 +983,17 @@ pub(crate) async fn review_pr_with_options(
             gate_blocks_review,
             &policy_snapshot,
             check.as_ref(),
+            job_lease.as_deref(),
         )
-        .await?;
+        .await?
+        else {
+            tracing::warn!(
+                repo = repo_name,
+                pr = pr_number,
+                "review lease lost before persistence; leaving the current result in place"
+            );
+            return Ok(ReviewRunOutcome::Superseded);
+        };
         let publication = finish_review(review_id, check).await;
         if matches!(publication, Ok(ReviewRunOutcome::Superseded)) {
             return publication;
@@ -1068,47 +1083,20 @@ pub(crate) async fn review_pr_with_options(
             "comments": review_comments,
         });
 
-        let already_posted = super::github::review_exists(
+        // Walkthrough already updated above; do not claim SHA so a retry can
+        // re-post inline comments / REQUEST_CHANGES after transient GitHub errors.
+        // The marker-based pre-check and post-failure reconciliation live in
+        // `publish_pr_review`: an ambiguous failure must never post twice.
+        publish_pr_review(
             client,
             &auth_header,
             repo_name,
             pr_number,
             head_sha,
-            None,
+            "findings",
+            &review_body,
         )
-        .await
-        .unwrap_or(false);
-        if already_posted {
-            tracing::info!(
-                repo = repo_name,
-                pr_number,
-                sha = head_sha,
-                "PR review already exists for commit; skipping duplicate POST"
-            );
-        } else {
-            let resp = post_pr_review(
-                client,
-                &auth_header,
-                repo_name,
-                pr_number,
-                &review_body,
-                "post_pr_review",
-            )
-            .await?;
-
-            if !resp.status().is_success() {
-                // Walkthrough already updated above; do not claim SHA so a retry can
-                // re-post inline comments / REQUEST_CHANGES after transient GitHub errors.
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                tracing::warn!(
-                    status = %status,
-                    body = %body.chars().take(400).collect::<String>(),
-                    "PR review API failed after walkthrough update"
-                );
-                anyhow::bail!("GitHub PR review POST failed with status {status}");
-            }
-        }
+        .await?;
     }
 
     let mut premerge_md = String::new();
@@ -1117,6 +1105,7 @@ pub(crate) async fn review_pr_with_options(
         let diff = super::github::unified_diff_from_files(&files, 20, 20_000);
         let results = crate::bot::premerge::run_pre_merge_checks(
             pool,
+            organization_id,
             repo_name,
             pr_number,
             &diff,
@@ -1193,7 +1182,7 @@ pub(crate) async fn review_pr_with_options(
     let check = policy_pack
         .create_check_run
         .then(|| build_review_check(&findings.findings, &summary_extra, check_run_gate));
-    let review_id = persist_review(
+    let Some(review_id) = persist_review(
         repo_id,
         repo_name,
         pr_number,
@@ -1204,8 +1193,17 @@ pub(crate) async fn review_pr_with_options(
         has_blocking || gate_blocks_review,
         &policy_snapshot,
         check.as_ref(),
+        job_lease.as_deref(),
     )
-    .await?;
+    .await?
+    else {
+        tracing::warn!(
+            repo = repo_name,
+            pr = pr_number,
+            "review lease lost before persistence; leaving the current result in place"
+        );
+        return Ok(ReviewRunOutcome::Superseded);
+    };
     let publication = finish_review(review_id, check).await;
     if matches!(publication, Ok(ReviewRunOutcome::Superseded)) {
         return publication;
@@ -1347,7 +1345,8 @@ async fn persist_review(
     has_blocking: bool,
     policy_snapshot: &serde_json::Value,
     pending_check: Option<&ReviewCheck>,
-) -> Result<i64> {
+    job_lease: Option<&str>,
+) -> Result<Option<i64>> {
     let pending_check = pending_check.map(serde_json::to_value).transpose()?;
     save_review_to_db(
         repo_id,
@@ -1362,53 +1361,137 @@ async fn persist_review(
         has_blocking,
         policy_snapshot,
         pending_check.as_ref(),
+        job_lease,
     )
     .await
 }
 
-/// POST a pull-request review with the shared retry policy and headers.
+/// Create a pull-request review at most once for `(head_sha, kind)`.
+///
+/// GitHub's create-review endpoint is not idempotent: a timeout or 5xx leaves
+/// an ambiguous result, and blindly retrying the POST would post a second
+/// review. So we list by marker before the POST and again after any failed
+/// POST, reconciling to the review an earlier attempt may have created.
+/// Returns `true` only when this call actually created the review.
+async fn publish_pr_review(
+    client: &reqwest::Client,
+    auth_header: &str,
+    repo_name: &str,
+    pr_number: i64,
+    head_sha: &str,
+    kind: &str,
+    body: &serde_json::Value,
+) -> Result<bool> {
+    let marker = super::github::review_marker(head_sha, kind);
+    if super::github::review_exists(
+        client,
+        auth_header,
+        repo_name,
+        pr_number,
+        head_sha,
+        Some(&marker),
+    )
+    .await?
+    {
+        tracing::info!(
+            repo = repo_name,
+            pr_number,
+            sha = head_sha,
+            %kind,
+            "PR review already exists for commit; skipping duplicate POST"
+        );
+        return Ok(false);
+    }
+
+    let mut tagged = body.clone();
+    tagged["body"] = serde_json::Value::String(super::github::with_review_marker(
+        body["body"].as_str().unwrap_or(""),
+        head_sha,
+        kind,
+    ));
+    match post_pr_review(client, auth_header, repo_name, pr_number, &tagged).await {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            // Ambiguous failure: the create may have landed server-side. Re-list
+            // by marker and reconcile instead of re-POSTing; surface the original
+            // error only when no marked review exists.
+            match super::github::review_exists(
+                client,
+                auth_header,
+                repo_name,
+                pr_number,
+                head_sha,
+                Some(&marker),
+            )
+            .await
+            {
+                Ok(true) => {
+                    tracing::warn!(
+                        repo = repo_name,
+                        pr_number,
+                        sha = head_sha,
+                        %kind,
+                        error = %error,
+                        "reconciled PR review posted by an earlier attempt"
+                    );
+                    Ok(false)
+                }
+                Ok(false) => Err(error),
+                Err(list_error) => Err(error.context(format!(
+                    "also failed to reconcile PR reviews by marker: {list_error}"
+                ))),
+            }
+        }
+    }
+}
+
+/// POST a pull-request review once, with the shared headers.
+///
+/// No retries here on purpose: a 5xx or timeout is ambiguous, and retrying the
+/// create would duplicate the review. [`publish_pr_review`] reconciles by marker.
 async fn post_pr_review(
     client: &reqwest::Client,
     auth_header: &str,
     repo_name: &str,
     pr_number: i64,
     body: &serde_json::Value,
-    op: &'static str,
-) -> Result<reqwest::Response> {
-    let url = format!("https://api.github.com/repos/{repo_name}/pulls/{pr_number}/reviews");
-    retry_async(
-        &RetryConfig::api_default(),
-        op,
-        &is_reqwest_error_retryable,
-        || async {
-            client
-                .post(&url)
-                .header("Authorization", auth_header)
-                .header("Accept", "application/vnd.github+json")
-                .header(
-                    "User-Agent",
-                    concat!("codasaurus/", env!("CARGO_PKG_VERSION")),
-                )
-                .json(body)
-                .send()
-                .await
-                .map_err(Into::into)
-        },
-    )
-    .await
+) -> Result<()> {
+    let url = format!(
+        "{}/repos/{repo_name}/pulls/{pr_number}/reviews",
+        super::github::github_api_base(),
+    );
+    client
+        .post(&url)
+        .header("Authorization", auth_header)
+        .header("Accept", "application/vnd.github+json")
+        .header(
+            "User-Agent",
+            concat!("codasaurus/", env!("CARGO_PKG_VERSION")),
+        )
+        .json(body)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
 }
 
 async fn load_prior_findings(
     pool: &crate::db::DbPool,
+    organization_id: &str,
     repo_id: Option<i64>,
     pr_number: i64,
 ) -> Vec<crate::db::models::Finding> {
     let Some(repo_id) = repo_id else {
         return Vec::new();
     };
-    crate::db::reviews::get_latest_completed_findings_for_pr(pool, repo_id, pr_number)
-        .await
-        .unwrap_or_default()
+    crate::db::reviews::get_latest_completed_findings_for_pr(
+        pool,
+        organization_id,
+        repo_id,
+        pr_number,
+    )
+    .await
+    .unwrap_or_default()
 }
 
 /// Prior findings and maintainer dismissals are context, not permanent bans.
@@ -1702,6 +1785,163 @@ async fn complete_sha_claim(
 mod tests {
     use super::publication_target_is_current;
 
+    /// Minimal local chat-completions endpoint: returns one fixed structured
+    /// review so `maybe_post_auto_improve` reaches the auto-fix posting path.
+    fn fake_llm_base_url(review: serde_json::Value) -> String {
+        let app = axum::Router::new().fallback(move || {
+            let content = review.to_string();
+            async move {
+                axum::Json(serde_json::json!({
+                    "choices": [{"message": {"content": content}}]
+                }))
+            }
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fake LLM listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking fake LLM listener");
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("fake LLM runtime");
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, app).await.unwrap();
+            });
+        });
+        base
+    }
+
+    /// The main Tier-1 review is published for `head_sha` before auto-improve
+    /// runs (`publish_pr_review` at pipeline.rs:1090). The auto-fix review is a
+    /// different kind, so its idempotency check must not match the main review
+    /// on `commit_id` alone. Regression: the auto-fix review used to be skipped.
+    #[tokio::test]
+    async fn auto_improve_posts_fix_review_despite_main_review_on_same_sha() -> anyhow::Result<()> {
+        let _guard = crate::db::TEST_POOL_LOCK.lock().await;
+        let fake = crate::github_api::test_support::fake();
+        fake.reset();
+        let client = reqwest::Client::new();
+        let head_sha = "auto-fix-pipeline-head";
+        let pr_number = 7717;
+
+        // Gate is open: no blocking Tier-1 findings, auto_review_diff enabled.
+        assert!(crate::llm::should_run_auto_improve(
+            false,
+            &["src/lib.rs".to_string()],
+            true,
+            1,
+            200,
+        ));
+
+        // The real pipeline publishes the main review before auto-improve.
+        let main_body = serde_json::json!({
+            "commit_id": head_sha,
+            "body": "### Codasaurus\n\nTier-1 findings",
+            "event": "COMMENT",
+        });
+        assert!(
+            super::publish_pr_review(
+                &client,
+                "Bearer test",
+                "acme/repo",
+                pr_number,
+                head_sha,
+                "findings",
+                &main_body,
+            )
+            .await?
+        );
+        assert_eq!(fake.review_posts().len(), 1);
+
+        let review = serde_json::json!({
+            "verdict": "fix-before-ship",
+            "issues": [{
+                "severity": "warning",
+                "category": "correctness",
+                "file": "src/lib.rs",
+                "line": 3,
+                "description": "off-by-one loop bound includes terminal index",
+                "suggestion": "use an exclusive bound",
+                "confidence": "high",
+                "rationale": "the loop bound includes the terminal index so it runs one extra time",
+                "replacement": {"original": "let n = 0;", "replacement": "let n = 1;"}
+            }],
+            "summary": "One loop-bound nit."
+        });
+        let base_url = fake_llm_base_url(review);
+        let llm_cfg = crate::llm::LlmConfig {
+            api_key: String::new(),
+            model: "test-model".into(),
+            text_model: "test-model".into(),
+            max_tokens: 512,
+            temperature: 0.0,
+            base_url: format!("{base_url}/v1"),
+            embedding_model: String::new(),
+        };
+        let files = vec![serde_json::json!({
+            "filename": "src/lib.rs",
+            "patch": "@@ -1,3 +1,3 @@\n let x = 1;\n-let n = 0;\n+let n = 1;\n",
+        })];
+
+        super::maybe_post_auto_improve(
+            &client,
+            "Bearer test",
+            crate::db::DEFAULT_ORGANIZATION_ID,
+            "acme/repo",
+            pr_number,
+            head_sha,
+            &files,
+            &llm_cfg,
+            &crate::llm::ReviewContext::default(),
+            &None,
+            20_000,
+            10,
+            &[],
+            None,
+            false,
+        )
+        .await?;
+
+        let posts = fake.review_posts();
+        assert_eq!(posts.len(), 2, "main review + auto-fix review: {posts:?}");
+        assert_eq!(
+            posts
+                .iter()
+                .filter(|post| post["body"]
+                    .as_str()
+                    .is_some_and(|body| body.contains("<!-- codasaurus:auto-fix -->")))
+                .count(),
+            1,
+            "exactly one auto-fix review: {posts:?}"
+        );
+
+        // A retried auto-improve must not post a second auto-fix review.
+        super::maybe_post_auto_improve(
+            &client,
+            "Bearer test",
+            crate::db::DEFAULT_ORGANIZATION_ID,
+            "acme/repo",
+            pr_number,
+            head_sha,
+            &files,
+            &llm_cfg,
+            &crate::llm::ReviewContext::default(),
+            &None,
+            20_000,
+            10,
+            &[],
+            None,
+            false,
+        )
+        .await?;
+        assert_eq!(fake.review_posts().len(), 2, "retry posted a duplicate");
+        fake.reset();
+        Ok(())
+    }
+
     #[tokio::test]
     async fn github_check_checkpoint_survives_failed_publication_and_clears_with_the_claim(
     ) -> anyhow::Result<()> {
@@ -1712,15 +1952,16 @@ mod tests {
         let pool = db::create_pool(&url).await?;
         let repo = format!("acme/check-{}", uuid::Uuid::new_v4().simple());
         let repo_id = sqlx::query_scalar::<_, i64>(
-            "INSERT INTO repos (full_name, owner, name, installation_id)
-             VALUES ($1, 'acme', 'checkpoint', 0) RETURNING id",
+            "INSERT INTO repos (full_name, owner, name, installation_id, organization_id)
+             VALUES ($1, 'acme', 'checkpoint', 0, $2::text::uuid) RETURNING id",
         )
         .bind(&repo)
+        .bind(db::DEFAULT_ORGANIZATION_ID)
         .fetch_one(pool.as_pg())
         .await?;
         let pr = 17;
         let sha = "review-head";
-        let mut state = ReviewState::from_pool(&pool);
+        let mut state = ReviewState::for_organization(&pool, db::DEFAULT_ORGANIZATION_ID);
         assert_eq!(
             state.claim_sha(&repo, pr, sha, false).await?,
             ShaClaim::Acquired
@@ -1744,6 +1985,7 @@ mod tests {
             &policy,
             false,
             Some(&invalid_payload),
+            None,
             |_| Vec::new(),
         )
         .await
@@ -1760,20 +2002,36 @@ mod tests {
             &policy,
             false,
             Some(&payload),
+            None,
             |_| Vec::new(),
         )
-        .await?;
+        .await?
+        .expect("unfenced review write stores a review");
         // The failure path releases its claim, but the review and payload stay durable.
         state.release_sha_claim(&repo, pr, sha).await?;
         let retry_pool = db::create_pool(&url).await?;
-        state = ReviewState::from_pool(&retry_pool);
+        state = ReviewState::for_organization(&retry_pool, db::DEFAULT_ORGANIZATION_ID);
         assert_eq!(
-            reviews::pending_github_check(&retry_pool, repo_id, pr, "other-head").await?,
+            reviews::pending_github_check(
+                &retry_pool,
+                db::DEFAULT_ORGANIZATION_ID,
+                repo_id,
+                pr,
+                "other-head"
+            )
+            .await?,
             None
         );
         let pending = Some((review_id, payload));
         assert_eq!(
-            reviews::pending_github_check(&retry_pool, repo_id, pr, sha).await?,
+            reviews::pending_github_check(
+                &retry_pool,
+                db::DEFAULT_ORGANIZATION_ID,
+                repo_id,
+                pr,
+                sha
+            )
+            .await?,
             pending
         );
         assert!(state
@@ -1781,7 +2039,14 @@ mod tests {
             .await
             .is_err());
         assert_eq!(
-            reviews::pending_github_check(&retry_pool, repo_id, pr, sha).await?,
+            reviews::pending_github_check(
+                &retry_pool,
+                db::DEFAULT_ORGANIZATION_ID,
+                repo_id,
+                pr,
+                sha
+            )
+            .await?,
             pending
         );
 
@@ -1791,7 +2056,14 @@ mod tests {
         );
         state.complete_sha(&repo, pr, sha, Some(review_id)).await?;
         assert_eq!(
-            reviews::pending_github_check(&retry_pool, repo_id, pr, sha).await?,
+            reviews::pending_github_check(
+                &retry_pool,
+                db::DEFAULT_ORGANIZATION_ID,
+                repo_id,
+                pr,
+                sha
+            )
+            .await?,
             None
         );
         assert_eq!(
@@ -1811,5 +2083,336 @@ mod tests {
         assert!(publication_target_is_current(&latest, "review-head", Some(21)).is_err());
         let incomplete = serde_json::json!({"base": {"repo": {"id": 20}}});
         assert!(publication_target_is_current(&incomplete, "review-head", Some(20)).is_err());
+    }
+
+    #[tokio::test]
+    async fn review_publish_posts_once_and_reconciles_after_ambiguous_failure() {
+        use std::sync::atomic::Ordering;
+
+        let _guard = crate::db::TEST_POOL_LOCK.lock().await;
+        let stub = crate::github_api::test_support::fake();
+        stub.reset();
+        let client = reqwest::Client::new();
+        let body = serde_json::json!({
+            "commit_id": "review-head",
+            "body": "### Codasaurus\n\nplease fix the findings",
+            "event": "COMMENT",
+        });
+        let publish = || {
+            super::publish_pr_review(
+                &client,
+                "Bearer test",
+                "acme/repo",
+                7,
+                "review-head",
+                "findings",
+                &body,
+            )
+        };
+        let marker = crate::bot::review::github::review_marker("review-head", "findings");
+
+        // Happy path: one create, carrying the deterministic marker.
+        assert!(publish().await.unwrap());
+        assert_eq!(stub.review_posts().len(), 1);
+        let posts = stub.review_posts();
+        let posted = &posts[0];
+        assert!(posted["body"].as_str().is_some_and(|b| b.contains(&marker)));
+        assert_eq!(posted["commit_id"].as_str(), Some("review-head"));
+
+        // Ambiguous failure: the fake records the create then returns 502.
+        // Reconciliation must find that review instead of posting a second one.
+        stub.reset();
+        stub.fail_next_post.store(true, Ordering::SeqCst);
+        assert!(!publish().await.unwrap(), "failed POST must be reconciled");
+        assert_eq!(
+            stub.review_posts().len(),
+            1,
+            "create must not be blind-retried"
+        );
+
+        // Run the publish path again: the pre-check finds the marker and skips.
+        assert!(!publish().await.unwrap(), "second attempt must skip");
+        assert_eq!(stub.review_posts().len(), 1, "no duplicate review on rerun");
+
+        // Marker wins even when GitHub reports a different commit id.
+        stub.reviews.lock().unwrap()[0]["commit_id"] = serde_json::json!("normalised-sha");
+        assert!(
+            !publish().await.unwrap(),
+            "marker must outrank SHA matching"
+        );
+        assert_eq!(stub.review_posts().len(), 1);
+        stub.reset();
+    }
+
+    /// Signed webhook -> durable queue row -> review + findings through the real
+    /// persistence path -> one publication to the fake GitHub -> the same review
+    /// read back over the real HTTP API.
+    ///
+    /// The full worker/pipeline execution is driven by the sibling test
+    /// `bot::worker::tests::claimed_job_runs_the_full_review_lifecycle`; the
+    /// single GitHub base override makes every worker-side read reachable.
+    #[tokio::test]
+    async fn signed_webhook_queue_persist_publish_and_http_review_read() -> anyhow::Result<()> {
+        use axum::body::Body;
+        use axum::extract::connect_info::MockConnectInfo;
+        use axum::http::{header, Request, StatusCode};
+        use hmac::{Hmac, Mac};
+        use http_body_util::BodyExt;
+        use sha2::Sha256;
+        use tower::ServiceExt;
+
+        const WEBHOOK_SECRET: &str = "review-lifecycle-webhook-secret";
+
+        let _guard = crate::db::TEST_POOL_LOCK.lock().await;
+        let stub = crate::github_api::test_support::fake();
+        stub.reset();
+
+        let url = crate::db::test_database_url();
+        let pool = crate::db::create_pool(&url).await?;
+        let unique = uuid::Uuid::new_v4().simple();
+        let email = format!("lifecycle-{unique}@example.test");
+        crate::db::users::create_bootstrap_owner(&pool, &email, "password123").await?;
+        let token = crate::db::sessions::create_session(&pool, &email).await?;
+
+        let repo_name = format!("acme/lifecycle-{unique}");
+        let github_id = (uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64;
+        let installation_id = (uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64;
+        let repo = crate::db::repos::create_repo(
+            &pool,
+            crate::db::DEFAULT_ORGANIZATION_ID,
+            &crate::db::models::RepoCreate {
+                github_id: Some(github_id),
+                full_name: repo_name.clone(),
+                owner: "acme".into(),
+                name: format!("lifecycle-{unique}"),
+                default_branch: Some("main".into()),
+                installation_id,
+                private: false,
+            },
+        )
+        .await?;
+        crate::db::installations::claim_for_organization(
+            &pool,
+            crate::db::DEFAULT_ORGANIZATION_ID,
+            installation_id,
+        )
+        .await?;
+        crate::db::repos::update_repo(
+            &pool,
+            crate::db::DEFAULT_ORGANIZATION_ID,
+            repo.id,
+            None,
+            Some(true),
+            None,
+        )
+        .await?;
+
+        let pr_number = 4242;
+        let head_sha = format!("lifecycle-head-{unique}");
+        let delivery = format!("lifecycle-delivery-{unique}");
+        let payload = serde_json::json!({
+            "action": "opened",
+            "repository": {"id": github_id, "full_name": repo_name},
+            "installation": {"id": installation_id},
+            "pull_request": {
+                "number": pr_number,
+                "title": "Review lifecycle",
+                "head": {"sha": head_sha, "ref": "feature"},
+                "base": {"sha": "base", "ref": "main", "repo": {"id": github_id}},
+                "user": {"login": "dev"},
+            },
+        })
+        .to_string();
+        let mut mac = Hmac::<Sha256>::new_from_slice(WEBHOOK_SECRET.as_bytes()).unwrap();
+        mac.update(payload.as_bytes());
+        let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+
+        let redis = crate::redis::StateStore::connect(
+            &std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into()),
+        )
+        .await
+        .expect("connect redis test store");
+        let bot_config = crate::bot::BotConfig {
+            app_id: "123456".into(),
+            private_key: String::new(),
+            webhook_secret: WEBHOOK_SECRET.into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+        };
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(true);
+        drop(shutdown_tx);
+        let app = crate::serve::build_router_with_shutdown(
+            pool.clone(),
+            redis,
+            Some(bot_config),
+            shutdown_rx,
+        )
+        .layer(MockConnectInfo(
+            "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/webhook")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-github-event", "pull_request")
+            .header("x-github-delivery", &delivery)
+            .header("x-hub-signature-256", &signature)
+            .body(Body::from(payload))
+            .unwrap();
+        let response = app.clone().oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let ack = response.into_body().collect().await?.to_bytes();
+        let ack: serde_json::Value = serde_json::from_slice(&ack)?;
+        assert!(ack["job_id"].as_i64().is_some(), "ack: {ack}");
+
+        let (job_id, status): (i64, String) = sqlx::query_as(
+            "SELECT id, status::text FROM review_jobs
+              WHERE repo = $1 AND head_sha = $2 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(&repo_name)
+        .bind(&head_sha)
+        .fetch_one(pool.as_pg())
+        .await?;
+        assert_eq!(ack["job_id"].as_i64(), Some(job_id));
+        let recorded: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM webhook_deliveries WHERE delivery_id = $1)",
+        )
+        .bind(&delivery)
+        .fetch_one(pool.as_pg())
+        .await?;
+        assert!(recorded, "delivery must be durably recorded");
+        assert_eq!(status, "pending");
+
+        // Real persistence path (the same one the pipeline uses) stores the
+        // review and its findings in one transaction.
+        let expected_repo_id = repo.github_id;
+        let review = crate::db::models::ReviewCreate {
+            repo_id: repo.id,
+            pr_number,
+            pr_title: Some("Review lifecycle".into()),
+            pr_author: Some("dev".into()),
+            pr_base_branch: Some("main".into()),
+            pr_head_branch: Some("feature".into()),
+            pr_head_sha: Some(head_sha.clone()),
+        };
+        let policy = serde_json::json!({"version": 1});
+        let review_id = crate::db::reviews::record_completed_review_with_check(
+            &pool,
+            &review,
+            &policy,
+            true,
+            None,
+            None,
+            |id| {
+                vec![crate::db::models::FindingCreate {
+                    review_id: id,
+                    fingerprint: Some(format!("lifecycle-{unique}")),
+                    file_path: "src/lib.rs".into(),
+                    line_start: Some(1),
+                    line_end: Some(1),
+                    column_start: None,
+                    column_end: None,
+                    severity: "blocking".into(),
+                    detector: "secrets".into(),
+                    rule_id: None,
+                    message: "lifecycle finding".into(),
+                    suggested_fix: None,
+                    code_snippet: None,
+                    context: None,
+                    category: None,
+                    confidence: None,
+                    judge_rationale: None,
+                }]
+            },
+        )
+        .await?
+        .expect("review persisted");
+        let finding_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM findings WHERE review_id = $1")
+                .bind(review_id)
+                .fetch_one(pool.as_pg())
+                .await?;
+        assert_eq!(finding_count, 1);
+
+        // Exactly one PR review (the published comment) reaches the fake GitHub.
+        let review_body = serde_json::json!({
+            "commit_id": head_sha,
+            "body": "### Codasaurus\n\nlifecycle finding",
+            "event": "COMMENT",
+        });
+        assert!(
+            super::publish_pr_review(
+                &reqwest::Client::new(),
+                "Bearer test",
+                &repo_name,
+                pr_number,
+                &head_sha,
+                "findings",
+                &review_body,
+            )
+            .await?
+        );
+        let posts = stub.review_posts();
+        assert_eq!(posts.len(), 1, "one published PR comment");
+        assert!(posts[0]["body"].as_str().is_some_and(|b| b.contains(
+            &crate::bot::review::github::review_marker(&head_sha, "findings")
+        )));
+        assert_eq!(posts[0]["commit_id"].as_str(), Some(head_sha.as_str()));
+        assert_eq!(expected_repo_id, Some(github_id));
+
+        // The same review is visible through the real HTTP product surface.
+        let cookie = format!("codasaurus_session={token}");
+        let list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/reviews?repo_id={}&limit=20", repo.id))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await?;
+        assert_eq!(list.status(), StatusCode::OK);
+        let list_bytes = list.into_body().collect().await?.to_bytes();
+        let list: serde_json::Value = serde_json::from_slice(&list_bytes)?;
+        // Scope to our review id: other tests may leave rows in the shared
+        // bootstrap workspace, so an exact total is not a safe assertion.
+        let listed = list["reviews"]
+            .as_array()
+            .expect("reviews array")
+            .iter()
+            .any(|row| row["id"].as_i64() == Some(review_id));
+        assert!(listed, "the review must be visible in the list");
+
+        let detail = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/reviews/{review_id}"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await?;
+        assert_eq!(detail.status(), StatusCode::OK);
+        let detail_bytes = detail.into_body().collect().await?.to_bytes();
+        let detail: serde_json::Value = serde_json::from_slice(&detail_bytes)?;
+        assert_eq!(detail["review"]["id"].as_i64(), Some(review_id));
+        assert_eq!(detail["summary"]["finding_count"].as_i64(), Some(1));
+        assert_eq!(
+            detail["findings"][0]["message"].as_str(),
+            Some("lifecycle finding")
+        );
+
+        // Keep the queue tidy for the other DB-gated tests.
+        let _ = sqlx::query("UPDATE review_jobs SET status = 'done' WHERE id = $1")
+            .bind(job_id)
+            .execute(pool.as_pg())
+            .await;
+        stub.reset();
+        Ok(())
     }
 }

@@ -38,13 +38,14 @@ pub(crate) struct EffectiveReviewPolicy {
 impl EffectiveReviewPolicy {
     pub(crate) async fn load(
         pool: Option<&DbPool>,
+        organization_id: &str,
         repo: Option<&Repo>,
         options: ReviewOptions,
     ) -> Result<Self, sqlx::Error> {
         let (entries, defaults) = match (pool, repo) {
             (Some(pool), Some(repo)) => tokio::try_join!(
                 crate::db::config::get_all_config(pool),
-                review_defaults::for_repository(pool, repo.id)
+                review_defaults::for_repository(pool, organization_id, repo.id)
             )?,
             (Some(pool), None) => (crate::db::config::get_all_config(pool).await?, None),
             (None, _) => (Vec::new(), None),

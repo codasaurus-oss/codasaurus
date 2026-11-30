@@ -46,6 +46,7 @@ async fn oidc_identity_survives_email_changes_without_linking_existing_accounts(
     );
     let (invite, _) = db::invites::create_invite(
         &pool,
+        db::DEFAULT_ORGANIZATION_ID,
         Some(&email),
         "maintainer",
         "admin@example.test",
@@ -321,11 +322,12 @@ async fn webhook_delivery_dedup_persists() {
     let pool = test_pool().await;
     let id = format!("delivery-{}", uuid::Uuid::new_v4());
 
-    let sql =
-        "INSERT INTO webhook_deliveries (delivery_id) VALUES (?) ON CONFLICT(delivery_id) DO NOTHING";
+    let sql = "INSERT INTO webhook_deliveries (delivery_id, organization_id)
+         VALUES (?, ?::text::uuid) ON CONFLICT(delivery_id) DO NOTHING";
     let prepared = pool.prepare_sql(sql);
     let first = sqlx::query(&prepared)
         .bind(&id)
+        .bind(codasaurus::db::DEFAULT_ORGANIZATION_ID)
         .execute(pool.as_pg())
         .await
         .unwrap()
@@ -334,6 +336,7 @@ async fn webhook_delivery_dedup_persists() {
 
     let second = sqlx::query(&prepared)
         .bind(&id)
+        .bind(codasaurus::db::DEFAULT_ORGANIZATION_ID)
         .execute(pool.as_pg())
         .await
         .unwrap()
@@ -346,7 +349,8 @@ async fn review_state_sha_claim_is_exclusive() {
     use codasaurus::state::ShaClaim;
 
     let pool = test_pool().await;
-    let state = codasaurus::state::ReviewState::from_pool(&pool);
+    let state =
+        codasaurus::state::ReviewState::for_organization(&pool, db::DEFAULT_ORGANIZATION_ID);
     let repo = format!("owner/repo-{}", uuid::Uuid::new_v4().simple());
 
     let (first, second) = tokio::join!(
@@ -459,6 +463,7 @@ async fn invite_accept_creates_session_with_only_the_granted_capability() {
         .unwrap();
     let (_invite, raw) = db::invites::create_invite(
         &pool,
+        db::DEFAULT_ORGANIZATION_ID,
         Some(&unique_email("guest")),
         "viewer",
         &owner_email,
@@ -599,6 +604,7 @@ async fn review_policy_and_findings_survive_a_failed_rerun() {
     let full_name = format!("owner/repo-{}", uuid::Uuid::new_v4().simple());
     let repo = db::repos::create_repo(
         &pool,
+        db::DEFAULT_ORGANIZATION_ID,
         &db::models::RepoCreate {
             github_id: None,
             full_name,
@@ -682,9 +688,10 @@ async fn review_policy_and_findings_survive_a_failed_rerun() {
         stored_policy(next_id).await.unwrap(),
         ("failed".into(), changed)
     );
-    let remaining = db::reviews::get_findings_for_review(&pool, review_id)
-        .await
-        .unwrap();
+    let remaining =
+        db::reviews::get_findings_for_review(&pool, db::DEFAULT_ORGANIZATION_ID, review_id)
+            .await
+            .unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].severity, "info");
 
@@ -752,6 +759,7 @@ async fn viewer_repo_and_review_reads_go_through_policy() {
     let full_name = format!("owner/repo-{}", uuid::Uuid::new_v4().simple());
     let repo = db::repos::create_repo(
         &pool,
+        db::DEFAULT_ORGANIZATION_ID,
         &db::models::RepoCreate {
             github_id: None,
             full_name,
@@ -891,9 +899,10 @@ async fn viewer_repo_and_review_reads_go_through_policy() {
         .unwrap();
     let fingerprint = format!("{}:scope-proof", review.id);
     sqlx::query(
-        "INSERT INTO findings (review_id, fingerprint, file_path, severity, detector, message)
-         VALUES ($1, $2, 'src/lib.rs', 'info', 'scope-fixture', 'fixture')",
+        "INSERT INTO findings (organization_id, review_id, fingerprint, file_path, severity, detector, message)
+         VALUES ($1::text::uuid, $2, $3, 'src/lib.rs', 'info', 'scope-fixture', 'fixture')",
     )
+    .bind(codasaurus::db::DEFAULT_ORGANIZATION_ID)
     .bind(review.id)
     .bind(&fingerprint)
     .execute(pool.as_pg())
@@ -950,6 +959,7 @@ async fn unauthenticated_review_read_does_not_reveal_existence() {
     let pool = test_pool().await;
     let repo = db::repos::create_repo(
         &pool,
+        db::DEFAULT_ORGANIZATION_ID,
         &db::models::RepoCreate {
             github_id: None,
             full_name: format!("owner/repo-{}", uuid::Uuid::new_v4().simple()),

@@ -177,9 +177,9 @@ async fn fetch_github_state(
 ) -> (bool, usize, bool) {
     let mut failing_ci = false;
     if !head_sha.is_empty() {
-        let url = format!(
-            "https://api.github.com/repos/{repo}/commits/{head_sha}/check-runs?per_page=20"
-        );
+        let url = crate::github_api::url(&format!(
+            "/repos/{repo}/commits/{head_sha}/check-runs?per_page=20"
+        ));
         if let Ok(v) = github_get::<serde_json::Value>(
             client,
             headers,
@@ -206,7 +206,9 @@ async fn fetch_github_state(
 
     let mut approvals = 0usize;
     let mut changes_requested = false;
-    let url = format!("https://api.github.com/repos/{repo}/pulls/{pr_number}/reviews?per_page=100");
+    let url = crate::github_api::url(&format!(
+        "/repos/{repo}/pulls/{pr_number}/reviews?per_page=100"
+    ));
     if let Ok(reviews) = github_get::<Vec<serde_json::Value>>(
         client,
         headers,

@@ -3,18 +3,13 @@ use crate::detectors::Finding;
 
 pub(crate) fn severity_at_least(sev: &str, min: &str) -> bool {
     fn rank(s: &str) -> u8 {
-        match s {
-            "blocking" => 3,
-            "warning" => 2,
-            "info" => 1,
-            other => {
-                tracing::warn!(
-                    severity = other,
-                    "unknown finding severity; treating as lowest tier"
-                );
-                1
-            }
+        if !matches!(s, "blocking" | "warning" | "info") {
+            tracing::warn!(
+                severity = s,
+                "unknown finding severity; treating as lowest tier"
+            );
         }
+        crate::severity::severity_rank(s)
     }
     rank(sev) >= rank(min)
 }
@@ -72,11 +67,7 @@ pub(crate) fn merge_vulnerability_findings(
         let max_sev: &str = group
             .iter()
             .map(|f| f.severity)
-            .max_by_key(|s| match *s {
-                "blocking" => 3,
-                "warning" => 2,
-                _ => 1,
-            })
+            .max_by_key(|s| crate::severity::severity_rank(s))
             .unwrap_or("info");
         let cve_list: Vec<&str> = group
             .iter()
@@ -239,6 +230,14 @@ mod tests {
     }
 
     #[test]
+    fn severity_at_least_is_high_is_severe() {
+        assert!(severity_at_least("blocking", "info"));
+        assert!(!severity_at_least("info", "blocking"));
+        assert!(severity_at_least("unknown", "info"));
+        assert!(severity_at_least("info", "unknown"));
+    }
+
+    #[test]
     fn merge_vulns_collapses_same_line() {
         let findings = vec![
             f(
@@ -292,6 +291,31 @@ mod tests {
         ];
         let merged = merge_vulnerability_findings(&findings);
         assert_eq!(merged.len(), 2); // different files, NOT merged
+    }
+
+    #[test]
+    fn merge_vulnerability_findings_keeps_more_severe_tier() {
+        let findings = vec![
+            f(
+                "vulnerabilities",
+                "warning",
+                "x.json",
+                1,
+                "CVE-1: d1",
+                Some("Up `lodash`"),
+            ),
+            f(
+                "vulnerabilities",
+                "blocking",
+                "x.json",
+                1,
+                "CVE-2: d2",
+                Some("Up `zod`"),
+            ),
+        ];
+        let merged = merge_vulnerability_findings(&findings);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].severity, "blocking");
     }
 
     #[test]

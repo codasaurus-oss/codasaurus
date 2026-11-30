@@ -55,6 +55,12 @@ impl ApiError {
         ApiError::Internal("Internal server error".into())
     }
 
+    /// Log the real cause server-side and return a fixed, safe public message.
+    pub fn upstream(public: &'static str, err: impl std::fmt::Display) -> Self {
+        tracing::error!(error = %err, "upstream or database operation failed");
+        ApiError::BadRequest(public.into())
+    }
+
     pub fn not_found(msg: impl Into<String>) -> Self {
         ApiError::NotFound(msg.into())
     }
@@ -81,5 +87,26 @@ impl ApiError {
 
     pub fn too_many_requests_after(msg: impl Into<String>, retry_after_secs: u64) -> Self {
         ApiError::TooManyRequests(msg.into(), retry_after_secs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn upstream_error_never_echoes_internal_detail() {
+        let resp = ApiError::upstream(
+            "Could not reach Jira",
+            "SENTINEL_DO_NOT_LEAK github_pat_abc",
+        )
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(body, r#"{"error":"Could not reach Jira"}"#);
+        assert!(!body.contains("SENTINEL_DO_NOT_LEAK"));
     }
 }

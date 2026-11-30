@@ -1,6 +1,6 @@
 //! GitHub installation ownership and lifecycle.
 
-use super::{DbPool, DEFAULT_ORGANIZATION_ID};
+use super::DbPool;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InstallationStatus {
@@ -19,30 +19,155 @@ impl InstallationStatus {
     }
 }
 
-/// Register an installation from the configured GitHub App without replacing
-/// an existing owner. Callers must verify the installation source.
-pub async fn claim_default(pool: &DbPool, installation_id: i64) -> Result<bool, sqlx::Error> {
-    if installation_id <= 0 {
-        return Ok(false);
-    }
-    if let Some(active) = active_default(pool, installation_id).await? {
-        return Ok(active);
-    }
-    sqlx::query(
-        "INSERT INTO github_installations (id, organization_id)
-         VALUES ($1, $2::text::uuid) ON CONFLICT (id) DO NOTHING",
+async fn tombstoned(pool: &DbPool, installation_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM installation_tombstones WHERE installation_id = $1)",
     )
     .bind(installation_id)
-    .bind(DEFAULT_ORGANIZATION_ID)
-    .execute(pool.as_pg())
-    .await?;
-    Ok(active_default(pool, installation_id)
-        .await?
-        .unwrap_or(false))
+    .fetch_one(pool.as_pg())
+    .await
 }
 
-async fn active_default(pool: &DbPool, installation_id: i64) -> Result<Option<bool>, sqlx::Error> {
-    active_for_organization(pool, DEFAULT_ORGANIZATION_ID, installation_id).await
+/// Claim an installation for an organization. The first verified owner wins:
+/// an existing row owned by another organization (or a tombstoned id) is
+/// refused rather than reassigned. Returns whether this organization owns it.
+pub async fn claim_for_organization(
+    pool: &DbPool,
+    organization_id: &str,
+    installation_id: i64,
+) -> Result<bool, sqlx::Error> {
+    if installation_id <= 0 || tombstoned(pool, installation_id).await? {
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO github_installations (id, organization_id, status)
+         VALUES ($1, $2::text::uuid, 'active') ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(installation_id)
+    .bind(organization_id)
+    .execute(pool.as_pg())
+    .await?;
+    let owner: Option<(String, String)> = sqlx::query_as(
+        "SELECT organization_id::text, status FROM github_installations WHERE id = $1",
+    )
+    .bind(installation_id)
+    .fetch_optional(pool.as_pg())
+    .await?;
+    Ok(matches!(
+        owner,
+        Some((owner, status)) if owner == organization_id && status != "removed"
+    ))
+}
+
+/// One-time install-claim state. The token travels as GitHub's `state`
+/// parameter and is consumed by [`claim_with_token`].
+pub(crate) async fn create_claim_token(
+    pool: &DbPool,
+    organization_id: &str,
+    requested_by: i64,
+) -> Result<String, sqlx::Error> {
+    let token = super::invites::generate_raw_token();
+    sqlx::query(
+        "INSERT INTO installation_claim_tokens (token, organization_id, requested_by, expires_at)
+         VALUES ($1, $2::text::uuid, $3, NOW() + INTERVAL '10 minutes')",
+    )
+    .bind(&token)
+    .bind(organization_id)
+    .bind(requested_by)
+    .execute(pool.as_pg())
+    .await?;
+    Ok(token)
+}
+
+/// Result of a verified claim attempt.
+pub(crate) enum ClaimOutcome {
+    /// This organization owns the installation.
+    Claimed,
+    /// The token is unknown, expired, or already used.
+    TokenUnusable,
+    /// The token was issued to a different organization.
+    OrganizationMismatch,
+    /// A provider event already marked the installation removed or suspended.
+    Tombstoned,
+    /// Another organization claimed the installation first.
+    OwnedByAnotherOrganization,
+}
+
+/// Bind a verified installation to the organization named by a claim token, in
+/// one transaction. The first verified owner is final: an existing row owned
+/// by another organization is reported, never reassigned.
+pub(crate) async fn claim_with_token(
+    pool: &DbPool,
+    organization_id: &str,
+    installation_id: i64,
+    token: &str,
+) -> Result<ClaimOutcome, sqlx::Error> {
+    let mut tx = pool.as_pg().begin().await?;
+    let token_organization: Option<String> = sqlx::query_scalar(
+        "SELECT organization_id::text FROM installation_claim_tokens
+         WHERE token = $1 AND consumed_at IS NULL AND expires_at > NOW()
+         FOR UPDATE",
+    )
+    .bind(token)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(token_organization) = token_organization else {
+        return Ok(ClaimOutcome::TokenUnusable);
+    };
+    if token_organization != organization_id {
+        return Ok(ClaimOutcome::OrganizationMismatch);
+    }
+
+    let tombstoned: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM installation_tombstones WHERE installation_id = $1)",
+    )
+    .bind(installation_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let outcome = if tombstoned {
+        ClaimOutcome::Tombstoned
+    } else {
+        sqlx::query(
+            "INSERT INTO github_installations (id, organization_id, status)
+             VALUES ($1, $2::text::uuid, 'active') ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(installation_id)
+        .bind(organization_id)
+        .execute(&mut *tx)
+        .await?;
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT organization_id::text FROM github_installations WHERE id = $1",
+        )
+        .bind(installation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match owner {
+            Some(owner) if owner != organization_id => ClaimOutcome::OwnedByAnotherOrganization,
+            _ => ClaimOutcome::Claimed,
+        }
+    };
+
+    sqlx::query("UPDATE installation_claim_tokens SET consumed_at = NOW() WHERE token = $1")
+        .bind(token)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+/// The organization that owns an active installation, or `None` when it is
+/// unknown, suspended, or removed. This is the verified root for webhook paths.
+pub(crate) async fn owner_organization(
+    pool: &DbPool,
+    installation_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT organization_id::text FROM github_installations
+         WHERE id = $1 AND status = 'active'",
+    )
+    .bind(installation_id)
+    .fetch_optional(pool.as_pg())
+    .await
 }
 
 pub(crate) async fn active_for_organization(
@@ -80,8 +205,9 @@ pub async fn deactivate_detached_repositories(
     Ok(result.rows_affected())
 }
 
-/// Persist a signed event for the recorded owner. Unknown installations still
-/// get a default-workspace tombstone so late registration cannot undo removal.
+/// Persist a signed event for the recorded owner. Unknown installations are
+/// tombstoned globally instead of being attributed to a workspace, so a late
+/// provider event cannot revive an installation nobody claimed.
 pub(crate) async fn record_status(
     pool: &DbPool,
     installation_id: i64,
@@ -91,22 +217,37 @@ pub(crate) async fn record_status(
         return Ok(false);
     }
     let mut tx = pool.as_pg().begin().await?;
-    let owner: Option<String> = sqlx::query_scalar(
-        "INSERT INTO github_installations (id, organization_id, status)
-         VALUES ($1, $2::text::uuid, $3)
-         ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status
-         WHERE github_installations.status <> 'removed'
-           AND github_installations.status <> EXCLUDED.status
-         RETURNING organization_id::text",
+    let existing: Option<(String, String)> = sqlx::query_as(
+        "SELECT organization_id::text, status FROM github_installations WHERE id = $1",
     )
     .bind(installation_id)
-    .bind(DEFAULT_ORGANIZATION_ID)
-    .bind(status.as_str())
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(owner) = owner else {
+    let Some((owner, current)) = existing else {
+        if status != InstallationStatus::Active {
+            sqlx::query(
+                "INSERT INTO installation_tombstones (installation_id, status) VALUES ($1, $2)
+                 ON CONFLICT (installation_id) DO UPDATE SET status = EXCLUDED.status,
+                     recorded_at = NOW()
+                 WHERE installation_tombstones.status <> 'removed'",
+            )
+            .bind(installation_id)
+            .bind(status.as_str())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         return Ok(false);
     };
+    if current == "removed" || current == status.as_str() {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    sqlx::query("UPDATE github_installations SET status = $2 WHERE id = $1")
+        .bind(installation_id)
+        .bind(status.as_str())
+        .execute(&mut *tx)
+        .await?;
     if status == InstallationStatus::Removed {
         sqlx::query(
             "UPDATE repos SET active = FALSE, updated_at = NOW()
@@ -136,6 +277,7 @@ pub(crate) async fn record_status(
 
 #[cfg(test)]
 mod tests {
+    use super::super::DEFAULT_ORGANIZATION_ID;
     use super::*;
 
     #[tokio::test]
@@ -156,7 +298,7 @@ mod tests {
         .bind(&organization)
         .execute(pool.as_pg())
         .await?;
-        assert!(!claim_default(&pool, id).await?);
+        assert!(!claim_for_organization(&pool, DEFAULT_ORGANIZATION_ID, id).await?);
         assert!(record_status(&pool, id, InstallationStatus::Suspended).await?);
         let audit_owner: String = sqlx::query_scalar(
             "SELECT organization_id::text FROM audit_log
@@ -181,21 +323,77 @@ mod tests {
             .await
             .unwrap();
         let id = (uuid::Uuid::new_v4().as_u128() & i64::MAX as u128) as i64;
-        assert!(claim_default(&pool, id).await.unwrap());
+        assert!(claim_for_organization(&pool, DEFAULT_ORGANIZATION_ID, id)
+            .await
+            .unwrap());
         assert!(record_status(&pool, id, InstallationStatus::Suspended)
             .await
             .unwrap());
-        assert!(!claim_default(&pool, id).await.unwrap());
+        assert_eq!(
+            active_for_organization(&pool, DEFAULT_ORGANIZATION_ID, id)
+                .await
+                .unwrap(),
+            Some(false)
+        );
         assert!(record_status(&pool, id, InstallationStatus::Active)
             .await
             .unwrap());
-        assert!(claim_default(&pool, id).await.unwrap());
+        assert!(claim_for_organization(&pool, DEFAULT_ORGANIZATION_ID, id)
+            .await
+            .unwrap());
         assert!(record_status(&pool, id, InstallationStatus::Removed)
             .await
             .unwrap());
         assert!(!record_status(&pool, id, InstallationStatus::Active)
             .await
             .unwrap());
-        assert!(!claim_default(&pool, id).await.unwrap());
+        assert!(!claim_for_organization(&pool, DEFAULT_ORGANIZATION_ID, id)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn unknown_installation_is_tombstoned_and_cannot_be_claimed() {
+        let pool = super::super::create_pool(&super::super::test_database_url())
+            .await
+            .unwrap();
+        let id = (uuid::Uuid::new_v4().as_u128() & i64::MAX as u128) as i64;
+        assert!(!record_status(&pool, id, InstallationStatus::Suspended)
+            .await
+            .unwrap());
+        assert!(!claim_for_organization(&pool, DEFAULT_ORGANIZATION_ID, id)
+            .await
+            .unwrap());
+        let slug = format!("tombstone-{}", uuid::Uuid::new_v4().simple());
+        let organization: String = sqlx::query_scalar(
+            "INSERT INTO organizations (slug, name) VALUES ($1, $1) RETURNING id::text",
+        )
+        .bind(&slug)
+        .fetch_one(pool.as_pg())
+        .await
+        .unwrap();
+        assert!(!claim_for_organization(&pool, &organization, id)
+            .await
+            .unwrap());
+        let tombstone: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM installation_tombstones WHERE installation_id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool.as_pg())
+        .await
+        .unwrap();
+        assert_eq!(tombstone.as_deref(), Some("suspended"));
+        let claimed: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM github_installations WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool.as_pg())
+                .await
+                .unwrap();
+        assert_eq!(claimed, None);
+        sqlx::query("DELETE FROM installation_tombstones WHERE installation_id = $1")
+            .bind(id)
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
     }
 }

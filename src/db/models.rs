@@ -61,13 +61,6 @@ pub struct ReviewCreate {
     pub pr_head_sha: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
-pub struct ReviewUpdate {
-    pub status: Option<String>,
-    pub summary_json: Option<String>,
-    pub completed_at: Option<DateTime<Utc>>,
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone, FromRow)]
 pub struct Finding {
     pub id: i64,

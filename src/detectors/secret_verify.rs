@@ -27,7 +27,7 @@ pub fn verify_secret(pattern_name: &str, value: &str) -> Option<bool> {
 async fn verify_github_token(token: &str) -> Option<bool> {
     let client = registry::async_client().ok()?;
     let resp = client
-        .get("https://api.github.com/user")
+        .get(crate::github_api::url("/user"))
         .header("Authorization", format!("token {token}"))
         .header("User-Agent", "codasaurus-secret-verify")
         .timeout(Duration::from_secs(5))

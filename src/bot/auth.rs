@@ -19,9 +19,10 @@ static GITHUB_CLIENT: LazyLock<anyhow::Result<reqwest::Client>> = LazyLock::new(
 
 pub async fn get_installation_token(
     config: &BotConfig,
+    organization_id: &str,
     installation_id: Option<i64>,
 ) -> Result<String> {
-    get_owned_installation_token(config, crate::db::DEFAULT_ORGANIZATION_ID, installation_id).await
+    get_owned_installation_token(config, organization_id, installation_id).await
 }
 
 pub(super) async fn get_owned_installation_token(
@@ -63,9 +64,9 @@ pub(crate) async fn exchange_installation_token(
         &is_reqwest_error_retryable,
         || async {
             let request = client
-                .post(format!(
-                    "https://api.github.com/app/installations/{installation_id}/access_tokens"
-                ))
+                .post(crate::github_api::url(&format!(
+                    "/app/installations/{installation_id}/access_tokens"
+                )))
                 .header("Authorization", &jwt_auth)
                 .header("Accept", "application/vnd.github+json")
                 .header(

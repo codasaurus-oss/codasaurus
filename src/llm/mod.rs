@@ -42,7 +42,11 @@ fn mcp_tool_descriptor(server: &crate::mcp::McpServerSpec) -> serde_json::Value 
 }
 
 /// Minimal gateway probe for the setup wizard. One chat call, no budget gate.
+/// Fail-closed: refuses before any HTTP client when offline / air-gap mode is on.
 pub async fn check_connection(config: &LlmConfig) -> Result<()> {
+    if crate::bot::offline::offline_mode_from_env_and_db(None) {
+        return Err(config::LlmBlock::Offline.into());
+    }
     let body = json!({
         "model": config.model,
         "messages": [{"role": "user", "content": "Reply with ok"}],
@@ -331,6 +335,8 @@ mod tests {
     use super::client::truncate_to_sentence;
     use super::*;
 
+    static OFFLINE_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn parses_judge_verdicts_json() {
         let raw = r#"{"verdicts":[{"index":0,"confidence":4,"rationale":"real vuln"},{"index":2,"confidence":1,"rationale":"noise"}]}"#;
@@ -398,6 +404,7 @@ mod tests {
 
     #[tokio::test]
     async fn offline_mode_blocks_llm_config_without_pool() {
+        let _g = OFFLINE_ENV_LOCK.lock().await;
         let prev = std::env::var("CODASAURUS_OFFLINE").ok();
         std::env::set_var("CODASAURUS_OFFLINE", "1");
         let cfg = LlmConfig::from_db_or_env(None).await;
@@ -406,6 +413,33 @@ mod tests {
             None => std::env::remove_var("CODASAURUS_OFFLINE"),
         }
         assert!(cfg.is_none(), "offline must fail-closed for LLM");
+    }
+
+    #[tokio::test]
+    async fn check_connection_refuses_when_offline_without_network() {
+        let _g = OFFLINE_ENV_LOCK.lock().await;
+        let prev = std::env::var("CODASAURUS_OFFLINE").ok();
+        std::env::set_var("CODASAURUS_OFFLINE", "1");
+        let config = LlmConfig {
+            api_key: "test-key".into(),
+            model: "test-model".into(),
+            text_model: String::new(),
+            max_tokens: 10,
+            temperature: 0.0,
+            base_url: "http://127.0.0.1:1/v1".into(),
+            embedding_model: String::new(),
+        };
+        let err = check_connection(&config)
+            .await
+            .expect_err("offline mode must refuse before any HTTP call");
+        match prev {
+            Some(v) => std::env::set_var("CODASAURUS_OFFLINE", v),
+            None => std::env::remove_var("CODASAURUS_OFFLINE"),
+        }
+        assert_eq!(
+            err.downcast_ref::<crate::llm::config::LlmBlock>(),
+            Some(&crate::llm::config::LlmBlock::Offline)
+        );
     }
 
     #[test]

@@ -58,6 +58,7 @@ fn scoped_audit_query<'a>(
 
 pub async fn log_event(
     pool: &DbPool,
+    organization_id: &str,
     event_type: &str,
     actor: Option<&str>,
     target_type: Option<&str>,
@@ -65,7 +66,9 @@ pub async fn log_event(
 ) {
     if let Err(error) = db_execute!(
         pool,
-        "INSERT INTO audit_log (event_type, actor, target_type, target_id) VALUES (?, ?, ?, ?)",
+        "INSERT INTO audit_log (organization_id, event_type, actor, target_type, target_id)
+         VALUES (?::text::uuid, ?, ?, ?, ?)",
+        organization_id,
         event_type,
         actor,
         target_type,

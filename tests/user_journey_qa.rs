@@ -125,6 +125,7 @@ async fn seed_repo(pool: &db::DbPool) -> db::models::Repo {
     let name = unique("qa-repo");
     db::repos::create_repo(
         pool,
+        db::DEFAULT_ORGANIZATION_ID,
         &db::models::RepoCreate {
             github_id: Some((uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64),
             full_name: format!("acme/{name}"),
@@ -158,8 +159,19 @@ async fn seed_review(pool: &db::DbPool, repo_id: i64) -> db::models::Review {
 
 async fn queue_recovery_journey(pool: &db::DbPool) -> anyhow::Result<()> {
     let repo = unique("acme/qa-queue");
-    let id =
-        bot::queue::enqueue_with_priority(pool, &repo, 7, "qa-sha", None, "opened", -100).await?;
+    let id = bot::queue::enqueue_with_priority(
+        pool,
+        bot::queue::NewReviewJob {
+            organization_id: db::DEFAULT_ORGANIZATION_ID,
+            repo: &repo,
+            pr_number: 7,
+            head_sha: "qa-sha",
+            installation_id: None,
+            action: "opened",
+        },
+        -100,
+    )
+    .await?;
     let first = bot::queue::claim_next(pool, 600)
         .await?
         .expect("queued QA job");
@@ -177,7 +189,7 @@ async fn queue_recovery_journey(pool: &db::DbPool) -> anyhow::Result<()> {
     assert_eq!(second.id, id);
     let outcome = bot::queue::mark_failed(pool, id, &second.lease_id, "terminal", 5, 5).await?;
     assert_eq!(outcome, bot::queue::Outcome::Dead);
-    assert!(bot::queue::replay_dead_job(pool, id).await?);
+    assert!(bot::queue::replay_dead_job(pool, db::DEFAULT_ORGANIZATION_ID, id).await?);
     let status: String = sqlx::query_scalar("SELECT status FROM review_jobs WHERE id = $1")
         .bind(id)
         .fetch_one(pool.as_pg())

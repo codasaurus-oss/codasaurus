@@ -1,4 +1,4 @@
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, put};
 use axum::{Json, Router};
@@ -14,6 +14,8 @@ pub(super) fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(list).post(create))
         .route("/active", put(switch))
+        .route("/settings", get(get_settings))
+        .route("/settings/{key}", put(set_setting))
 }
 
 #[utoipa::path(get, path = "/api/organizations", tag = "organizations", responses((status = 200, description = "Memberships and active organization")))]
@@ -93,4 +95,42 @@ pub(super) async fn switch(
         return Err(ApiError::not_found("Organization not found"));
     }
     Ok(Json(json!({ "active_organization_id": id })))
+}
+
+#[utoipa::path(get, path = "/api/organizations/settings", tag = "organizations", responses((status = 200, description = "Organization settings"), (status = 401, description = "Authentication required")))]
+pub(super) async fn get_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let access = require_organization(&state.pool, &headers, MinRole::Owner).await?;
+    let entries = db::organizations::list_settings(&state.pool, &access.organization_id).await?;
+    let mut settings = serde_json::Map::new();
+    for (key, value) in entries {
+        let value = super::settings::mask_if_sensitive(&key, value);
+        settings.insert(key, json!(value));
+    }
+    Ok(Json(json!({ "settings": settings })))
+}
+
+#[utoipa::path(put, path = "/api/organizations/settings/{key}", tag = "organizations", params(("key" = String, Path, description = "Setting key")), responses((status = 200, description = "Organization setting saved"), (status = 401, description = "Authentication required")))]
+pub(super) async fn set_setting(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Json(body): Json<super::settings::SetSettingBody>,
+) -> Result<Json<Value>, ApiError> {
+    let access = require_organization(&state.pool, &headers, MinRole::Owner).await?;
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(ApiError::bad_request("Setting key must not be empty"));
+    }
+    db::organizations::set_setting(&state.pool, &access.organization_id, key, &body.value).await?;
+    db::audit::log_organization_setting(
+        &state.pool,
+        &access.organization_id,
+        &access.user.email,
+        key,
+    )
+    .await;
+    Ok(Json(json!({ "status": "ok", "key": key })))
 }

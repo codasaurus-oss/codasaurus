@@ -165,6 +165,7 @@ pub(crate) async fn upsert_server(
 
     db::audit::log_event(
         &state.pool,
+        db::DEFAULT_ORGANIZATION_ID,
         "mcp.server_updated",
         Some(&actor.email),
         Some(&id),
@@ -206,6 +207,7 @@ pub(crate) async fn delete_server(
 
     db::audit::log_event(
         &state.pool,
+        db::DEFAULT_ORGANIZATION_ID,
         "mcp.server_removed",
         Some(&actor.email),
         Some(&id),
@@ -244,10 +246,10 @@ pub(crate) async fn test_server(
 
     mcp::client::initialize(&base_url, &api_key)
         .await
-        .map_err(|e| ApiError::bad_request(format!("MCP initialize failed: {e}")))?;
+        .map_err(|e| ApiError::upstream("Could not initialize the MCP server", e))?;
     let tools = mcp::client::tools_list(&base_url, &api_key)
         .await
-        .map_err(|e| ApiError::bad_request(format!("MCP tools/list failed: {e}")))?;
+        .map_err(|e| ApiError::upstream("Could not list MCP tools", e))?;
 
     Ok(Json(json!({
         "status": "ok",

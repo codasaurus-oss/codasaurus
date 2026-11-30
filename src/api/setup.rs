@@ -545,11 +545,12 @@ pub(crate) async fn setup_database(
     match provider.as_str() {
         "postgres" | "" => {
             // Always verify the live pool first (Compose / env boots).
-            state
-                .pool
-                .ping()
-                .await
-                .map_err(|e| ApiError::bad_request(format!("Live Postgres ping failed: {e}")))?;
+            state.pool.ping().await.map_err(|e| {
+                ApiError::upstream(
+                    "Could not connect to the database with the supplied settings",
+                    e,
+                )
+            })?;
 
             let mut message = "Connected to PostgreSQL".to_string();
 
@@ -567,18 +568,16 @@ pub(crate) async fn setup_database(
                     .map_err(ApiError::bad_request)?;
                 let test_pool = sqlx::PgPool::connect(&db_url)
                     .await
-                    .map_err(|e| ApiError::bad_request(format!("Cannot connect: {e}")))?;
+                    .map_err(|e| ApiError::upstream("Could not connect to the database", e))?;
                 sqlx::query_scalar::<_, i32>("SELECT 1")
                     .fetch_one(&test_pool)
                     .await
-                    .map_err(|e| ApiError::bad_request(format!("Test query failed: {e}")))?;
+                    .map_err(|e| ApiError::upstream("Database connection test failed", e))?;
                 test_pool.close().await;
                 // Do not persist credentials in app_config — use DATABASE_URL env.
                 message =
                     "Postgres URL validated (not stored; set DATABASE_URL for the server)".into();
             }
-
-            db::config::set_config(&state.pool, "database_provider", "postgres").await?;
 
             Ok(Json(SetupResponse {
                 status: "ok".into(),
@@ -938,9 +937,21 @@ pub(crate) async fn setup_llm(
         None
     };
 
+    let offline_probe_blocked = test_passed == Some(false)
+        && provider != "disabled"
+        && crate::bot::offline::offline_mode_from_env_and_db(None);
+    let message = if offline_probe_blocked {
+        Some(
+            "LLM configuration saved, but offline / air-gap mode is on; the gateway probe was not run."
+                .into(),
+        )
+    } else {
+        llm_saved_message(test_passed)
+    };
+
     Ok(Json(SetupResponse {
         status: "ok".into(),
-        message: llm_saved_message(test_passed),
+        message,
         test_passed,
     }))
 }
@@ -963,6 +974,9 @@ fn llm_saved_message(test_passed: Option<bool>) -> Option<String> {
 async fn test_llm_connection(provider: &str) -> Result<Option<bool>, ApiError> {
     if provider == "disabled" {
         return Ok(Some(true));
+    }
+    if crate::bot::offline::offline_mode_from_env_and_db(None) {
+        return Ok(Some(false));
     }
     let Some(config) = crate::llm::LlmConfig::from_env() else {
         return Ok(Some(false));
@@ -1121,6 +1135,7 @@ pub(crate) async fn github_manifest_page(
     headers: axum::http::HeaderMap,
     Query(params): Query<ManifestPageQuery>,
 ) -> Result<impl axum::response::IntoResponse, ApiError> {
+    require_setup_open_or_operator(&state, &headers).await?;
     use axum::http::{header, StatusCode};
     use axum::response::Html;
 
@@ -1218,6 +1233,7 @@ pub(crate) async fn github_manifest_url(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    require_setup_open_or_operator(&state, &headers).await?;
     let public_url = resolve_public_url(&state, &headers).await;
     Ok(Json(build_manifest(&public_url)))
 }
@@ -1233,17 +1249,17 @@ pub(crate) async fn setup_github(
 
     // Validate credentials by generating an RS256 JWT and hitting the GitHub API
     let token = github_jwt::create_app_jwt(&body.app_id, &body.private_key)
-        .map_err(|e| ApiError::bad_request(format!("Invalid GitHub App credentials: {e}")))?;
+        .map_err(|e| ApiError::upstream("Invalid GitHub App credentials", e))?;
 
     let client = http_client(10)?;
 
     let resp = client
-        .get("https://api.github.com/app")
+        .get(crate::github_api::url("/app"))
         .header("Authorization", format!("Bearer {token}"))
         .header("User-Agent", "codasaurus")
         .send()
         .await
-        .map_err(|e| ApiError::bad_request(format!("GitHub API request failed: {e}")))?;
+        .map_err(|e| ApiError::upstream("Could not reach the GitHub API", e))?;
 
     let test_passed = resp.status().is_success();
     if !test_passed {
@@ -1298,7 +1314,7 @@ pub(crate) async fn setup_github(
         host,
         port,
     });
-    bot::ensure_review_worker(state.pool.clone());
+    bot::ensure_review_worker(state.pool.clone(), bot::shutdown_receiver());
 
     Ok(Json(SetupResponse {
         status: "ok".into(),
@@ -1480,7 +1496,7 @@ pub(crate) async fn github_callback(
     consume_github_manifest_state(&state.redis, body.state.as_deref(), &headers).await?;
     let client = http_client(30)?;
 
-    let mut endpoint = url::Url::parse("https://api.github.com/app-manifests")
+    let mut endpoint = url::Url::parse(&crate::github_api::url("/app-manifests"))
         .map_err(ApiError::internal_error)?;
     endpoint
         .path_segments_mut()
@@ -1492,7 +1508,7 @@ pub(crate) async fn github_callback(
         .header("User-Agent", "codasaurus")
         .send()
         .await
-        .map_err(|e| ApiError::bad_request(format!("GitHub API request failed: {e}")))?;
+        .map_err(|e| ApiError::upstream("Could not reach the GitHub API", e))?;
 
     if !resp.status().is_success() {
         return Err(github_conversion_error(resp.status()));
@@ -1501,7 +1517,7 @@ pub(crate) async fn github_callback(
     let data: serde_json::Value = resp
         .json()
         .await
-        .map_err(|e| ApiError::bad_request(format!("Invalid GitHub response: {e}")))?;
+        .map_err(|e| ApiError::upstream("GitHub returned an unexpected response", e))?;
 
     let app_id = data["id"]
         .as_i64()
@@ -1550,7 +1566,7 @@ pub(crate) async fn github_callback(
         port,
     });
     // Wizard-first installs often boot without credentials; start workers now if not yet running.
-    bot::ensure_review_worker(state.pool.clone());
+    bot::ensure_review_worker(state.pool.clone(), bot::shutdown_receiver());
 
     let install_url = format!("https://github.com/apps/{slug}/installations/new");
 

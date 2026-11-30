@@ -51,11 +51,6 @@ pub(crate) async fn sync_repos(
     let access =
         super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Maintainer)
             .await?;
-    if access.organization_id != db::DEFAULT_ORGANIZATION_ID {
-        return Err(ApiError::forbidden(
-            "Connect an installation for this organization first",
-        ));
-    }
     let (app_id, private_key) = super::github_app_credentials(&state.pool)
         .await
         .ok_or_else(|| ApiError::bad_request("No GitHub App configured"))?;
@@ -82,7 +77,12 @@ pub(crate) async fn sync_repos(
     let mut repository_conflict = false;
     for installation in &installations {
         if installation.suspended_at.is_some()
-            || !db::installations::claim_default(&state.pool, installation.id).await?
+            || !db::installations::claim_for_organization(
+                &state.pool,
+                &access.organization_id,
+                installation.id,
+            )
+            .await?
         {
             unavailable = true;
             continue;
@@ -91,9 +91,14 @@ pub(crate) async fn sync_repos(
             Ok(Some((repos, has_more))) => {
                 reachable_installations += 1;
                 unavailable |= has_more;
-                let (synced, conflict) =
-                    sync_installation_repos(&state, installation.id, &repos, sync_started_at)
-                        .await?;
+                let (synced, conflict) = sync_installation_repos(
+                    &state,
+                    &access.organization_id,
+                    installation.id,
+                    &repos,
+                    sync_started_at,
+                )
+                .await?;
                 total += synced;
                 repository_conflict |= conflict;
             }
@@ -142,7 +147,7 @@ where
     Fut: std::future::Future<Output = Result<(Vec<Installation>, Option<String>), ApiError>>,
 {
     let mut installations = Vec::new();
-    let mut next = Some("https://api.github.com/app/installations?per_page=100".to_owned());
+    let mut next = Some(crate::github_api::url("/app/installations?per_page=100"));
     for _ in 0..10 {
         let Some(url) = next.take() else { break };
         match fetch_page(url).await {
@@ -162,6 +167,7 @@ where
 
 async fn sync_installation_repos(
     state: &AppState,
+    organization_id: &str,
     inst_id: i64,
     repos: &[serde_json::Value],
     sync_started_at: chrono::DateTime<chrono::Utc>,
@@ -183,7 +189,7 @@ async fn sync_installation_repos(
             })
         })
         .collect();
-    let synced = db::repos::upsert_repos(&state.pool, &creates, sync_started_at)
+    let synced = db::repos::upsert_repos(&state.pool, organization_id, &creates, sync_started_at)
         .await?
         .try_into()
         .unwrap_or(usize::MAX);
@@ -200,13 +206,13 @@ async fn installation_repos(
     let token_resp: serde_json::Value = github_post(
         client,
         jwt_headers,
-        &format!("https://api.github.com/app/installations/{inst_id}/access_tokens"),
+        &crate::github_api::url(&format!("/app/installations/{inst_id}/access_tokens")),
         None,
         "sync_installation_token",
         &RetryConfig::api_default(),
     )
     .await
-    .map_err(|e| ApiError::bad_request(format!("Token request: {e}")))?;
+    .map_err(|e| ApiError::upstream("Could not obtain a GitHub installation token", e))?;
 
     let Some(token) = token_resp["token"].as_str() else {
         return Ok(None);
@@ -215,8 +221,9 @@ async fn installation_repos(
         github_api_headers(&format!("Bearer {token}")).map_err(ApiError::internal_error)?;
 
     let mut all_repos: Vec<serde_json::Value> = Vec::new();
-    let mut page_url: Option<String> =
-        Some("https://api.github.com/installation/repositories?per_page=100".into());
+    let mut page_url: Option<String> = Some(crate::github_api::url(
+        "/installation/repositories?per_page=100",
+    ));
     let mut pages = 0u32;
 
     while let Some(url) = page_url.take() {
@@ -254,12 +261,12 @@ async fn github_json_page<T: serde::de::DeserializeOwned>(
         client.get(url).headers(headers.clone())
     })
     .await
-    .map_err(|error| ApiError::bad_request(format!("GitHub request failed: {error}")))?;
+    .map_err(|error| ApiError::upstream("GitHub request failed", error))?;
     let next = next_github_link(response.headers());
     let data = response
         .json()
         .await
-        .map_err(|error| ApiError::bad_request(format!("Invalid GitHub response: {error}")))?;
+        .map_err(|error| ApiError::upstream("GitHub returned an unexpected response", error))?;
     Ok((data, next))
 }
 
@@ -270,10 +277,19 @@ pub(crate) async fn get_repo(
     headers: axum::http::HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (_user, repo) = super::rbac::require_repo_read(&state, &headers, id).await?;
-    let policy =
-        crate::bot::EffectiveReviewPolicy::load(Some(&state.pool), Some(&repo), Default::default())
+    let access =
+        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Viewer)
             .await?;
+    let repo = db::repos::get_organization_repo(&state.pool, &access.organization_id, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("Repo {id} not found")))?;
+    let policy = crate::bot::EffectiveReviewPolicy::load(
+        Some(&state.pool),
+        &access.organization_id,
+        Some(&repo),
+        Default::default(),
+    )
+    .await?;
     let mut payload = serde_json::to_value(repo).map_err(|error| {
         tracing::error!(%error, "could not serialize repository");
         ApiError::internal("Could not serialize repository")
@@ -354,8 +370,8 @@ mod tests {
             let page = requested.len();
             async move {
                 let (id, next) = match page {
-                    1 => (1, "https://api.github.com/app/installations?page=2"),
-                    2 => (2, "https://api.github.com/app/installations?page=3"),
+                    1 => (1, crate::github_api::url("/app/installations?page=2")),
+                    2 => (2, crate::github_api::url("/app/installations?page=3")),
                     _ => return Err(ApiError::bad_request("page unavailable")),
                 };
                 Ok((
@@ -363,7 +379,7 @@ mod tests {
                         id,
                         suspended_at: None,
                     }],
-                    Some(next.into()),
+                    Some(next),
                 ))
             }
         })
@@ -374,9 +390,9 @@ mod tests {
         assert_eq!(
             requested,
             [
-                "https://api.github.com/app/installations?per_page=100",
-                "https://api.github.com/app/installations?page=2",
-                "https://api.github.com/app/installations?page=3",
+                crate::github_api::url("/app/installations?per_page=100"),
+                crate::github_api::url("/app/installations?page=2"),
+                crate::github_api::url("/app/installations?page=3"),
             ]
         );
         assert_eq!(

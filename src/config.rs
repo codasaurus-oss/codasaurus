@@ -229,8 +229,6 @@ pub struct QualityGateCondition {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ConfidenceConfig {
     #[serde(default = "default_false")]
-    pub judge_tier1: bool,
-    #[serde(default = "default_false")]
     pub drop_ungrounded: bool,
 }
 
@@ -896,5 +894,11 @@ mod tests {
             ..IndexConfig::default()
         };
         assert_eq!(config.batch_size(), 100);
+    }
+
+    #[test]
+    fn legacy_confidence_key_is_ignored() {
+        let config: Config = toml::from_str("[confidence]\njudge_tier1 = true\n").unwrap();
+        assert!(!config.confidence.drop_ungrounded);
     }
 }
