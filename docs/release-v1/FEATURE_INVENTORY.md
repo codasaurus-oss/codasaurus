@@ -45,6 +45,8 @@
 | Human-approved external actions | ROADMAP ONLY | CAP-10/M4-04 require typed action proposals with human approval bound to exact args/expiry. | NONE | Checklist M4-04 Pending. |
 | Billing / plans / customer metering enforcement | ROADMAP ONLY | Proposal/product-program explicitly defer pricing/payment/subscriptions/invoicing/customer metering/billing enforcement ("not designed in the active architecture"; CAP-12 deferred boundary). `src/llm/cost.rs` records metrics only, not billing (reported). | NONE | Explicitly deferred by program docs; not a defect. |
 
+> Note: the dashboard does not consume `/api/github/{install-url,manage-url,resolve}`; they are an intentional external surface kept in OpenAPI and tests.
+
 ## Counts by class
 
 | Class | Count |
