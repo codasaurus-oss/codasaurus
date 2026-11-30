@@ -100,7 +100,15 @@ async fn start(
     let digest = Sha256::digest(verifier.as_bytes());
     let challenge = base64url(&digest);
     let oauth_state = base64url(uuid::Uuid::new_v4().as_bytes());
-    db::mcp_oauth::save_state(&state.pool, &oauth_state, owner, &id, &verifier).await?;
+    db::mcp_oauth::save_state(
+        &state.pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &oauth_state,
+        owner,
+        &id,
+        &verifier,
+    )
+    .await?;
     let redirect = format!(
         "{}/api/mcp/oauth/callback",
         std::env::var("PUBLIC_URL")

@@ -41,6 +41,7 @@ fn parse_hunk_start(s: &str) -> usize {
 /// Persist all changed-line rows for a PR in one statement.
 pub async fn save_pr_diff_lines_batch(
     pool: &DbPool,
+    organization_id: &str,
     repo_full_name: &str,
     pr_number: i64,
     files: &[(&str, &HashSet<usize>)],
@@ -58,11 +59,12 @@ pub async fn save_pr_diff_lines_batch(
         }
     }
     sqlx::query(
-        "INSERT INTO pr_diff_lines (repo_full_name, pr_number, file_path, line)
-         SELECT $1, $2, file_path, line
-         FROM UNNEST($3::text[], $4::bigint[]) AS t(file_path, line)
+        "INSERT INTO pr_diff_lines (organization_id, repo_full_name, pr_number, file_path, line)
+         SELECT $1::text::uuid, $2, $3, file_path, line
+         FROM UNNEST($4::text[], $5::bigint[]) AS t(file_path, line)
          ON CONFLICT (repo_full_name, pr_number, file_path, line) DO NOTHING",
     )
+    .bind(organization_id)
     .bind(repo_full_name)
     .bind(pr_number)
     .bind(paths)

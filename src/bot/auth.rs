@@ -19,9 +19,10 @@ static GITHUB_CLIENT: LazyLock<anyhow::Result<reqwest::Client>> = LazyLock::new(
 
 pub async fn get_installation_token(
     config: &BotConfig,
+    organization_id: &str,
     installation_id: Option<i64>,
 ) -> Result<String> {
-    get_owned_installation_token(config, crate::db::DEFAULT_ORGANIZATION_ID, installation_id).await
+    get_owned_installation_token(config, organization_id, installation_id).await
 }
 
 pub(super) async fn get_owned_installation_token(

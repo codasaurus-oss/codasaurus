@@ -24,9 +24,17 @@ async fn queue_recovers_null_leases_and_reports_lost_leases() {
         .await;
 
     let repo = format!("acme/lease-null-{}", uuid::Uuid::new_v4().simple());
-    let id = queue::enqueue(&pool, &repo, 92, "nulllease", None, "opened")
-        .await
-        .expect("enqueue");
+    let id = queue::enqueue(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &repo,
+        92,
+        "nulllease",
+        None,
+        "opened",
+    )
+    .await
+    .expect("enqueue");
     sqlx::query("UPDATE review_jobs SET status = 'running', lease_id = NULL, leased_until = NULL WHERE id = $1")
         .bind(id)
         .execute(pool.as_pg())
@@ -56,12 +64,23 @@ async fn reclaimed_review_waits_for_the_original_sha_claim_to_expire() {
 
     let _guard = TEST_SERIAL.lock().await;
     let pool = db::create_pool(&pg_url()).await.unwrap();
-    let state = ReviewState::from_pool(&pool);
+    let state = ReviewState::for_organization(&pool, db::DEFAULT_ORGANIZATION_ID);
     let repo = format!("acme/claim-recovery-{}", uuid::Uuid::new_v4().simple());
     let sha = "claim-recovery";
-    let id = queue::enqueue_with_priority(&pool, &repo, 1, sha, None, "opened", -100)
-        .await
-        .unwrap();
+    let id = queue::enqueue_with_priority(
+        &pool,
+        queue::NewReviewJob {
+            organization_id: db::DEFAULT_ORGANIZATION_ID,
+            repo: &repo,
+            pr_number: 1,
+            head_sha: sha,
+            installation_id: None,
+            action: "opened",
+        },
+        -100,
+    )
+    .await
+    .unwrap();
     let first = queue::claim_next(&pool, 600).await.unwrap().unwrap();
     assert_eq!(first.id, id);
     assert!(state.try_claim_sha(&repo, 1, sha).await.unwrap());
@@ -118,9 +137,20 @@ async fn queue_dead_letters_an_expired_final_attempt() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = db::create_pool(&pg_url()).await.unwrap();
     let repo = format!("acme/final-lease-{}", uuid::Uuid::new_v4().simple());
-    let id = queue::enqueue_with_priority(&pool, &repo, 1, "final-lease", None, "opened", -100)
-        .await
-        .unwrap();
+    let id = queue::enqueue_with_priority(
+        &pool,
+        queue::NewReviewJob {
+            organization_id: db::DEFAULT_ORGANIZATION_ID,
+            repo: &repo,
+            pr_number: 1,
+            head_sha: "final-lease",
+            installation_id: None,
+            action: "opened",
+        },
+        -100,
+    )
+    .await
+    .unwrap();
     sqlx::query("UPDATE review_jobs SET max_attempts = 1 WHERE id = $1")
         .bind(id)
         .execute(pool.as_pg())
@@ -154,7 +184,11 @@ async fn queue_dead_letters_an_expired_final_attempt() {
     assert!(!queue::mark_done(&pool, id, &claimed.lease_id)
         .await
         .unwrap());
-    assert!(queue::replay_dead_job(&pool, id).await.unwrap());
+    assert!(
+        queue::replay_dead_job(&pool, db::DEFAULT_ORGANIZATION_ID, id)
+            .await
+            .unwrap()
+    );
     let retried = queue::claim_next(&pool, 600).await.unwrap().unwrap();
     assert_eq!(retried.id, id);
     assert_eq!(retried.attempts, 1);
@@ -172,9 +206,20 @@ async fn a_superseded_review_releases_its_lease_and_can_be_enqueued_if_the_sha_r
     let _guard = TEST_SERIAL.lock().await;
     let pool = db::create_pool(&pg_url()).await.expect("pool");
     let repo = format!("acme/superseded-{}", uuid::Uuid::new_v4().simple());
-    let id = queue::enqueue_with_priority(&pool, &repo, 1, "old-head", None, "opened", -100)
-        .await
-        .unwrap();
+    let id = queue::enqueue_with_priority(
+        &pool,
+        queue::NewReviewJob {
+            organization_id: db::DEFAULT_ORGANIZATION_ID,
+            repo: &repo,
+            pr_number: 1,
+            head_sha: "old-head",
+            installation_id: None,
+            action: "opened",
+        },
+        -100,
+    )
+    .await
+    .unwrap();
     let lease = uuid::Uuid::new_v4().to_string();
     sqlx::query("UPDATE review_jobs SET status = 'running', lease_id = $2::text::uuid, attempts = 2 WHERE id = $1")
         .bind(id)
@@ -196,9 +241,17 @@ async fn a_superseded_review_releases_its_lease_and_can_be_enqueued_if_the_sha_r
     assert_eq!(row, ("superseded".to_owned(), None));
 
     assert_eq!(
-        queue::enqueue(&pool, &repo, 1, "old-head", None, "synchronize")
-            .await
-            .unwrap(),
+        queue::enqueue(
+            &pool,
+            db::DEFAULT_ORGANIZATION_ID,
+            &repo,
+            1,
+            "old-head",
+            None,
+            "synchronize"
+        )
+        .await
+        .unwrap(),
         id
     );
     let queued: (String, i32, String) =
@@ -224,9 +277,17 @@ async fn schedule_review_repends_finished_job() {
         .await;
 
     let repo = format!("acme/schedule-{}", uuid::Uuid::new_v4().simple());
-    let id = queue::enqueue(&pool, &repo, 5, "sched", None, "opened")
-        .await
-        .expect("enqueue");
+    let id = queue::enqueue(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &repo,
+        5,
+        "sched",
+        None,
+        "opened",
+    )
+    .await
+    .expect("enqueue");
     let job = queue::claim_next(&pool, 600)
         .await
         .expect("claim")
@@ -236,9 +297,17 @@ async fn schedule_review_repends_finished_job() {
         .expect("done"));
 
     let when = chrono::Utc::now() + chrono::Duration::seconds(1);
-    let scheduled = queue::schedule_review(&pool, &repo, 5, "sched", when, 7)
-        .await
-        .expect("schedule");
+    let scheduled = queue::schedule_review(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &repo,
+        5,
+        "sched",
+        when,
+        7,
+    )
+    .await
+    .expect("schedule");
     assert_eq!(scheduled, id);
 
     let (status, priority): (String, i16) =
@@ -274,9 +343,17 @@ async fn migration_v27_adds_lease_and_scheduling_columns() {
         .await;
 
     let repo = format!("acme/schema-{}", uuid::Uuid::new_v4().simple());
-    let id = queue::enqueue(&pool, &repo, 77, "schemasha", None, "opened")
-        .await
-        .expect("enqueue");
+    let id = queue::enqueue(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &repo,
+        77,
+        "schemasha",
+        None,
+        "opened",
+    )
+    .await
+    .expect("enqueue");
     let row: (
         chrono::DateTime<chrono::Utc>,
         chrono::DateTime<chrono::Utc>,
@@ -320,9 +397,17 @@ async fn queue_lease_backoff_and_dead_letter() {
         .execute(pool.as_pg())
         .await;
     let repo = format!("acme/lease-{}", uuid::Uuid::new_v4().simple());
-    let id = queue::enqueue(&pool, &repo, 91, "leasesha", None, "opened")
-        .await
-        .expect("enqueue");
+    let id = queue::enqueue(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &repo,
+        91,
+        "leasesha",
+        None,
+        "opened",
+    )
+    .await
+    .expect("enqueue");
 
     let first = queue::claim_next(&pool, 600)
         .await
@@ -382,7 +467,11 @@ async fn queue_lease_backoff_and_dead_letter() {
         .await
         .expect("dead letter");
     assert_eq!(outcome, Outcome::Dead);
-    assert!(queue::replay_dead_job(&pool, id).await.expect("replay"));
+    assert!(
+        queue::replay_dead_job(&pool, db::DEFAULT_ORGANIZATION_ID, id)
+            .await
+            .expect("replay")
+    );
     let status: String = sqlx::query_scalar("SELECT status FROM review_jobs WHERE id = $1")
         .bind(id)
         .fetch_one(pool.as_pg())
@@ -406,9 +495,17 @@ async fn postgres_migrations_enqueue_and_claim() {
     pool.ping().await.expect("ping");
 
     let repo = format!("acme/demo-{}", uuid::Uuid::new_v4().simple());
-    let id = queue::enqueue(&pool, &repo, 42, "deadbeef", Some(1), "opened")
-        .await
-        .expect("enqueue");
+    let id = queue::enqueue(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &repo,
+        42,
+        "deadbeef",
+        Some(1),
+        "opened",
+    )
+    .await
+    .expect("enqueue");
     assert!(id > 0);
 
     let job = queue::claim_next(&pool, 600)
@@ -446,7 +543,7 @@ async fn sync_github_repositories(
     repos: &[db::models::RepoCreate],
 ) -> Result<u64, sqlx::Error> {
     let started_at = postgres_clock(pool).await;
-    db::repos::upsert_repos(pool, repos, started_at).await
+    db::repos::upsert_repos(pool, db::DEFAULT_ORGANIZATION_ID, repos, started_at).await
 }
 
 async fn postgres_clock(pool: &db::DbPool) -> chrono::DateTime<chrono::Utc> {
@@ -468,6 +565,7 @@ async fn bulk_repo_upsert_preserves_repository_identity_and_local_config() {
     let new_name = format!("acme/bulk-new-{suffix}");
     let existing = db::repos::create_repo(
         &pool,
+        db::DEFAULT_ORGANIZATION_ID,
         &db::models::RepoCreate {
             github_id: Some(first_github_id),
             full_name: existing_name.clone(),
@@ -519,10 +617,14 @@ async fn bulk_repo_upsert_preserves_repository_identity_and_local_config() {
     .expect("bulk upsert");
     assert_eq!(affected, 1);
 
-    let updated = db::repos::get_repo_by_full_name(&pool, &existing_name)
-        .await
-        .expect("lookup updated repo")
-        .expect("updated repo");
+    let updated = db::repos::get_organization_repo_by_full_name(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &existing_name,
+    )
+    .await
+    .expect("lookup updated repo")
+    .expect("updated repo");
     assert_eq!(updated.github_id, Some(first_github_id));
     assert_eq!(updated.installation_id, 1);
     assert!(!updated.private);
@@ -532,6 +634,7 @@ async fn bulk_repo_upsert_preserves_repository_identity_and_local_config() {
 
     let legitimate_sync = db::repos::create_repo(
         &pool,
+        db::DEFAULT_ORGANIZATION_ID,
         &db::models::RepoCreate {
             github_id: Some(first_github_id),
             full_name: existing_name.clone(),
@@ -550,10 +653,14 @@ async fn bulk_repo_upsert_preserves_repository_identity_and_local_config() {
     assert!(legitimate_sync.active);
     assert_eq!(legitimate_sync.config_json.as_deref(), Some(config));
 
-    let inserted = db::repos::get_repo_by_full_name(&pool, &new_name)
-        .await
-        .expect("lookup inserted repo")
-        .expect("inserted repo");
+    let inserted = db::repos::get_organization_repo_by_full_name(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &new_name,
+    )
+    .await
+    .expect("lookup inserted repo")
+    .expect("inserted repo");
     assert!(!inserted.active);
 
     db::repos::delete_repo(&pool, db::DEFAULT_ORGANIZATION_ID, updated.id)
@@ -572,7 +679,11 @@ async fn repository_sync_preserves_review_history_across_a_github_rename() {
     let installation_id = distinct_id();
     let other_installation = distinct_id();
     for id in [installation_id, other_installation] {
-        assert!(db::installations::claim_default(&pool, id).await.unwrap());
+        assert!(
+            db::installations::claim_for_organization(&pool, db::DEFAULT_ORGANIZATION_ID, id)
+                .await
+                .unwrap()
+        );
     }
 
     let github_id = distinct_id();
@@ -587,7 +698,9 @@ async fn repository_sync_preserves_review_history_across_a_github_rename() {
         private: false,
     };
     let old = repo("old", github_id, installation_id);
-    let original = db::repos::create_repo(&pool, &old).await.unwrap();
+    let original = db::repos::create_repo(&pool, db::DEFAULT_ORGANIZATION_ID, &old)
+        .await
+        .unwrap();
     let config = r#"{"checks":{"secrets":false}}"#;
     db::repos::update_repo(
         &pool,
@@ -634,7 +747,7 @@ async fn repository_sync_preserves_review_history_across_a_github_rename() {
         0
     );
     assert_eq!(
-        db::repos::get_repo(&pool, original.id)
+        db::repos::get_organization_repo(&pool, db::DEFAULT_ORGANIZATION_ID, original.id)
             .await
             .unwrap()
             .unwrap()
@@ -647,7 +760,7 @@ async fn repository_sync_preserves_review_history_across_a_github_rename() {
     let batch = [replacement, renamed];
     assert_eq!(sync_github_repositories(&pool, &batch).await.unwrap(), 2);
     assert_eq!(sync_github_repositories(&pool, &batch).await.unwrap(), 2);
-    let current = db::repos::get_repo(&pool, original.id)
+    let current = db::repos::get_organization_repo(&pool, db::DEFAULT_ORGANIZATION_ID, original.id)
         .await
         .unwrap()
         .unwrap();
@@ -657,10 +770,14 @@ async fn repository_sync_preserves_review_history_across_a_github_rename() {
     assert_eq!(current.config_json.as_deref(), Some(config));
     assert_eq!(current.default_branch.as_deref(), Some("local-branch"));
     assert!(!current.active);
-    let reused = db::repos::get_repo_by_full_name(&pool, &old.full_name)
-        .await
-        .unwrap()
-        .unwrap();
+    let reused = db::repos::get_organization_repo_by_full_name(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &old.full_name,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_ne!(reused.id, original.id);
     assert_eq!(reused.github_id, batch[0].github_id);
 
@@ -681,7 +798,11 @@ async fn repository_transfer_stays_in_the_workspace_and_ignores_old_repository_l
     let destination = distinct_id();
     let external = distinct_id();
     for id in [source, destination] {
-        assert!(db::installations::claim_default(&pool, id).await.unwrap());
+        assert!(
+            db::installations::claim_for_organization(&pool, db::DEFAULT_ORGANIZATION_ID, id)
+                .await
+                .unwrap()
+        );
     }
     let other: String = sqlx::query_scalar(
         "INSERT INTO organizations (slug, name) VALUES ($1, 'Transfer fixture') RETURNING id::text",
@@ -711,7 +832,9 @@ async fn repository_transfer_stays_in_the_workspace_and_ignores_old_repository_l
         private: true,
     };
     let before = listing("source", source);
-    let original = db::repos::create_repo(&pool, &before).await.unwrap();
+    let original = db::repos::create_repo(&pool, db::DEFAULT_ORGANIZATION_ID, &before)
+        .await
+        .unwrap();
     let policy = r#"{"checks":{"secrets":false}}"#;
     db::repos::update_repo(
         &pool,
@@ -738,13 +861,18 @@ async fn repository_transfer_stays_in_the_workspace_and_ignores_old_repository_l
         1
     );
     assert_eq!(
-        db::repos::upsert_repos(&pool, std::slice::from_ref(&before), stale_sync)
-            .await
-            .unwrap(),
+        db::repos::upsert_repos(
+            &pool,
+            db::DEFAULT_ORGANIZATION_ID,
+            std::slice::from_ref(&before),
+            stale_sync
+        )
+        .await
+        .unwrap(),
         0
     );
     assert_eq!(
-        db::repos::upsert_repos_from_installation(&pool, &[before])
+        db::repos::upsert_repos_from_installation(&pool, db::DEFAULT_ORGANIZATION_ID, &[before])
             .await
             .unwrap(),
         0
@@ -757,7 +885,7 @@ async fn repository_transfer_stays_in_the_workspace_and_ignores_old_repository_l
     );
 
     assert!(
-        !db::repos::get_repo(&pool, original.id)
+        !db::repos::get_organization_repo(&pool, db::DEFAULT_ORGANIZATION_ID, original.id)
             .await
             .unwrap()
             .unwrap()
@@ -779,7 +907,7 @@ async fn repository_transfer_stays_in_the_workspace_and_ignores_old_repository_l
             .unwrap(),
         0
     );
-    let repo = db::repos::get_repo(&pool, original.id)
+    let repo = db::repos::get_organization_repo(&pool, db::DEFAULT_ORGANIZATION_ID, original.id)
         .await
         .unwrap()
         .unwrap();
@@ -798,14 +926,23 @@ async fn bulk_installation_upsert_activates_new_repos() {
     let suffix = uuid::Uuid::new_v4().simple();
     let full_name = format!("acme/installed-{suffix}");
     let installation_id = (uuid::Uuid::new_v4().as_u128() & i64::MAX as u128) as i64;
-    assert!(db::installations::claim_default(&pool, installation_id)
-        .await
-        .unwrap());
-    assert!(db::installations::claim_default(&pool, installation_id)
-        .await
-        .unwrap());
+    assert!(db::installations::claim_for_organization(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        installation_id
+    )
+    .await
+    .unwrap());
+    assert!(db::installations::claim_for_organization(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        installation_id
+    )
+    .await
+    .unwrap());
     let affected = db::repos::upsert_repos_from_installation(
         &pool,
+        db::DEFAULT_ORGANIZATION_ID,
         &[db::models::RepoCreate {
             github_id: Some((uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64),
             full_name: full_name.clone(),
@@ -820,10 +957,14 @@ async fn bulk_installation_upsert_activates_new_repos() {
     .expect("installation upsert");
     assert_eq!(affected, 1);
 
-    let repo = db::repos::get_repo_by_full_name(&pool, &full_name)
-        .await
-        .expect("lookup repo")
-        .expect("repo");
+    let repo = db::repos::get_organization_repo_by_full_name(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &full_name,
+    )
+    .await
+    .expect("lookup repo")
+    .expect("repo");
     assert!(repo.active);
     assert_eq!(
         db::installations::deactivate_detached_repositories(&pool, installation_id, &[])
@@ -842,7 +983,7 @@ async fn bulk_installation_upsert_activates_new_repos() {
         1
     );
     assert!(
-        !db::repos::get_repo(&pool, repo.id)
+        !db::repos::get_organization_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
             .await
             .unwrap()
             .unwrap()
@@ -873,9 +1014,13 @@ async fn installation_claim_cannot_replace_the_existing_organization() {
     .await
     .unwrap();
 
-    assert!(!db::installations::claim_default(&pool, installation_id)
-        .await
-        .unwrap());
+    assert!(!db::installations::claim_for_organization(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        installation_id
+    )
+    .await
+    .unwrap());
     let owner: String =
         sqlx::query_scalar("SELECT organization_id::text FROM github_installations WHERE id = $1")
             .bind(installation_id)
@@ -888,9 +1033,10 @@ async fn installation_claim_cannot_replace_the_existing_organization() {
     let github_id = (uuid::Uuid::new_v4().as_u128() & i64::MAX as u128) as i64;
     let name = format!("mismatched-{github_id}");
     let repo_id: i64 = sqlx::query_scalar(
-        "INSERT INTO repos (github_id, full_name, owner, name, installation_id, active)
-         VALUES ($1, 'acme/' || $2, 'acme', $2, $3, TRUE) RETURNING id",
+        "INSERT INTO repos (organization_id, github_id, full_name, owner, name, installation_id, active)
+         VALUES ($1::text::uuid, $2, 'acme/' || $3, 'acme', $3, $4, TRUE) RETURNING id",
     )
+    .bind(db::DEFAULT_ORGANIZATION_ID)
     .bind(github_id)
     .bind(name)
     .bind(installation_id)
@@ -904,7 +1050,7 @@ async fn installation_claim_cannot_replace_the_existing_organization() {
         0
     );
     assert!(
-        db::repos::get_repo(&pool, repo_id)
+        db::repos::get_organization_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo_id)
             .await
             .unwrap()
             .unwrap()
@@ -949,6 +1095,7 @@ async fn baseline_batch_persists_all_changed_files() {
 
     codasaurus::baseline::save_pr_diff_lines_batch(
         &pool,
+        db::DEFAULT_ORGANIZATION_ID,
         &repo,
         pr_number,
         &[("src/first.rs", &first), ("src/second.rs", &second)],
@@ -1320,6 +1467,7 @@ async fn latest_completed_findings_ignore_newer_pending_reviews() {
     let full_name = format!("acme/prior-{suffix}");
     let repo = db::repos::create_repo(
         &pool,
+        db::DEFAULT_ORGANIZATION_ID,
         &db::models::RepoCreate {
             github_id: Some((uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64),
             full_name: full_name.clone(),
@@ -1341,23 +1489,6 @@ async fn latest_completed_findings_ignore_newer_pending_reviews() {
         pr_head_branch: None,
         pr_head_sha: Some(sha),
     };
-    let completed = db::reviews::create_review(&pool, &create_review(format!("done-{suffix}")))
-        .await
-        .expect("completed review");
-    db::reviews::update_review(
-        &pool,
-        completed.id,
-        &db::models::ReviewUpdate {
-            status: Some("passed".into()),
-            summary_json: None,
-            completed_at: Some(chrono::Utc::now()),
-        },
-    )
-    .await
-    .expect("complete review");
-    let pending = db::reviews::create_review(&pool, &create_review(format!("pending-{suffix}")))
-        .await
-        .expect("pending review");
     let finding = |review_id: i64, message: &str| db::models::FindingCreate {
         review_id,
         fingerprint: Some(format!("{review_id}:{message}")),
@@ -1377,19 +1508,30 @@ async fn latest_completed_findings_ignore_newer_pending_reviews() {
         confidence: Some(4),
         judge_rationale: Some("grounded".into()),
     };
-    db::reviews::create_findings_batch(
+    let _ = db::reviews::record_completed_review(
         &pool,
-        &[
-            finding(completed.id, "completed"),
-            finding(pending.id, "pending"),
-        ],
+        &create_review(format!("done-{suffix}")),
+        &serde_json::json!({}),
+        false,
+        |id| vec![finding(id, "completed")],
     )
     .await
-    .expect("findings");
-
-    let prior = db::reviews::get_latest_completed_findings_for_pr(&pool, repo.id, 9)
+    .expect("completed review");
+    let pending = db::reviews::create_review(&pool, &create_review(format!("pending-{suffix}")))
         .await
-        .expect("prior findings");
+        .expect("pending review");
+    db::reviews::create_findings_batch(&pool, &[finding(pending.id, "pending")])
+        .await
+        .expect("findings");
+
+    let prior = db::reviews::get_latest_completed_findings_for_pr(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        repo.id,
+        9,
+    )
+    .await
+    .expect("prior findings");
     assert_eq!(prior.len(), 1);
     assert_eq!(prior[0].message, "completed");
     assert_eq!(prior[0].confidence, Some(4));

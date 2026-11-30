@@ -26,6 +26,7 @@ pub struct OAuthToken {
 
 pub async fn save_state(
     pool: &DbPool,
+    organization_id: &str,
     state: &str,
     owner_id: i64,
     server_id: &str,
@@ -33,11 +34,12 @@ pub async fn save_state(
 ) -> Result<(), sqlx::Error> {
     db_execute!(
         pool,
-        "INSERT INTO mcp_oauth_states (state, owner_id, server_id, code_verifier)
-         VALUES (?, ?, ?, ?)
+        "INSERT INTO mcp_oauth_states (organization_id, state, owner_id, server_id, code_verifier)
+         VALUES (?::text::uuid, ?, ?, ?, ?)
          ON CONFLICT (state) DO UPDATE SET
            owner_id = excluded.owner_id, server_id = excluded.server_id,
            code_verifier = excluded.code_verifier, created_at = now()",
+        organization_id,
         state,
         owner_id,
         server_id,

@@ -229,6 +229,11 @@ pub(crate) async fn record_completed_review_with_check(
     policy.sort_all_objects();
     let fingerprint = hex::encode(Sha256::digest(policy.to_string()));
     let mut tx = pool.as_pg().begin().await?;
+    let organization_id: String =
+        sqlx::query_scalar("SELECT organization_id::text FROM repos WHERE id = $1")
+            .bind(review.repo_id)
+            .fetch_one(&mut *tx)
+            .await?;
     sqlx::query(
         "INSERT INTO review_policy_revisions (organization_id, fingerprint, policy)
          SELECT organization_id, $2, $3 FROM repos WHERE id = $1
@@ -241,41 +246,52 @@ pub(crate) async fn record_completed_review_with_check(
     .await?;
     let review = upsert_review(&mut tx, review, Some(&fingerprint)).await?;
     let findings = build_findings(review.id);
-    delete_findings_on(&mut tx, review.id).await?;
+    delete_findings_on(&mut tx, review.id, &organization_id).await?;
     insert_findings_on(&mut tx, &findings).await?;
     if let Some(payload) = pending_check {
         sqlx::query(
-            "INSERT INTO review_github_checks (review_id, payload) VALUES ($1, $2)
-             ON CONFLICT (review_id) DO UPDATE SET payload = EXCLUDED.payload",
+            "INSERT INTO review_github_checks (organization_id, review_id, payload)
+             VALUES ($1::text::uuid, $2, $3)
+             ON CONFLICT (organization_id, review_id)
+             DO UPDATE SET payload = EXCLUDED.payload",
         )
+        .bind(&organization_id)
         .bind(review.id)
         .bind(payload)
         .execute(&mut *tx)
         .await?;
     }
-    sqlx::query("UPDATE reviews SET status = $2, completed_at = NOW() WHERE id = $1")
-        .bind(review.id)
-        .bind(if has_blocking { "failed" } else { "passed" })
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE reviews SET status = $2, completed_at = NOW()
+         WHERE id = $1 AND organization_id = $3::text::uuid",
+    )
+    .bind(review.id)
+    .bind(if has_blocking { "failed" } else { "passed" })
+    .bind(&organization_id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(review.id)
 }
 
 pub(crate) async fn pending_github_check(
     pool: &DbPool,
+    organization_id: &str,
     repo_id: i64,
     pr_number: i64,
     head_sha: &str,
 ) -> Result<Option<(i64, Value)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT r.id, c.payload FROM reviews r
-         JOIN review_github_checks c ON c.review_id = r.id
-         WHERE r.repo_id = $1 AND r.pr_number = $2 AND r.pr_head_sha = $3",
+         JOIN review_github_checks c
+           ON c.review_id = r.id AND c.organization_id = r.organization_id
+         WHERE r.organization_id = $4::text::uuid
+           AND r.repo_id = $1 AND r.pr_number = $2 AND r.pr_head_sha = $3",
     )
     .bind(repo_id)
     .bind(pr_number)
     .bind(head_sha)
+    .bind(organization_id)
     .fetch_optional(pool.as_pg())
     .await
 }
@@ -298,62 +314,28 @@ pub(crate) async fn get_policy_revision(
 async fn delete_findings_on(
     conn: &mut sqlx::PgConnection,
     review_id: i64,
+    organization_id: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM findings WHERE review_id = $1")
+    sqlx::query("DELETE FROM findings WHERE review_id = $1 AND organization_id = $2::text::uuid")
         .bind(review_id)
+        .bind(organization_id)
         .execute(&mut *conn)
         .await?;
     Ok(())
 }
 
-pub async fn update_review(
-    pool: &DbPool,
-    id: i64,
-    update: &ReviewUpdate,
-) -> Result<(), sqlx::Error> {
-    if update.status.is_none() && update.summary_json.is_none() && update.completed_at.is_none() {
-        return Ok(());
-    }
-    let mut query = sqlx::QueryBuilder::new("UPDATE reviews SET ");
-    let mut first = true;
-    if let Some(status) = update.status.as_deref() {
-        query
-            .push(if first { "status = " } else { ", status = " })
-            .push_bind(status);
-        first = false;
-    }
-    if let Some(summary) = update.summary_json.as_deref() {
-        query
-            .push(if first {
-                "summary_json = "
-            } else {
-                ", summary_json = "
-            })
-            .push_bind(summary);
-        first = false;
-    }
-    if let Some(completed_at) = update.completed_at {
-        query
-            .push(if first {
-                "completed_at = "
-            } else {
-                ", completed_at = "
-            })
-            .push_bind(completed_at);
-    }
-    query.push(" WHERE id = ").push_bind(id);
-    query.build().execute(pool.as_pg()).await?;
-    Ok(())
-}
-
 pub async fn get_findings_for_review(
     pool: &DbPool,
+    organization_id: &str,
     review_id: i64,
 ) -> Result<Vec<Finding>, sqlx::Error> {
     db_fetch_all!(
         pool,
         Finding,
-        "SELECT * FROM findings WHERE review_id = ? ORDER BY severity, file_path",
+        "SELECT * FROM findings
+         WHERE organization_id = ?::text::uuid AND review_id = ?
+         ORDER BY severity, file_path",
+        organization_id,
         review_id
     )
 }
@@ -376,6 +358,7 @@ pub(crate) async fn get_organization_findings(
 /// Findings from the most recent completed review for a PR, in one query.
 pub async fn get_latest_completed_findings_for_pr(
     pool: &DbPool,
+    organization_id: &str,
     repo_id: i64,
     pr_number: i64,
 ) -> Result<Vec<Finding>, sqlx::Error> {
@@ -383,14 +366,18 @@ pub async fn get_latest_completed_findings_for_pr(
         pool,
         Finding,
         "SELECT f.* FROM findings f
-         WHERE f.review_id = (
+         WHERE f.organization_id = ?::text::uuid
+           AND f.review_id = (
            SELECT r.id FROM reviews r
-           WHERE r.repo_id = ? AND r.pr_number = ?
+           WHERE r.organization_id = ?::text::uuid
+             AND r.repo_id = ? AND r.pr_number = ?
              AND r.status IN ('passed', 'failed')
            ORDER BY r.completed_at DESC NULLS LAST, r.created_at DESC
            LIMIT 1
          )
          ORDER BY f.severity, f.file_path",
+        organization_id,
+        organization_id,
         repo_id,
         pr_number
     )

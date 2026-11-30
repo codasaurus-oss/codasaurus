@@ -13,8 +13,10 @@ pub struct PreMergeCheckResult {
 /// Run configured checks against the diff. Offline or missing LLM config →
 /// every check is `inconclusive` (never blocks). Scope-globbed checks only run
 /// when a changed path matches.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_pre_merge_checks(
     pool: Option<&DbPool>,
+    organization_id: &str,
     repo: &str,
     pr_number: i64,
     diff: &str,
@@ -67,13 +69,14 @@ pub async fn run_pre_merge_checks(
             reasoning,
         });
     }
-    persist(pool, repo, pr_number, &results).await;
+    persist(pool, organization_id, repo, pr_number, &results).await;
     results
 }
 
 /// Best-effort batch record of the run for the dashboard.
 async fn persist(
     pool: Option<&DbPool>,
+    organization_id: &str,
     repo: &str,
     pr_number: i64,
     results: &[PreMergeCheckResult],
@@ -95,13 +98,14 @@ async fn persist(
         .values()
         .map(|result| result.reasoning.as_str())
         .collect();
-    let _ = sqlx::query(
-        "INSERT INTO pre_merge_check_runs (repo_full_name, pr_number, check_name, mode, status, reasoning, evaluated_at)
-         SELECT $1, $2, name, mode, status, reasoning, NOW()
-         FROM UNNEST($3::text[], $4::text[], $5::text[], $6::text[]) AS t(name, mode, status, reasoning)
+    let result = sqlx::query(
+        "INSERT INTO pre_merge_check_runs (organization_id, repo_full_name, pr_number, check_name, mode, status, reasoning, evaluated_at)
+         SELECT $1::text::uuid, $2, $3, name, mode, status, reasoning, NOW()
+         FROM UNNEST($4::text[], $5::text[], $6::text[], $7::text[]) AS t(name, mode, status, reasoning)
          ON CONFLICT (repo_full_name, pr_number, check_name)
          DO UPDATE SET status = EXCLUDED.status, reasoning = EXCLUDED.reasoning, evaluated_at = NOW()",
     )
+    .bind(organization_id)
     .bind(repo)
     .bind(pr_number)
     .bind(names)
@@ -110,6 +114,15 @@ async fn persist(
     .bind(reasoning)
     .execute(pool.as_pg())
     .await;
+    if let Err(error) = result {
+        tracing::warn!(
+            %error,
+            organization_id,
+            repo,
+            pr_number,
+            "failed to persist pre-merge check results"
+        );
+    }
 }
 
 pub fn premerge_markdown(results: &[PreMergeCheckResult]) -> String {
@@ -181,6 +194,7 @@ mod tests {
             .unwrap();
         let results = rt.block_on(run_pre_merge_checks(
             None,
+            crate::db::DEFAULT_ORGANIZATION_ID,
             "acme/repo",
             1,
             "",
@@ -205,6 +219,7 @@ mod tests {
             .unwrap();
         let results = rt.block_on(run_pre_merge_checks(
             None,
+            crate::db::DEFAULT_ORGANIZATION_ID,
             "acme/repo",
             1,
             "diff",
@@ -243,10 +258,20 @@ mod tests {
             },
         ];
 
-        let results = run_pre_merge_checks(Some(&pool), &repo, 1, "diff", &[], &checks, true).await;
+        let results = run_pre_merge_checks(
+            Some(&pool),
+            crate::db::DEFAULT_ORGANIZATION_ID,
+            &repo,
+            1,
+            "diff",
+            &[],
+            &checks,
+            true,
+        )
+        .await;
         assert_eq!(results.len(), 3);
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT check_name, mode FROM pre_merge_check_runs
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT check_name, mode, organization_id::text FROM pre_merge_check_runs
              WHERE repo_full_name = $1 AND pr_number = 1
              ORDER BY check_name",
         )
@@ -257,8 +282,16 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                ("other".into(), "warning".into()),
-                ("same".into(), "warning".into())
+                (
+                    "other".into(),
+                    "warning".into(),
+                    crate::db::DEFAULT_ORGANIZATION_ID.into()
+                ),
+                (
+                    "same".into(),
+                    "warning".into(),
+                    crate::db::DEFAULT_ORGANIZATION_ID.into()
+                )
             ]
         );
         sqlx::query("DELETE FROM pre_merge_check_runs WHERE repo_full_name = $1")

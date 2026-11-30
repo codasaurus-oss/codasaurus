@@ -537,6 +537,7 @@ pub(crate) async fn accept_invite(
         .map_err(session_error)?;
     db::audit::log_event(
         &state.pool,
+        &invite.organization_scope,
         "user.accept",
         Some(&user.email),
         Some("invite"),

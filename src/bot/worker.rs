@@ -576,9 +576,17 @@ mod tests {
             .bind(&repo)
             .execute(pool.as_pg())
             .await;
-        let _ = crate::bot::queue::enqueue(&pool, &repo, 100, "notify-sha", None, "opened")
-            .await
-            .expect("enqueue");
+        let _ = crate::bot::queue::enqueue(
+            &pool,
+            crate::db::DEFAULT_ORGANIZATION_ID,
+            &repo,
+            100,
+            "notify-sha",
+            None,
+            "opened",
+        )
+        .await
+        .expect("enqueue");
 
         let notification =
             tokio::time::timeout(std::time::Duration::from_secs(2), listener.try_recv())

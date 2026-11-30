@@ -54,12 +54,13 @@ pub struct QueueStats {
     pub oldest_ready_age_secs: i64,
 }
 
-struct NewReviewJob<'a> {
-    repo: &'a str,
-    pr_number: i64,
-    head_sha: &'a str,
-    installation_id: Option<i64>,
-    action: &'a str,
+pub struct NewReviewJob<'a> {
+    pub organization_id: &'a str,
+    pub repo: &'a str,
+    pub pr_number: i64,
+    pub head_sha: &'a str,
+    pub installation_id: Option<i64>,
+    pub action: &'a str,
 }
 
 fn default_priority() -> i16 {
@@ -73,6 +74,7 @@ fn default_priority() -> i16 {
 /// Enqueue (or refresh) a review job for this SHA. Idempotent per (repo, pr, sha).
 pub async fn enqueue(
     pool: &DbPool,
+    organization_id: &str,
     repo: &str,
     pr_number: i64,
     head_sha: &str,
@@ -81,11 +83,14 @@ pub async fn enqueue(
 ) -> Result<i64> {
     enqueue_with_priority(
         pool,
-        repo,
-        pr_number,
-        head_sha,
-        installation_id,
-        action,
+        NewReviewJob {
+            organization_id,
+            repo,
+            pr_number,
+            head_sha,
+            installation_id,
+            action,
+        },
         default_priority(),
     )
     .await
@@ -94,52 +99,20 @@ pub async fn enqueue(
 /// Enqueue with an explicit priority (smaller runs first).
 pub async fn enqueue_with_priority(
     pool: &DbPool,
-    repo: &str,
-    pr_number: i64,
-    head_sha: &str,
-    installation_id: Option<i64>,
-    action: &str,
+    job: NewReviewJob<'_>,
     priority: i16,
 ) -> Result<i64> {
-    let (id, _) = persist_job(
-        pool,
-        NewReviewJob {
-            repo,
-            pr_number,
-            head_sha,
-            installation_id,
-            action,
-        },
-        priority,
-        None,
-    )
-    .await?;
+    let (id, _) = persist_job(pool, job, priority, None).await?;
     id.ok_or_else(|| anyhow::anyhow!("Unconditional enqueue returned no job"))
 }
 
 /// Verify the connection, record the delivery and enqueue its work atomically.
 pub(crate) async fn enqueue_delivery(
     pool: &DbPool,
+    job: NewReviewJob<'_>,
     delivery: VerifiedDelivery<'_>,
-    repo: &str,
-    pr_number: i64,
-    head_sha: &str,
-    installation_id: Option<i64>,
-    action: &str,
 ) -> Result<DeliveryOutcome> {
-    let (job_id, eligible) = persist_job(
-        pool,
-        NewReviewJob {
-            repo,
-            pr_number,
-            head_sha,
-            installation_id,
-            action,
-        },
-        default_priority(),
-        Some(delivery),
-    )
-    .await?;
+    let (job_id, eligible) = persist_job(pool, job, default_priority(), Some(delivery)).await?;
     Ok(match (job_id, eligible) {
         (Some(id), _) => DeliveryOutcome::Enqueued(id),
         (None, true) => DeliveryOutcome::Duplicate,
@@ -207,7 +180,7 @@ async fn persist_job(
     .bind(priority)
     .bind(delivery.as_ref().map(|delivery| delivery.id))
     .bind(delivery.as_ref().map(|delivery| delivery.github_id))
-    .bind(crate::db::DEFAULT_ORGANIZATION_ID)
+    .bind(job.organization_id)
     .fetch_one(pool.as_pg())
     .await?;
     if id.is_some() {
@@ -464,6 +437,7 @@ pub async fn mark_failed(
 /// Schedule a review at a future time (cron-like use from the CLI).
 pub async fn schedule_review(
     pool: &DbPool,
+    organization_id: &str,
     repo: &str,
     pr_number: i64,
     head_sha: &str,
@@ -499,19 +473,20 @@ pub async fn schedule_review(
         head_sha,
         priority,
         run_at,
-        crate::db::DEFAULT_ORGANIZATION_ID
+        organization_id
     )?;
     Ok(row.0)
 }
 
 /// Put a dead job back in the queue for an operator-driven retry.
-pub async fn replay_dead_job(pool: &DbPool, id: i64) -> Result<bool> {
+pub async fn replay_dead_job(pool: &DbPool, organization_id: &str, id: i64) -> Result<bool> {
     let n = sqlx::query(
         "UPDATE review_jobs SET status = 'pending', attempts = 0, run_at = NOW(),
            last_error = NULL, updated_at = NOW()
-         WHERE id = $1 AND status = 'dead'",
+         WHERE id = $1 AND status = 'dead' AND organization_id = $2::text::uuid",
     )
     .bind(id)
+    .bind(organization_id)
     .execute(pool.as_pg())
     .await?
     .rows_affected();
@@ -582,14 +557,15 @@ mod admission_tests {
         ];
         for (i, (status, offset)) in rows.iter().enumerate() {
             sqlx::query(
-                "INSERT INTO review_jobs (repo, pr_number, head_sha, status, queue_name, run_at)
-                 VALUES ($1, $2, $3, $4, 'reviews', NOW() + ($5 * INTERVAL '1 second'))",
+                "INSERT INTO review_jobs (repo, pr_number, head_sha, status, queue_name, run_at, organization_id)
+                 VALUES ($1, $2, $3, $4, 'reviews', NOW() + ($5 * INTERVAL '1 second'), $6::text::uuid)",
             )
             .bind(format!("fixture/depth-{unique}-{i}"))
             .bind(i as i64 + 1)
             .bind(format!("sha-{unique}-{i}"))
             .bind(*status)
             .bind(*offset)
+            .bind(crate::db::DEFAULT_ORGANIZATION_ID)
             .execute(pool.as_pg())
             .await
             .unwrap();
@@ -611,18 +587,20 @@ mod admission_tests {
             .unwrap();
         let unique = uuid::Uuid::new_v4().simple().to_string();
         sqlx::query(
-            "INSERT INTO review_jobs (repo, pr_number, head_sha, status, queue_name, run_at)
+            "INSERT INTO review_jobs (repo, pr_number, head_sha, status, queue_name, run_at, organization_id)
              SELECT $1 || '-' || g, g, $2 || '-' || g,
                     CASE WHEN g <= 25 THEN 'pending'
                          WHEN g <= 50 THEN 'failed'
                          WHEN g <= 75 THEN 'running' ELSE 'done' END,
                     'reviews',
                     CASE WHEN g > 75 THEN NOW() + INTERVAL '1 day'
-                         ELSE NOW() - INTERVAL '1 minute' END
+                         ELSE NOW() - INTERVAL '1 minute' END,
+                    $3::text::uuid
              FROM generate_series(1, 10000) g",
         )
         .bind(format!("fixture/depth-bulk-{unique}"))
         .bind(&unique)
+        .bind(crate::db::DEFAULT_ORGANIZATION_ID)
         .execute(pool.as_pg())
         .await
         .unwrap();
@@ -666,9 +644,11 @@ mod admission_tests {
         let renamed = format!("fixture/renamed-{unique}");
         let org = crate::db::DEFAULT_ORGANIZATION_ID;
         let installation = github_id;
-        assert!(crate::db::installations::claim_default(&pool, installation)
-            .await
-            .unwrap());
+        assert!(
+            crate::db::installations::claim_for_organization(&pool, org, installation)
+                .await
+                .unwrap()
+        );
 
         let mut connection = crate::db::RepoCreate {
             github_id: Some(github_id),
@@ -679,7 +659,7 @@ mod admission_tests {
             installation_id: installation,
             private: true,
         };
-        let original = crate::db::repos::create_repo(&pool, &connection)
+        let original = crate::db::repos::create_repo(&pool, org, &connection)
             .await
             .unwrap();
         assert!(
@@ -690,15 +670,18 @@ mod admission_tests {
         let receipt = uuid::Uuid::new_v4().to_string();
         let DeliveryOutcome::Enqueued(job) = enqueue_delivery(
             &pool,
+            NewReviewJob {
+                organization_id: org,
+                repo: &original_name,
+                pr_number: 7,
+                head_sha: "same-sha",
+                installation_id: Some(installation),
+                action: "opened",
+            },
             VerifiedDelivery {
                 id: &receipt,
                 github_id,
             },
-            &original_name,
-            7,
-            "same-sha",
-            Some(installation),
-            "opened",
         )
         .await
         .unwrap() else {
@@ -717,21 +700,31 @@ mod admission_tests {
             .unwrap();
         assert_eq!(target.full_name, renamed);
         assert_eq!(target.github_id, github_id);
-        let same_job = enqueue(&pool, &renamed, 7, "same-sha", Some(installation), "opened")
-            .await
-            .unwrap();
+        let same_job = enqueue(
+            &pool,
+            org,
+            &renamed,
+            7,
+            "same-sha",
+            Some(installation),
+            "opened",
+        )
+        .await
+        .unwrap();
         assert_eq!(same_job, job);
-        let rescheduled = schedule_review(&pool, &renamed, 7, "same-sha", chrono::Utc::now(), 1)
-            .await
-            .unwrap();
+        let rescheduled =
+            schedule_review(&pool, org, &renamed, 7, "same-sha", chrono::Utc::now(), 1)
+                .await
+                .unwrap();
         assert_eq!(rescheduled, job);
 
         connection.github_id = Some(github_id + 1);
-        let replacement = crate::db::repos::create_repo(&pool, &connection)
+        let replacement = crate::db::repos::create_repo(&pool, org, &connection)
             .await
             .unwrap();
         let replacement_job = enqueue(
             &pool,
+            org,
             &original_name,
             7,
             "same-sha",
@@ -782,13 +775,16 @@ mod admission_tests {
         let unique = uuid::Uuid::new_v4();
         let github_id = (unique.as_u128() & i64::MAX as u128) as i64;
         let installation_id = github_id;
-        assert!(
-            crate::db::installations::claim_default(&pool, installation_id)
-                .await
-                .unwrap()
-        );
+        assert!(crate::db::installations::claim_for_organization(
+            &pool,
+            crate::db::DEFAULT_ORGANIZATION_ID,
+            installation_id,
+        )
+        .await
+        .unwrap());
         let repo = crate::db::repos::create_repo(
             &pool,
+            crate::db::DEFAULT_ORGANIZATION_ID,
             &crate::db::RepoCreate {
                 github_id: Some(github_id),
                 full_name: format!("fixture/{unique}"),
@@ -815,15 +811,18 @@ mod admission_tests {
         let deliver = || {
             enqueue_delivery(
                 &pool,
+                NewReviewJob {
+                    organization_id: org,
+                    repo: &repo.full_name,
+                    pr_number: 1,
+                    head_sha: "test-sha",
+                    installation_id: Some(installation_id),
+                    action: "opened",
+                },
                 VerifiedDelivery {
                     id: &delivery_id,
                     github_id,
                 },
-                &repo.full_name,
-                1,
-                "test-sha",
-                Some(installation_id),
-                "opened",
             )
         };
         let delivery = deliver();
@@ -876,9 +875,17 @@ mod admission_tests {
             .execute(pool.as_pg())
             .await;
 
-        let job_id = enqueue(&pool, &repo, 7, "sha-lease", None, "opened")
-            .await
-            .unwrap();
+        let job_id = enqueue(
+            &pool,
+            crate::db::DEFAULT_ORGANIZATION_ID,
+            &repo,
+            7,
+            "sha-lease",
+            None,
+            "opened",
+        )
+        .await
+        .unwrap();
         let claimed = claim_batch(&pool, 600, 1).await.unwrap();
         let job = claimed
             .iter()

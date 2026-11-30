@@ -92,9 +92,13 @@ pub(crate) async fn review_pr_with_options(
         }
     }
 
-    let effective =
-        super::effective_policy::EffectiveReviewPolicy::load(pool, db_repo.as_ref(), options)
-            .await?;
+    let effective = super::effective_policy::EffectiveReviewPolicy::load(
+        pool,
+        organization_id,
+        db_repo.as_ref(),
+        options,
+    )
+    .await?;
     let policy_snapshot = effective.snapshot();
     let options = &effective.options;
 
@@ -215,8 +219,14 @@ pub(crate) async fn review_pr_with_options(
 
     let repo_id = db_repo.as_ref().map(|repo| repo.id);
     if let (Some(pool), Some(repo_id)) = (pool, repo_id) {
-        if let Some((review_id, payload)) =
-            crate::db::reviews::pending_github_check(pool, repo_id, pr_number, head_sha).await?
+        if let Some((review_id, payload)) = crate::db::reviews::pending_github_check(
+            pool,
+            organization_id,
+            repo_id,
+            pr_number,
+            head_sha,
+        )
+        .await?
         {
             let check = serde_json::from_value(payload).context("invalid saved GitHub check")?;
             return finish_review(review_id, Some(check)).await;
@@ -268,8 +278,14 @@ pub(crate) async fn review_pr_with_options(
             .iter()
             .map(|(path, lines)| (*path, lines))
             .collect();
-        if let Err(e) =
-            crate::baseline::save_pr_diff_lines_batch(pool, repo_name, pr_number, &batch).await
+        if let Err(e) = crate::baseline::save_pr_diff_lines_batch(
+            pool,
+            organization_id,
+            repo_name,
+            pr_number,
+            &batch,
+        )
+        .await
         {
             tracing::warn!(error = %e, "save pr_diff_lines failed");
         }
@@ -777,7 +793,12 @@ pub(crate) async fn review_pr_with_options(
     if let (Some(pool), Some(store)) = (pool, &learning) {
         let (instructions, prior, dismissed) = tokio::join!(
             crate::db::config::get_config(pool, "custom_instructions"),
-            load_prior_findings(pool, db_repo.as_ref().map(|repo| repo.id), pr_number),
+            load_prior_findings(
+                pool,
+                organization_id,
+                db_repo.as_ref().map(|repo| repo.id),
+                pr_number,
+            ),
             store.recent_maintainer_dismissals(Some(repo_name), 25),
         );
         prior_findings = prior;
@@ -1070,6 +1091,7 @@ pub(crate) async fn review_pr_with_options(
         let diff = super::github::unified_diff_from_files(&files, 20, 20_000);
         let results = crate::bot::premerge::run_pre_merge_checks(
             pool,
+            organization_id,
             repo_name,
             pr_number,
             &diff,
@@ -1430,15 +1452,21 @@ async fn post_pr_review(
 
 async fn load_prior_findings(
     pool: &crate::db::DbPool,
+    organization_id: &str,
     repo_id: Option<i64>,
     pr_number: i64,
 ) -> Vec<crate::db::models::Finding> {
     let Some(repo_id) = repo_id else {
         return Vec::new();
     };
-    crate::db::reviews::get_latest_completed_findings_for_pr(pool, repo_id, pr_number)
-        .await
-        .unwrap_or_default()
+    crate::db::reviews::get_latest_completed_findings_for_pr(
+        pool,
+        organization_id,
+        repo_id,
+        pr_number,
+    )
+    .await
+    .unwrap_or_default()
 }
 
 /// Prior findings and maintainer dismissals are context, not permanent bans.
@@ -1742,15 +1770,16 @@ mod tests {
         let pool = db::create_pool(&url).await?;
         let repo = format!("acme/check-{}", uuid::Uuid::new_v4().simple());
         let repo_id = sqlx::query_scalar::<_, i64>(
-            "INSERT INTO repos (full_name, owner, name, installation_id)
-             VALUES ($1, 'acme', 'checkpoint', 0) RETURNING id",
+            "INSERT INTO repos (full_name, owner, name, installation_id, organization_id)
+             VALUES ($1, 'acme', 'checkpoint', 0, $2::text::uuid) RETURNING id",
         )
         .bind(&repo)
+        .bind(db::DEFAULT_ORGANIZATION_ID)
         .fetch_one(pool.as_pg())
         .await?;
         let pr = 17;
         let sha = "review-head";
-        let mut state = ReviewState::from_pool(&pool);
+        let mut state = ReviewState::for_organization(&pool, db::DEFAULT_ORGANIZATION_ID);
         assert_eq!(
             state.claim_sha(&repo, pr, sha, false).await?,
             ShaClaim::Acquired
@@ -1796,14 +1825,28 @@ mod tests {
         // The failure path releases its claim, but the review and payload stay durable.
         state.release_sha_claim(&repo, pr, sha).await?;
         let retry_pool = db::create_pool(&url).await?;
-        state = ReviewState::from_pool(&retry_pool);
+        state = ReviewState::for_organization(&retry_pool, db::DEFAULT_ORGANIZATION_ID);
         assert_eq!(
-            reviews::pending_github_check(&retry_pool, repo_id, pr, "other-head").await?,
+            reviews::pending_github_check(
+                &retry_pool,
+                db::DEFAULT_ORGANIZATION_ID,
+                repo_id,
+                pr,
+                "other-head"
+            )
+            .await?,
             None
         );
         let pending = Some((review_id, payload));
         assert_eq!(
-            reviews::pending_github_check(&retry_pool, repo_id, pr, sha).await?,
+            reviews::pending_github_check(
+                &retry_pool,
+                db::DEFAULT_ORGANIZATION_ID,
+                repo_id,
+                pr,
+                sha
+            )
+            .await?,
             pending
         );
         assert!(state
@@ -1811,7 +1854,14 @@ mod tests {
             .await
             .is_err());
         assert_eq!(
-            reviews::pending_github_check(&retry_pool, repo_id, pr, sha).await?,
+            reviews::pending_github_check(
+                &retry_pool,
+                db::DEFAULT_ORGANIZATION_ID,
+                repo_id,
+                pr,
+                sha
+            )
+            .await?,
             pending
         );
 
@@ -1821,7 +1871,14 @@ mod tests {
         );
         state.complete_sha(&repo, pr, sha, Some(review_id)).await?;
         assert_eq!(
-            reviews::pending_github_check(&retry_pool, repo_id, pr, sha).await?,
+            reviews::pending_github_check(
+                &retry_pool,
+                db::DEFAULT_ORGANIZATION_ID,
+                repo_id,
+                pr,
+                sha
+            )
+            .await?,
             None
         );
         assert_eq!(

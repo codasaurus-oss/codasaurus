@@ -157,6 +157,38 @@ pub(crate) async fn list_memberships(
     .await
 }
 
+pub(crate) async fn list_settings(
+    pool: &DbPool,
+    organization_id: &str,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT key, value FROM organization_config
+         WHERE organization_id = $1::text::uuid ORDER BY key",
+    )
+    .bind(organization_id)
+    .fetch_all(pool.as_pg())
+    .await
+}
+
+pub(crate) async fn set_setting(
+    pool: &DbPool,
+    organization_id: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO organization_config (organization_id, key, value)
+         VALUES ($1::text::uuid, $2, $3)
+         ON CONFLICT (organization_id, key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(organization_id)
+    .bind(key)
+    .bind(value)
+    .execute(pool.as_pg())
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn create_for_member(
     pool: &DbPool,
     actor: &str,

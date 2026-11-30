@@ -269,13 +269,20 @@ pub(crate) async fn handle_bot_command(
     }
 }
 
-async fn post_issue_comment(token: &str, repo: &str, pr: i64, body: &str) -> anyhow::Result<()> {
-    post_issue_comment_kind(token, repo, pr, body, None).await
+async fn post_issue_comment(
+    token: &str,
+    organization_id: &str,
+    repo: &str,
+    pr: i64,
+    body: &str,
+) -> anyhow::Result<()> {
+    post_issue_comment_kind(token, organization_id, repo, pr, body, None).await
 }
 
 /// When `kind` is set, update the existing slot in place (same policy as walkthrough).
 async fn post_issue_comment_kind(
     token: &str,
+    organization_id: &str,
     repo: &str,
     pr: i64,
     body: &str,
@@ -284,7 +291,10 @@ async fn post_issue_comment_kind(
     if let Some(kind) = kind {
         if let Some(pool) = bot_db_pool() {
             let client = github_client()?;
-            let state = Some(crate::state::ReviewState::from_pool(pool));
+            let state = Some(crate::state::ReviewState::for_organization(
+                pool,
+                organization_id,
+            ));
             let auth = format!("Bearer {token}");
             crate::bot::review::post_or_update_comment(client, &auth, repo, pr, body, &state, kind)
                 .await?;
@@ -315,9 +325,16 @@ pub(crate) async fn notify_command_denied(ctx: WebhookContext, pr_number: i64, b
 }
 
 async fn spawn_simple_comment(ctx: WebhookContext, pr_number: i64, body: String) {
-    match get_installation_token(&ctx.cfg, ctx.inst_id).await {
+    match get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await {
         Ok(token) => {
-            if let Err(e) = post_issue_comment(&token, &ctx.repo_full_name, pr_number, &body).await
+            if let Err(e) = post_issue_comment(
+                &token,
+                &ctx.organization_id,
+                &ctx.repo_full_name,
+                pr_number,
+                &body,
+            )
+            .await
             {
                 tracing::error!(error = %e, "failed to post comment");
             }
@@ -331,7 +348,7 @@ async fn spawn_wiki_comment(ctx: WebhookContext, pr_number: i64) {
     let Some(pool) = bot_db_pool() else {
         return;
     };
-    let store = LearningStore::for_organization(pool, crate::db::DEFAULT_ORGANIZATION_ID);
+    let store = LearningStore::for_organization(pool, &ctx.organization_id);
     let rules = match store.list_rules().await {
         Ok(rules) => rules,
         Err(e) => {
@@ -350,11 +367,17 @@ async fn spawn_wiki_comment(ctx: WebhookContext, pr_number: i64) {
         })
         .collect();
     let body = crate::bot::markdown::wiki_body(&approved);
-    match get_installation_token(&ctx.cfg, ctx.inst_id).await {
+    match get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await {
         Ok(token) => {
-            if let Err(e) =
-                post_issue_comment_kind(&token, &ctx.repo_full_name, pr_number, &body, Some("wiki"))
-                    .await
+            if let Err(e) = post_issue_comment_kind(
+                &token,
+                &ctx.organization_id,
+                &ctx.repo_full_name,
+                pr_number,
+                &body,
+                Some("wiki"),
+            )
+            .await
             {
                 tracing::error!(error = %e, "wiki: post failed");
             }
@@ -377,17 +400,23 @@ async fn spawn_approve_rule(ctx: WebhookContext, pr_number: i64, id: Option<Stri
     let Some(pool) = bot_db_pool() else {
         return;
     };
-    let store = LearningStore::for_organization(pool, crate::db::DEFAULT_ORGANIZATION_ID);
+    let store = LearningStore::for_organization(pool, &ctx.organization_id);
     let body = match store.approve_rule(&id).await {
         Ok(true) => format!("### Codasaurus\n\nApproved rule `{id}` — it now applies to future reviews."),
         Ok(false) => format!("### Codasaurus\n\nNo *suggested* rule with id `{id}`. Run `@codasaurus wiki` to see candidate ids."),
         Err(e) => format!("### Codasaurus\n\nFailed to approve rule `{id}`: {e}"),
     };
-    match get_installation_token(&ctx.cfg, ctx.inst_id).await {
+    match get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await {
         Ok(token) => {
-            if let Err(e) =
-                post_issue_comment_kind(&token, &ctx.repo_full_name, pr_number, &body, Some("wiki"))
-                    .await
+            if let Err(e) = post_issue_comment_kind(
+                &token,
+                &ctx.organization_id,
+                &ctx.repo_full_name,
+                pr_number,
+                &body,
+                Some("wiki"),
+            )
+            .await
             {
                 tracing::error!(error = %e, "approve-rule: post failed");
             }
@@ -427,6 +456,7 @@ async fn spawn_describe(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) 
         };
         post_issue_comment_kind(
             &token,
+            &ctx.organization_id,
             &ctx.repo_full_name,
             pr_number,
             &text,
@@ -437,7 +467,12 @@ async fn spawn_describe(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) 
         let mut update_body = false;
         if let Some(pool) = pool {
             update_body =
-                crate::bot::repo_or_global_flag(pool, &ctx.repo_full_name, "update_pr_description")
+                crate::bot::repo_or_global_flag(
+                    pool,
+                    &ctx.organization_id,
+                    &ctx.repo_full_name,
+                    "update_pr_description",
+                )
                     .await;
         }
         if update_body {
@@ -485,7 +520,7 @@ async fn spawn_improve(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
 
     let ctx_fallback = ctx.clone();
     let result = run_command(timeout_secs, async move {
-        let token = get_installation_token(&ctx.cfg, ctx.inst_id).await?;
+        let token = get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await?;
         let pr = fetch_pull_request(&token, &ctx.repo_full_name, pr_number).await?;
         let title = pr["title"].as_str().unwrap_or("").to_string();
         let body = pr["body"].as_str().unwrap_or("").to_string();
@@ -497,6 +532,7 @@ async fn spawn_improve(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
         if diff.is_empty() {
             post_issue_comment_kind(
                 &token,
+                &ctx.organization_id,
                 &ctx.repo_full_name,
                 pr_number,
                 "### Codasaurus improve\n\nNo textual diffs available to improve.",
@@ -579,6 +615,7 @@ async fn spawn_improve(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
         text.push_str(&crate::bot::markdown::commands_details());
         post_issue_comment_kind(
             &token,
+            &ctx.organization_id,
             &ctx.repo_full_name,
             pr_number,
             &text,
@@ -619,7 +656,15 @@ async fn spawn_ask(ctx: WebhookContext, pr_number: i64, question: String, timeou
             crate::bot::markdown::commands_details()
         );
         // Last ask updates in place; each new question replaces the prior answer.
-        post_issue_comment_kind(&token, &ctx.repo_full_name, pr_number, &text, Some("ask")).await
+        post_issue_comment_kind(
+            &token,
+            &ctx.organization_id,
+            &ctx.repo_full_name,
+            pr_number,
+            &text,
+            Some("ask"),
+        )
+        .await
     })
     .await;
 }
@@ -673,7 +718,7 @@ struct PrText {
 }
 
 async fn fetch_pr_text(ctx: &WebhookContext, pr_number: i64) -> anyhow::Result<PrText> {
-    let token = get_installation_token(&ctx.cfg, ctx.inst_id).await?;
+    let token = get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await?;
     let pr = fetch_pull_request(&token, &ctx.repo_full_name, pr_number).await?;
     Ok(PrText {
         token,
@@ -730,14 +775,14 @@ async fn spawn_summarize(ctx: WebhookContext, pr_number: i64, timeout_secs: u64)
                 body.chars().take(600).collect::<String>()
             )
         };
-        post_issue_comment_kind(&token, &ctx.repo_full_name, pr_number, &text, Some("llm_summary")).await
+        post_issue_comment_kind(&token, &ctx.organization_id, &ctx.repo_full_name, pr_number, &text, Some("llm_summary")).await
     })
     .await;
 }
 
 async fn spawn_labels(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
     let _ = run_command(timeout_secs, async move {
-        let token = get_installation_token(&ctx.cfg, ctx.inst_id).await?;
+        let token = get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await?;
         let client = github_client()?;
         let auth = format!("Bearer {token}");
         let headers = github_api_headers(&auth)?;
@@ -763,6 +808,7 @@ async fn spawn_labels(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
         );
         post_issue_comment_kind(
             &token,
+            &ctx.organization_id,
             &ctx.repo_full_name,
             pr_number,
             &text,
@@ -775,7 +821,7 @@ async fn spawn_labels(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
 
 async fn spawn_changelog(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
     let _ = run_command(timeout_secs, async move {
-        let token = get_installation_token(&ctx.cfg, ctx.inst_id).await?;
+        let token = get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await?;
         let pr = fetch_pull_request(&token, &ctx.repo_full_name, pr_number).await?;
         let title = pr["title"].as_str().unwrap_or("Update").to_string();
         let body = pr["body"].as_str().unwrap_or("").to_string();
@@ -822,6 +868,7 @@ async fn spawn_changelog(ctx: WebhookContext, pr_number: i64, timeout_secs: u64)
         );
         post_issue_comment_kind(
             &token,
+            &ctx.organization_id,
             &ctx.repo_full_name,
             pr_number,
             &text,
@@ -908,6 +955,7 @@ async fn spawn_add_docs(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) 
         };
         post_issue_comment_kind(
             &token,
+            &ctx.organization_id,
             &ctx.repo_full_name,
             pr_number,
             &text,
@@ -941,7 +989,7 @@ async fn spawn_generate_tests(ctx: WebhookContext, pr_number: i64, timeout_secs:
     };
 
     let _ = run_command(timeout_secs, async move {
-        let token = get_installation_token(&ctx.cfg, ctx.inst_id).await?;
+        let token = get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await?;
         let pr = fetch_pull_request(&token, &ctx.repo_full_name, pr_number).await?;
         let head_sha = pr["head"]["sha"].as_str().unwrap_or("").to_string();
 
@@ -1023,6 +1071,7 @@ async fn spawn_generate_tests(ctx: WebhookContext, pr_number: i64, timeout_secs:
         };
         post_issue_comment_kind(
             &token,
+            &ctx.organization_id,
             &ctx.repo_full_name,
             pr_number,
             &text,
@@ -1035,7 +1084,7 @@ async fn spawn_generate_tests(ctx: WebhookContext, pr_number: i64, timeout_secs:
 
 async fn spawn_security(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
     let _ = run_command(timeout_secs, async move {
-        let token = get_installation_token(&ctx.cfg, ctx.inst_id).await?;
+        let token = get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await?;
         let files = fetch_pr_files_for(&token, &ctx.repo_full_name, pr_number).await?;
 
         let mut parsed = Vec::new();
@@ -1115,6 +1164,7 @@ async fn spawn_security(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) 
         text.push_str(&crate::bot::markdown::commands_details());
         post_issue_comment_kind(
             &token,
+            &ctx.organization_id,
             &ctx.repo_full_name,
             pr_number,
             &text,
@@ -1127,13 +1177,14 @@ async fn spawn_security(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) 
 
 async fn spawn_review(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
     let repo_name = ctx.repo_full_name.clone();
+    let release_organization_id = ctx.organization_id.clone();
     let lock = pr_lock(&repo_name, pr_number).await;
     let _guard = lock.lock().await;
 
     let head_sha_holder = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
     let head_sha_slot = head_sha_holder.clone();
     match run_command(timeout_secs, async move {
-        let token = get_installation_token(&ctx.cfg, ctx.inst_id).await?;
+        let token = get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await?;
         if pr_number <= 0 || ctx.repo_full_name == "unknown" {
             anyhow::bail!("invalid repository or PR number");
         }
@@ -1145,7 +1196,7 @@ async fn spawn_review(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
         let outcome = review_pr_with_options(
             &token,
             &ctx.cfg.app_id,
-            crate::db::DEFAULT_ORGANIZATION_ID,
+            &ctx.organization_id,
             &ctx.repo_full_name,
             &wrapped,
             ReviewOptions {
@@ -1178,24 +1229,12 @@ async fn spawn_review(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
         Err(CommandError::Failed(e)) => {
             tracing::error!(pr = pr_number, error = %e, "comment-triggered review failed");
             let sha = head_sha_holder.lock().await.clone();
-            release_claim_best_effort(
-                crate::db::DEFAULT_ORGANIZATION_ID,
-                &repo_name,
-                pr_number,
-                &sha,
-            )
-            .await;
+            release_claim_best_effort(&release_organization_id, &repo_name, pr_number, &sha).await;
         }
         Err(CommandError::TimedOut) => {
             tracing::error!(pr = pr_number, "comment-triggered review timed out");
             let sha = head_sha_holder.lock().await.clone();
-            release_claim_best_effort(
-                crate::db::DEFAULT_ORGANIZATION_ID,
-                &repo_name,
-                pr_number,
-                &sha,
-            )
-            .await;
+            release_claim_best_effort(&release_organization_id, &repo_name, pr_number, &sha).await;
         }
     }
 
@@ -1205,12 +1244,12 @@ async fn spawn_review(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
 
 async fn spawn_ignore_comment(ctx: WebhookContext, pr_number: i64, fingerprint: Option<String>) {
     match timeout(Duration::from_secs(120), async move {
-        let token = get_installation_token(&ctx.cfg, ctx.inst_id).await?;
+        let token = get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await?;
         let client = github_client()?;
 
         let body = if let Some(ref fp) = fingerprint {
             if let Some(pool) = bot_db_pool() {
-                let store = LearningStore::for_organization(pool, crate::db::DEFAULT_ORGANIZATION_ID);
+                let store = LearningStore::for_organization(pool, &ctx.organization_id);
                 store
                     .dismiss_fingerprint_for_repo(
                         fp,
@@ -1261,9 +1300,9 @@ async fn spawn_ignore_comment(ctx: WebhookContext, pr_number: i64, fingerprint: 
 
 async fn spawn_digest(ctx: WebhookContext, pr_number: i64) {
     match timeout(Duration::from_secs(60), async move {
-        let token = get_installation_token(&ctx.cfg, ctx.inst_id).await?;
+        let token = get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await?;
         let body = if let Some(pool) = bot_db_pool() {
-            let stats = crate::db::reviews::get_stats(pool, crate::db::DEFAULT_ORGANIZATION_ID)
+            let stats = crate::db::reviews::get_stats(pool, &ctx.organization_id)
                 .await
                 .unwrap_or_else(|_| serde_json::json!({}));
             let reviews = stats
@@ -1299,6 +1338,7 @@ async fn spawn_digest(ctx: WebhookContext, pr_number: i64) {
         };
         post_issue_comment_kind(
             &token,
+            &ctx.organization_id,
             &ctx.repo_full_name,
             pr_number,
             &body,
@@ -1317,7 +1357,7 @@ async fn spawn_digest(ctx: WebhookContext, pr_number: i64) {
 
 async fn spawn_impact(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
     match run_command(timeout_secs, async move {
-        let token = get_installation_token(&ctx.cfg, ctx.inst_id).await?;
+        let token = get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await?;
         let files = fetch_pr_files_for(&token, &ctx.repo_full_name, pr_number)
             .await
             .unwrap_or_default();
@@ -1361,7 +1401,7 @@ async fn spawn_impact(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
         if let Some(pool) = crate::bot::bot_db_pool() {
             let index_md = crate::index::callers_markdown(
                 pool,
-                crate::db::DEFAULT_ORGANIZATION_ID,
+                &ctx.organization_id,
                 &ctx.repo_full_name,
                 &changed_paths,
             )
@@ -1375,6 +1415,7 @@ async fn spawn_impact(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
         text.push_str(&crate::bot::markdown::commands_details());
         post_issue_comment_kind(
             &token,
+            &ctx.organization_id,
             &ctx.repo_full_name,
             pr_number,
             &text,
@@ -1395,7 +1436,7 @@ async fn spawn_impact(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
 
 async fn spawn_similar(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
     let _ = run_command(timeout_secs, async move {
-        let token = get_installation_token(&ctx.cfg, ctx.inst_id).await?;
+        let token = get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await?;
         let client = github_client()?;
         let headers = github_api_headers(&format!("Bearer {token}"))?;
         let paths = fetch_changed_paths_list(&token, &ctx.repo_full_name, pr_number).await?;
@@ -1424,6 +1465,7 @@ async fn spawn_similar(ctx: WebhookContext, pr_number: i64, timeout_secs: u64) {
         };
         post_issue_comment_kind(
             &token,
+            &ctx.organization_id,
             &ctx.repo_full_name,
             pr_number,
             &text,
@@ -1457,11 +1499,18 @@ async fn spawn_fix(
         let mut allowed = false;
         if let Some(pool) = pool {
             allowed =
-                crate::bot::repo_or_global_flag(pool, &ctx.repo_full_name, "allow_auto_fix").await;
+                crate::bot::repo_or_global_flag(
+                    pool,
+                    &ctx.organization_id,
+                    &ctx.repo_full_name,
+                    "allow_auto_fix",
+                )
+                .await;
         }
         if !allowed {
             post_issue_comment(
-                &get_installation_token(&ctx.cfg, ctx.inst_id).await?,
+                &get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await?,
+                &ctx.organization_id,
                 &ctx.repo_full_name,
                 pr_number,
                 "### Codasaurus fix\n\n> Auto-fix is disabled.\n\nEnable `allow_auto_fix` in Settings or repo `config_json`.",
@@ -1470,7 +1519,7 @@ async fn spawn_fix(
             return Ok(());
         }
 
-        let token = get_installation_token(&ctx.cfg, ctx.inst_id).await?;
+        let token = get_installation_token(&ctx.cfg, &ctx.organization_id, ctx.inst_id).await?;
         let pr = fetch_pull_request(&token, &ctx.repo_full_name, pr_number).await?;
         let head_ref = pr["head"]["ref"].as_str().unwrap_or("").to_string();
         let head_sha = pr["head"]["sha"].as_str().unwrap_or("").to_string();
@@ -1499,7 +1548,12 @@ async fn spawn_fix(
                 parsed.push(p);
             }
         }
-        let findings = crate::detectors::run_all(&parsed, &config, Some(&ctx.repo_full_name));
+        let findings = crate::detectors::run_all(
+            &parsed,
+            &config,
+            &ctx.organization_id,
+            Some(&ctx.repo_full_name),
+        );
         let fp_filter = fingerprint.as_deref();
         let with_codemod: Vec<_> = findings
             .findings
@@ -1525,7 +1579,7 @@ async fn spawn_fix(
             } else {
                 "### Codasaurus fix\n\n> No applyable codemods on this PR.\n\nEnable detectors that emit replacements (e.g. stale-api), then re-run review."
             };
-            post_issue_comment(&token, &ctx.repo_full_name, pr_number, msg).await?;
+            post_issue_comment(&token, &ctx.organization_id, &ctx.repo_full_name, pr_number, msg).await?;
             return Ok(());
         }
 
@@ -1597,7 +1651,7 @@ async fn spawn_fix(
                 applied.iter().map(|s| format!("- `{s}`")).collect::<Vec<_>>().join("\n")
             )
         };
-        post_issue_comment(&token, &ctx.repo_full_name, pr_number, &text).await
+        post_issue_comment(&token, &ctx.organization_id, &ctx.repo_full_name, pr_number, &text).await
     })
     .await;
 }

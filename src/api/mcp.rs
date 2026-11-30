@@ -165,6 +165,7 @@ pub(crate) async fn upsert_server(
 
     db::audit::log_event(
         &state.pool,
+        db::DEFAULT_ORGANIZATION_ID,
         "mcp.server_updated",
         Some(&actor.email),
         Some(&id),
@@ -206,6 +207,7 @@ pub(crate) async fn delete_server(
 
     db::audit::log_event(
         &state.pool,
+        db::DEFAULT_ORGANIZATION_ID,
         "mcp.server_removed",
         Some(&actor.email),
         Some(&id),

@@ -223,10 +223,15 @@ impl Findings {
     }
 }
 
-pub fn run_all(parsed_files: &[ParsedFile], config: &Config, repo: Option<&str>) -> Findings {
+pub fn run_all(
+    parsed_files: &[ParsedFile],
+    config: &Config,
+    organization_id: &str,
+    repo: Option<&str>,
+) -> Findings {
     let mut findings = scan(parsed_files, config);
     if let Some(pool) = crate::bot::bot_db_pool() {
-        let store = LearningStore::for_organization(pool, crate::db::DEFAULT_ORGANIZATION_ID);
+        let store = LearningStore::for_organization(pool, organization_id);
         match store.filter_findings(&findings.findings, repo) {
             Ok(filtered) => findings.findings = filtered,
             Err(error) => tracing::warn!(%error, "could not apply learned rules"),

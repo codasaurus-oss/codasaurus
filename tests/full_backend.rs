@@ -175,6 +175,7 @@ async fn seed_repo(pool: &db::DbPool) -> db::models::Repo {
     let name = unique("repo");
     db::repos::create_repo(
         pool,
+        db::DEFAULT_ORGANIZATION_ID,
         &db::models::RepoCreate {
             github_id: Some((uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64),
             full_name: format!("acme/{name}"),
@@ -1171,10 +1172,17 @@ async fn auth_endpoints_invite_info_and_invalid_token() {
     let pool = test_pool().await;
     let (owner_email, _token, _id) = seed_user(&pool, "owner").await;
     let guest = unique_email("guest");
-    let (_invite, raw) =
-        db::invites::create_invite(&pool, Some(&guest), "viewer", &owner_email, 7, "[]")
-            .await
-            .unwrap();
+    let (_invite, raw) = db::invites::create_invite(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        Some(&guest),
+        "viewer",
+        &owner_email,
+        7,
+        "[]",
+    )
+    .await
+    .unwrap();
     let app = app(pool.clone()).await;
 
     let info = call(
@@ -1366,7 +1374,10 @@ async fn repo_endpoints_list_detail_update_sync_and_delete() {
     .await;
     assert_eq!(update.status, StatusCode::OK, "{}", update.body);
     assert!(update.body.contains("\"status\":\"ok\""), "{}", update.body);
-    let updated = db::repos::get_repo(&pool, repo.id).await.unwrap().unwrap();
+    let updated = db::repos::get_organization_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         updated.config_json.as_deref(),
         Some("{\"review_strictness\":\"strict\"}")
@@ -1402,7 +1413,10 @@ async fn repo_endpoints_list_detail_update_sync_and_delete() {
     )
     .await;
     assert_eq!(pause.status, StatusCode::OK, "{}", pause.body);
-    let paused = db::repos::get_repo(&pool, repo.id).await.unwrap().unwrap();
+    let paused = db::repos::get_organization_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!paused.active);
     assert_eq!(paused.config_json, updated.config_json);
     assert_eq!(paused.default_branch, updated.default_branch);
@@ -1443,10 +1457,12 @@ async fn repo_endpoints_list_detail_update_sync_and_delete() {
     )
     .await;
     assert_eq!(delete.status, StatusCode::OK, "{}", delete.body);
-    assert!(db::repos::get_repo(&pool, doomed.id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db::repos::get_organization_repo(&pool, db::DEFAULT_ORGANIZATION_ID, doomed.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let gone = call(
         &app,
         req(
@@ -1573,9 +1589,10 @@ async fn review_endpoints_list_detail_findings_sarif_and_dismiss() {
     let review = seed_review(&pool, repo.id).await;
     let old_rationale = "fixture0123456789abcdefghijklmnopqrstuvwxyz";
     sqlx::query(
-        "INSERT INTO findings (review_id, file_path, severity, detector, message, judge_rationale)
-         VALUES ($1, 'legacy.rs', 'warning', 'secrets', 'Check this finding', $2)",
+        "INSERT INTO findings (organization_id, review_id, file_path, severity, detector, message, judge_rationale)
+         VALUES ($1::text::uuid, $2, 'legacy.rs', 'warning', 'secrets', 'Check this finding', $3)",
     )
+    .bind(db::DEFAULT_ORGANIZATION_ID)
     .bind(review.id)
     .bind(format!("Matched token {old_rationale}"))
     .execute(pool.as_pg())
@@ -2901,6 +2918,13 @@ async fn webhook_acknowledges_review_only_after_atomic_enqueue() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = test_pool().await;
     let repo = seed_repo(&pool).await;
+    assert!(db::installations::claim_for_organization(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        repo.installation_id
+    )
+    .await
+    .unwrap());
     db::repos::update_repo(
         &pool,
         db::DEFAULT_ORGANIZATION_ID,
@@ -2989,16 +3013,18 @@ async fn signed_pull_request_discovers_only_repositories_from_owned_installation
     .execute(pool.as_pg())
     .await
     .unwrap();
-    assert!(db::installations::claim_default(&pool, owned)
-        .await
-        .unwrap());
+    assert!(
+        db::installations::claim_for_organization(&pool, db::DEFAULT_ORGANIZATION_ID, owned)
+            .await
+            .unwrap()
+    );
     let app = app(pool.clone()).await;
     let name = format!("acme/{}", unique("discovered"));
     let github_id = (uuid::Uuid::new_v4().as_u128() & i64::MAX as u128) as i64;
-    let request = |installation| {
+    let request = |installation, repo_name: &str, repo_github_id: i64| {
         let body = serde_json::json!({
             "action": "opened",
-            "repository": {"id": github_id, "full_name": name, "private": true},
+            "repository": {"id": repo_github_id, "full_name": repo_name, "private": true},
             "installation": {"id": installation},
             "pull_request": {"number": 1, "head": {"sha": "first"}},
         })
@@ -3006,29 +3032,55 @@ async fn signed_pull_request_discovers_only_repositories_from_owned_installation
         webhook_request(&body, "pull_request", &sign(&body))
     };
 
-    let declined = call(&app, request(foreign)).await;
+    let declined = call(&app, request(foreign, &name, github_id)).await;
     assert_eq!(declined.status, StatusCode::OK, "{}", declined.body);
     assert!(
-        declined.body.contains("connection_unavailable"),
+        declined.body.contains("repository_paused"),
         "{}",
         declined.body
     );
-    assert!(db::repos::get_repo_by_full_name(&pool, &name)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(db::repos::get_organization_repo_by_full_name(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &name
+    )
+    .await
+    .unwrap()
+    .is_none());
+    // The foreign installation is owned by its own organization, so discovery
+    // happens there, not in the instance workspace.
+    let foreign_org: String =
+        sqlx::query_scalar("SELECT organization_id::text FROM github_installations WHERE id = $1")
+            .bind(foreign)
+            .fetch_one(pool.as_pg())
+            .await
+            .unwrap();
+    assert!(
+        db::repos::get_organization_repo_by_full_name(&pool, &foreign_org, &name)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
-    let discovered = call(&app, request(owned)).await;
+    // Repo full names are globally unique, so use a distinct name for the
+    // instance workspace's discovery of its own installation.
+    let owned_name = format!("acme/{}", unique("discovered-owned"));
+    let owned_github_id = (uuid::Uuid::new_v4().as_u128() & i64::MAX as u128) as i64;
+    let discovered = call(&app, request(owned, &owned_name, owned_github_id)).await;
     assert_eq!(discovered.status, StatusCode::OK, "{}", discovered.body);
     assert!(
         discovered.body.contains("repository_paused"),
         "{}",
         discovered.body
     );
-    let repo = db::repos::get_repo_by_full_name(&pool, &name)
-        .await
-        .unwrap()
-        .unwrap();
+    let repo = db::repos::get_organization_repo_by_full_name(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &owned_name,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(!repo.active);
     assert!(repo.private);
     assert_eq!(repo.installation_id, owned);
@@ -3086,6 +3138,7 @@ async fn manual_default_branch_survives_sync() {
     .unwrap();
     let synced = db::repos::create_repo(
         &pool,
+        db::DEFAULT_ORGANIZATION_ID,
         &db::models::RepoCreate {
             github_id: repo.github_id,
             full_name: repo.full_name.clone(),
@@ -3099,7 +3152,10 @@ async fn manual_default_branch_survives_sync() {
     .await
     .unwrap();
     assert_eq!(synced.default_branch.as_deref(), Some("develop"));
-    let stored = db::repos::get_repo(&pool, repo.id).await.unwrap().unwrap();
+    let stored = db::repos::get_organization_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(stored.default_branch.as_deref(), Some("develop"));
     db::repos::delete_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
         .await
@@ -3159,6 +3215,7 @@ async fn full_user_journey_bootstrap_auth_config_sync_review_teardown() {
 
     let repo = db::repos::create_repo(
         &pool,
+        db::DEFAULT_ORGANIZATION_ID,
         &db::models::RepoCreate {
             github_id: Some((uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64),
             full_name: format!("e2e/{repo_name}"),
@@ -3175,9 +3232,17 @@ async fn full_user_journey_bootstrap_auth_config_sync_review_teardown() {
     assert_eq!(repos.status, StatusCode::OK, "{}", repos.body);
     assert!(repos.body.contains(&repo.full_name), "{}", repos.body);
 
-    let job_id = queue::enqueue(&pool, &repo.full_name, 1, "e2e-sha", Some(7), "opened")
-        .await
-        .expect("enqueue review");
+    let job_id = queue::enqueue(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &repo.full_name,
+        1,
+        "e2e-sha",
+        Some(7),
+        "opened",
+    )
+    .await
+    .expect("enqueue review");
     let claimed = queue::claim_next(&pool, 600)
         .await
         .expect("claim review")
@@ -3228,9 +3293,16 @@ async fn mcp_oauth_callback_rejects_another_users_pending_state() {
     let (_other_email, other_token, _) = seed_user(&pool, "owner").await;
     let state_value = unique("oauth-state");
     let server_id = unique("mcp-server");
-    db::mcp_oauth::save_state(&pool, &state_value, owner_id, &server_id, "verifier")
-        .await
-        .unwrap();
+    db::mcp_oauth::save_state(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &state_value,
+        owner_id,
+        &server_id,
+        "verifier",
+    )
+    .await
+    .unwrap();
 
     let uri = format!("/api/mcp/oauth/callback?code=c&state={state_value}");
     let resp = call(&app, req("GET", &uri, Some(&other_token), None)).await;

@@ -120,13 +120,15 @@ pub struct BotConfig {
 pub(crate) struct WebhookContext {
     cfg: BotConfig,
     inst_id: Option<i64>,
+    organization_id: String,
     repo_full_name: String,
 }
 
 impl WebhookContext {
-    fn from_payload(cfg: BotConfig, payload: &WebhookPayload) -> Self {
+    fn from_payload(cfg: BotConfig, payload: &WebhookPayload, organization_id: String) -> Self {
         Self {
             inst_id: payload.installation.as_ref().map(|i| i.id),
+            organization_id,
             repo_full_name: payload
                 .repo
                 .as_ref()
@@ -243,12 +245,13 @@ pub(crate) fn bot_db_pool() -> Option<&'static crate::db::DbPool> {
 /// Opt-in org flag, overridden by an explicit repo `config_json` value.
 pub(crate) async fn repo_or_global_flag(
     pool: &crate::db::DbPool,
+    organization_id: &str,
     repo_full_name: &str,
     key: &str,
 ) -> bool {
     let (global, repo) = tokio::join!(
         crate::db::config::get_config(pool, key),
-        crate::db::repos::get_repo_by_full_name(pool, repo_full_name),
+        crate::db::repos::get_organization_repo_by_full_name(pool, organization_id, repo_full_name),
     );
     let mut enabled = global
         .ok()
@@ -753,14 +756,11 @@ pub(crate) async fn handle_webhook(
         let cmd = commands::parse_bot_command(comment_body);
 
         if let Some(cmd) = cmd {
-            // Commands still use the instance workspace until their review and index
-            // operations carry explicit ownership.
-            let organization = webhook_repository_organization(&payload).await;
-            if organization.as_deref() != Some(db::DEFAULT_ORGANIZATION_ID) {
+            let Some(organization_id) = webhook_repository_organization(&payload).await else {
                 return Ok(Json(
                     serde_json::json!({"status": "ok", "ignored": "repository_unconnected"}),
                 ));
-            }
+            };
             let is_pr = payload
                 .issue
                 .as_ref()
@@ -781,7 +781,11 @@ pub(crate) async fn handle_webhook(
                     "ignoring command from unauthorized commenter"
                 );
                 if is_pr && pr_number > 0 {
-                    let ctx = WebhookContext::from_payload(config.clone(), &payload);
+                    let ctx = WebhookContext::from_payload(
+                        config.clone(),
+                        &payload,
+                        organization_id.clone(),
+                    );
                     let notice = format!(
                         "### Codasaurus\n\n\
                          Commands are limited to the **repo owner**, org **members**, \
@@ -795,7 +799,7 @@ pub(crate) async fn handle_webhook(
                     });
                 }
             } else if is_pr && pr_number > 0 {
-                let ctx = WebhookContext::from_payload(config.clone(), &payload);
+                let ctx = WebhookContext::from_payload(config.clone(), &payload, organization_id);
                 let timeout_secs =
                     crate::bot_runtime::BotRuntimeConfig::default().review_timeout_secs;
                 tokio::spawn(async move {
@@ -959,13 +963,17 @@ pub(crate) static REVIEW_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> =
         tokio::sync::Semaphore::new(n.max(1))
     });
 
-/// Shared repo-sync loop for `installation.created` and `installation_repositories.added`.
-async fn sync_installation_repos(
+/// Shared repo-sync loop for `installation.created`, `installation_repositories.added`,
+/// and the claim flow's post-commit sync.
+pub(crate) async fn sync_installation_repos(
     pool: &crate::db::DbPool,
     inst_id: i64,
     repos: &[serde_json::Value],
-) -> Result<Option<u64>, sqlx::Error> {
-    if !db::installations::claim_default(pool, inst_id).await? {
+) -> Result<Option<(String, u64)>, sqlx::Error> {
+    let Some(organization_id) = db::installations::owner_organization(pool, inst_id).await? else {
+        return Ok(None);
+    };
+    if !db::installations::claim_for_organization(pool, &organization_id, inst_id).await? {
         return Ok(None);
     }
     let creates: Vec<RepoCreate> = repos
@@ -984,9 +992,9 @@ async fn sync_installation_repos(
             })
         })
         .collect();
-    Ok(Some(
-        db::repos::upsert_repos_from_installation(pool, &creates).await?,
-    ))
+    let synced =
+        db::repos::upsert_repos_from_installation(pool, &organization_id, &creates).await?;
+    Ok(Some((organization_id, synced)))
 }
 
 async fn handle_installation_created(
@@ -1005,9 +1013,10 @@ async fn handle_installation_created(
         }
     };
     match sync_installation_repos(pool, inst_id, &repos).await {
-        Ok(Some(count)) => {
+        Ok(Some((organization_id, count))) => {
             crate::db::audit::log_event(
                 pool,
+                &organization_id,
                 "installation.created",
                 None,
                 Some("installation"),
@@ -1041,7 +1050,7 @@ async fn handle_repos_added(installation: Option<InstallationInfo>, repos: Vec<s
         None => return,
     };
     match sync_installation_repos(pool, inst_id, &repos).await {
-        Ok(Some(count)) => tracing::info!(count, "synced added repos"),
+        Ok(Some((_, count))) => tracing::info!(count, "synced added repos"),
         Ok(None) => {}
         Err(error) => tracing::warn!(%error, "repository sync failed"),
     }
@@ -1092,10 +1101,27 @@ async fn ingest_review_delivery_with_pool(
         .as_str()
         .filter(|sha| !sha.is_empty())
         .ok_or(StatusCode::BAD_REQUEST)?;
-    let installation = payload
+    let Some(installation) = payload
         .installation
         .as_ref()
-        .map(|installation| installation.id);
+        .map(|installation| installation.id)
+    else {
+        return Ok(Json(
+            serde_json::json!({"status": "ok", "skipped": "installation_unavailable"}),
+        ));
+    };
+    let organization_id = match db::installations::owner_organization(pool, installation).await {
+        Ok(Some(organization_id)) => organization_id,
+        Ok(None) => {
+            return Ok(Json(
+                serde_json::json!({"status": "ok", "skipped": "installation_unavailable"}),
+            ));
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not resolve installation owner");
+            return Err(StatusCode::SERVICE_UNAVAILABLE.into());
+        }
+    };
 
     // Shed load before the enqueue CTE can record the delivery receipt: GitHub
     // must retry rather than treat a shed delivery as accepted.
@@ -1141,31 +1167,28 @@ async fn ingest_review_delivery_with_pool(
                 (bool, i64, Option<i64>),
                 "SELECT active, installation_id, github_id FROM repos
                  WHERE organization_id = ?::text::uuid AND full_name = ?",
-                db::DEFAULT_ORGANIZATION_ID,
+                &organization_id,
                 full_name
             )?;
             let Some((active, stored_installation, stored_github_id)) = existing else {
-                let Some(installation_id) = installation else {
-                    return Ok::<_, anyhow::Error>(
-                        serde_json::json!({"status": "ok", "skipped": "installation_unavailable"}),
-                    );
-                };
                 let discovered = db::repos::discover_from_pull_request(
                     pool,
-                    db::DEFAULT_ORGANIZATION_ID,
+                    &organization_id,
                     &RepoCreate {
                         github_id: Some(github_id),
                         full_name: full_name.into(),
                         owner: owner.into(),
                         name: name.into(),
                         default_branch: repo["default_branch"].as_str().map(String::from),
-                        installation_id,
+                        installation_id: installation,
                         private: repo["private"].as_bool().unwrap_or(false),
                     },
                 )
                 .await?;
                 let reason = if discovered { "repository_paused" } else { "connection_unavailable" };
-                return Ok(serde_json::json!({"status": "ok", "skipped": reason}));
+                return Ok::<_, anyhow::Error>(
+                    serde_json::json!({"status": "ok", "skipped": reason}),
+                );
             };
             if stored_github_id != Some(github_id) {
                 return Ok(serde_json::json!({"status": "ok", "skipped": "repository_identity_unverified"}));
@@ -1173,9 +1196,13 @@ async fn ingest_review_delivery_with_pool(
             if !active {
                 return Ok(serde_json::json!({"status": "ok", "skipped": "repository_paused"}));
             }
-            let installation = installation.unwrap_or(stored_installation);
             if (stored_installation > 0 && stored_installation != installation)
-                || !db::installations::claim_default(pool, installation).await?
+                || !db::installations::claim_for_organization(
+                    pool,
+                    &organization_id,
+                    installation,
+                )
+                .await?
             {
                 return Ok(
                     serde_json::json!({"status": "ok", "skipped": "installation_unavailable"}),
@@ -1183,12 +1210,15 @@ async fn ingest_review_delivery_with_pool(
             }
             match queue::enqueue_delivery(
                 pool,
+                queue::NewReviewJob {
+                    organization_id: &organization_id,
+                    repo: full_name,
+                    pr_number,
+                    head_sha: sha,
+                    installation_id: Some(installation),
+                    action: &payload.action,
+                },
                 queue::VerifiedDelivery { id: delivery_id, github_id },
-                full_name,
-                pr_number,
-                sha,
-                Some(installation),
-                &payload.action,
             )
             .await?
             {
@@ -1397,11 +1427,16 @@ mod ingress_backpressure_tests {
     async fn seed_repo(pool: &db::DbPool) -> db::models::Repo {
         let unique = uuid::Uuid::new_v4().simple().to_string();
         let github_id = (uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64;
-        assert!(db::installations::claim_default(pool, github_id)
-            .await
-            .unwrap());
+        assert!(db::installations::claim_for_organization(
+            pool,
+            db::DEFAULT_ORGANIZATION_ID,
+            github_id
+        )
+        .await
+        .unwrap());
         let repo = db::repos::create_repo(
             pool,
+            db::DEFAULT_ORGANIZATION_ID,
             &db::models::RepoCreate {
                 github_id: Some(github_id),
                 full_name: format!("fixture/{unique}"),
@@ -1452,12 +1487,13 @@ mod ingress_backpressure_tests {
         // `running` with a live lease: runnable, and not reclaimable by workers.
         sqlx::query(
             "INSERT INTO review_jobs (repo, pr_number, head_sha, status, queue_name, run_at,
-                                       lease_id, leased_until)
+                                       lease_id, leased_until, organization_id)
              VALUES ($1, 1, $2, 'running', 'reviews', NOW(), gen_random_uuid(),
-                     NOW() + INTERVAL '1 hour')",
+                     NOW() + INTERVAL '1 hour', $3::text::uuid)",
         )
         .bind(&filler)
         .bind(format!("sha-{filler}"))
+        .bind(db::DEFAULT_ORGANIZATION_ID)
         .execute(pool.as_pg())
         .await
         .unwrap();

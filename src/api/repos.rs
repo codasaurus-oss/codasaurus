@@ -51,11 +51,6 @@ pub(crate) async fn sync_repos(
     let access =
         super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Maintainer)
             .await?;
-    if access.organization_id != db::DEFAULT_ORGANIZATION_ID {
-        return Err(ApiError::forbidden(
-            "Connect an installation for this organization first",
-        ));
-    }
     let (app_id, private_key) = super::github_app_credentials(&state.pool)
         .await
         .ok_or_else(|| ApiError::bad_request("No GitHub App configured"))?;
@@ -82,7 +77,12 @@ pub(crate) async fn sync_repos(
     let mut repository_conflict = false;
     for installation in &installations {
         if installation.suspended_at.is_some()
-            || !db::installations::claim_default(&state.pool, installation.id).await?
+            || !db::installations::claim_for_organization(
+                &state.pool,
+                &access.organization_id,
+                installation.id,
+            )
+            .await?
         {
             unavailable = true;
             continue;
@@ -91,9 +91,14 @@ pub(crate) async fn sync_repos(
             Ok(Some((repos, has_more))) => {
                 reachable_installations += 1;
                 unavailable |= has_more;
-                let (synced, conflict) =
-                    sync_installation_repos(&state, installation.id, &repos, sync_started_at)
-                        .await?;
+                let (synced, conflict) = sync_installation_repos(
+                    &state,
+                    &access.organization_id,
+                    installation.id,
+                    &repos,
+                    sync_started_at,
+                )
+                .await?;
                 total += synced;
                 repository_conflict |= conflict;
             }
@@ -162,6 +167,7 @@ where
 
 async fn sync_installation_repos(
     state: &AppState,
+    organization_id: &str,
     inst_id: i64,
     repos: &[serde_json::Value],
     sync_started_at: chrono::DateTime<chrono::Utc>,
@@ -183,7 +189,7 @@ async fn sync_installation_repos(
             })
         })
         .collect();
-    let synced = db::repos::upsert_repos(&state.pool, &creates, sync_started_at)
+    let synced = db::repos::upsert_repos(&state.pool, organization_id, &creates, sync_started_at)
         .await?
         .try_into()
         .unwrap_or(usize::MAX);
@@ -270,10 +276,19 @@ pub(crate) async fn get_repo(
     headers: axum::http::HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (_user, repo) = super::rbac::require_repo_read(&state, &headers, id).await?;
-    let policy =
-        crate::bot::EffectiveReviewPolicy::load(Some(&state.pool), Some(&repo), Default::default())
+    let access =
+        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Viewer)
             .await?;
+    let repo = db::repos::get_organization_repo(&state.pool, &access.organization_id, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("Repo {id} not found")))?;
+    let policy = crate::bot::EffectiveReviewPolicy::load(
+        Some(&state.pool),
+        &access.organization_id,
+        Some(&repo),
+        Default::default(),
+    )
+    .await?;
     let mut payload = serde_json::to_value(repo).map_err(|error| {
         tracing::error!(%error, "could not serialize repository");
         ApiError::internal("Could not serialize repository")

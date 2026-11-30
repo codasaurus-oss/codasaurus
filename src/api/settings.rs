@@ -132,7 +132,7 @@ pub fn router() -> Router<AppState> {
         .route("/{key}", put(set_setting))
 }
 
-fn mask_if_sensitive(key: &str, value: String) -> String {
+pub(super) fn mask_if_sensitive(key: &str, value: String) -> String {
     if SENSITIVE_KEYS.contains(&key) && !value.is_empty() {
         "••••••••".to_string()
     } else {
@@ -380,6 +380,7 @@ pub(crate) async fn set_setting(
                 db::config::apply_setting_to_env(&key, "");
                 db::audit::log_event(
                     &state.pool,
+                    db::DEFAULT_ORGANIZATION_ID,
                     "settings.updated",
                     Some(&actor.email),
                     Some("setting"),
@@ -418,6 +419,7 @@ pub(crate) async fn set_setting(
     db::config::apply_setting_to_env(&key, &body.value);
     db::audit::log_event(
         &state.pool,
+        db::DEFAULT_ORGANIZATION_ID,
         "settings.updated",
         Some(&actor.email),
         Some(&key),
@@ -494,6 +496,7 @@ pub(crate) async fn delete_github_settings(
     let _ = crate::db::db_execute!(&state.pool, "UPDATE repos SET active = false");
     db::audit::log_event(
         &state.pool,
+        db::DEFAULT_ORGANIZATION_ID,
         "github.config_cleared",
         Some(&actor.email),
         Some("github_app"),
@@ -581,6 +584,7 @@ pub(crate) async fn delete_oidc_settings(
     clear_mirrored_keys(&state.pool, OIDC_KEYS).await?;
     db::audit::log_event(
         &state.pool,
+        db::DEFAULT_ORGANIZATION_ID,
         "oidc.config_cleared",
         Some(&actor.email),
         Some("oidc"),
@@ -658,6 +662,7 @@ pub(crate) async fn delete_ticket_settings(
     clear_mirrored_keys(&state.pool, TICKET_KEYS).await?;
     db::audit::log_event(
         &state.pool,
+        db::DEFAULT_ORGANIZATION_ID,
         "tickets.config_cleared",
         Some(&actor.email),
         Some("tickets"),
