@@ -136,3 +136,40 @@ dead-code audits. Disposition at this HEAD:
 | Two retry engines | PARTLY — same backoff/jitter, differ in rate-limit headers and metrics | OPEN, documented, not consolidated. |
 | `get_token` "definition only" (DC02) | Stale evidence — has a test caller at `tests/full_backend.rs:3498` | No removal. Corrected in `DEAD_CODE.md`. |
 | jscpd/ast-grep rule imprecision (section 3) | Diagnostic only, not gates | Unchanged; `cargo-sort`/`cargo-machete` are now the CI-enforced gates (`ad0dcc5`). |
+
+## Final gate at `d221b39` (2026-11-30)
+
+The final gate was rerun at backend HEAD `d221b39`, frontend pin `64399c9`, on a fresh disposable
+Postgres at `127.0.0.1:55432` (a second fresh disposable database for E2E; both dropped after the
+runs) and local Redis `redis://127.0.0.1:6379`. No source changes were made. Counts are repeated
+here; exact commands and every result line are in `docs/release-v1/TEST_EVIDENCE.md` ("Final gate at
+`d221b39`").
+
+| Command | Exit | Observed |
+| --- | ---: | --- |
+| `cargo fmt --all -- --check` | 0 | No diff |
+| `cargo sort --check` | 0 | `Checking codasaurus...` |
+| `cargo clippy --locked --all-targets -- -D warnings` | 0 | `Finished dev profile`, no warnings |
+| `cargo check --all-targets --locked` | 0 | `Finished dev profile` in 10.23s |
+| `cargo test --locked` | 0 | 13 binaries, **596 passed**, 0 failed, 0 ignored |
+| `cargo machete` | 0 | `didn't find any unused dependencies` |
+| `cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0387` | 0 | 1590 advisories, 1 allowed warning (chrono `RUSTSEC-2026-0543`, unmaintained, not a vulnerability) |
+| `cargo build --release --locked` | 0 | `Finished release profile` in 2m 59s |
+| `npm ci` | SKIPPED | `node_modules` already present |
+| `npm run lint` / `npm test` / `npm run build` | 0 / 0 / 0 | warnings only / 156 passed (15 files) / `✓ built in 653ms` |
+| `npx playwright test --config playwright.real.config.ts` | 0 | `5 passed (8.0s)` |
+| Server-down control (`SKIP_E2E_WEBSERVER=1`) | 1 (expected) | `5 failed`, backend unreachable at `http://127.0.0.1:3123` |
+| `cargo-deny check licenses bans sources` | NOT RUN | binary absent locally (`error: no such command: deny`) |
+
+Disposition of the audit findings at this HEAD:
+
+- **FIXED:** O-30 (`333503e`), O-31 (`d18bd92`), O-32 (`79ddbfb`), O-33 (`7cf2fb8`), O-34
+  (`0f90339`), O-35 (`09c79c6`), O-36 (`980fe50`), O-37 (`64399c9`/`cd916ea`).
+- **REJECTED:** the owner-gate divergence as a security defect (row at `:130`) and the
+  "`bot/mod.rs` lacks the github_id check" claim (row at `:134`). Both remain not fixed; no fix is
+  needed.
+- **OPEN:** O-13; RLS (`0059`); the MCP prefix gate with no operator allowlist; multi-org claiming
+  proven only against the `cfg(test)` fake; the pre-existing unlocked
+  `tests/full_backend.rs:3307` test; the Reviews LIST not rendering `pr_title`.
+- **NOT RUN:** `cargo-deny` (binary absent) and CI entirely (DCO, actionlint, Docker, cargo-deny),
+  because nothing was pushed.

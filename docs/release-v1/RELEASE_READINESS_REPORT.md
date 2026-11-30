@@ -1,10 +1,10 @@
 # Release Readiness Report — v1
 
-**Decision: PARTIAL. Do not release.** Backend HEAD `7293b1313dc12815026fb82b31125fe67fcb7755`
-(`7293b13`), frontend submodule pin `b713aec`, branch `hardening/2026-11-29`. The branch has no
-upstream, so nothing has been pushed and CI has never executed on this tree. Every gate below ran
-locally on 2026-11-30 against a fresh disposable database on `127.0.0.1:55432`, never the shared
-`codasaurus` database. This is one maintainer's decision document, not a release approval.
+**Decision: PARTIAL. Do not release.** Backend HEAD `d221b39`, frontend submodule pin `64399c9`,
+branch `hardening/2026-11-29`. The branch has no upstream, so nothing has been pushed and CI has
+never executed on this tree. Every gate below ran locally on 2026-11-30 against fresh disposable
+databases on `127.0.0.1:55432`, never the shared `codasaurus` database. This is one maintainer's
+decision document, not a release approval.
 
 ## 1. What changed (grouped, with commits)
 
@@ -45,58 +45,58 @@ model from `src/db/models.rs`.
 ### Verification, tooling and frontend
 `ad0dcc5` adds `cargo sort --check` and `cargo machete` to CI
 (`.github/workflows/ci.yml:34,43,45`); `ec7822e` sorts `Cargo.toml`; `820b224` attaches manifest
-group comments to their crates. Submodule `b713aec` adds the real-backend workspace-lifecycle
-journey (`codasaurus-frontend/src/tests/e2e-real/workspace-lifecycle.real.spec.ts:50`), carried by
-`913f2c0`/`340bd1e`.
+group comments to their crates. Submodule `64399c9` adds the real-backend review-visibility journey
+(`codasaurus-frontend/src/tests/e2e-real/review-visibility.real.spec.ts:80`), carried by `cd916ea`;
+the workspace lifecycle, settings persistence and critical journeys sit alongside it at the same pin.
+`09c79c6` corrects the stale `database_provider` claim in `hardening/ARCHITECTURE.md:19`.
 
 ## 2. How it was verified (commands actually executed)
 
-Environment: fresh DB `codasaurus_finalgate_20261130` for Rust tests, fresh DB
-`codasaurus_e2e_final_20261130` for E2E, both on `127.0.0.1:55432`; Redis `redis://127.0.0.1:6379`.
-`DATABASE_URL` was deliberately unset for `cargo test` so the dedicated-DB assertion could not be
-tripped. Raw logs: `/private/var/folders/g9/0vx7hgvx6j14dnsbyk32dy2w0000gn/T/opencode/finalgate-7293b13/`.
+Environment: a fresh disposable database for Rust tests and a second fresh disposable database for
+E2E, both on `127.0.0.1:55432` and both dropped after the runs; Redis `redis://127.0.0.1:6379`.
+No source changes were made for this pass.
 
 | Command | Exit | Result |
 | --- | ---: | --- |
-| `cargo fmt --all -- --check` | 0 | No output |
+| `cargo fmt --all -- --check` | 0 | No diff |
 | `cargo sort --check` | 0 | `Checking codasaurus...` |
-| `cargo clippy --locked --all-targets -- -D warnings` | 0 | `Finished dev profile ... in 0.79s`, no warnings |
-| `cargo check --all-targets --locked` | 0 | `Finished dev profile ... in 0.22s` |
-| `cargo test --locked` | 0 | 13 `test result:` lines, **581 passed**, 0 failed, 0 ignored |
+| `cargo clippy --locked --all-targets -- -D warnings` | 0 | `Finished dev profile`, no warnings |
+| `cargo check --all-targets --locked` | 0 | `Finished dev profile ... in 10.23s` |
+| `cargo test --locked` | 0 | 13 `test result:` lines, **596 passed**, 0 failed, 0 ignored |
 | `cargo machete` | 0 | `didn't find any unused dependencies` |
-| `cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0387` | 0 | 1590 advisories, 410 crates, `warning: 1 allowed warning found` (chrono 0.4.45 unmaintained, RUSTSEC-2026-0543); yank check timed out on a registry request |
-| `cargo build --release --locked` | 0 | `Finished release profile [optimized] ... in 2m 47s` |
-| `npm run lint` (frontend) | 0 | Warnings only, no errors |
-| `npm test` (frontend) | 0 | `Test Files 15 passed (15)`, `Tests 155 passed (155)` |
-| `npm run build` (frontend) | 0 | `✓ built in 488ms` |
-| `npx playwright test --config playwright.real.config.ts` (server up) | 0 | `3 passed (7.5s)`; `REAL_HTTP_CALLS count=36` |
-| `SKIP_E2E_WEBSERVER=1 E2E_BASE_URL=http://127.0.0.1:3199 npx playwright test --config playwright.real.config.ts` | 1 (expected) | `3 failed`, all `net::ERR_CONNECTION_REFUSED`, no `REAL_HTTP_CALLS` lines |
-| `cargo build --locked` (debug, for E2E) | 0 | `Finished dev profile ... in 20.30s` |
-| `cargo-deny check licenses bans sources` | **NOT RUN** | Binary absent locally (`cargo-deny` not installed); exit 127 on version probe. CI installs it. |
+| `cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0387` | 0 | 1590 advisories, `warning: 1 allowed warning found` (chrono `RUSTSEC-2026-0543`, unmaintained, not a vulnerability) |
+| `cargo build --release --locked` | 0 | `Finished release profile ... in 2m 59s` |
+| `npm ci` (frontend) | SKIPPED | `node_modules` already present |
+| `npm run lint` (frontend) | 0 | Warnings only (`only-export-components`, `set-state-in-effect`), no errors |
+| `npm test` (frontend) | 0 | `Test Files 15 passed (15)`, `Tests 156 passed (156)` |
+| `npm run build` (frontend) | 0 | `✓ built in 653ms` |
+| `npx playwright test --config playwright.real.config.ts` (server up) | 0 | `5 passed (8.0s)` |
+| `SKIP_E2E_WEBSERVER=1 npx playwright test --config playwright.real.config.ts` | 1 (expected) | `5 failed`, backend unreachable at `http://127.0.0.1:3123` |
+| `cargo-deny check licenses bans sources` | **NOT RUN** | Binary absent locally (`error: no such command: deny`); not installed. CI installs it. |
 
 `cargo test --locked` per target, all `0 failed; 0 ignored`:
 
 ```
-src/lib.rs                         461 passed; finished in 3.62s
+src/lib.rs                         475 passed; finished in 3.45s
 src/main.rs                          3 passed; finished in 0.00s
-tests/cross_tenant_isolation.rs     10 passed; finished in 6.61s
-tests/detectors_integration.rs      19 passed; finished in 4.52s
+tests/cross_tenant_isolation.rs     10 passed; finished in 6.43s
+tests/detectors_integration.rs      19 passed; finished in 2.86s
 tests/docs_links.rs                  1 passed; finished in 0.00s
-tests/full_backend.rs               34 passed; finished in 30.85s
-tests/golden_detectors.rs            3 passed; finished in 0.12s
-tests/organization_migration.rs      1 passed; finished in 0.25s
-tests/postgres_smoke.rs             20 passed; finished in 2.28s
-tests/production_hardening.rs       24 passed; finished in 1.72s
-tests/redis_state.rs                 4 passed; finished in 0.01s
-tests/user_journey_qa.rs             1 passed; finished in 2.63s
+tests/full_backend.rs               34 passed; finished in 32.53s
+tests/golden_detectors.rs            3 passed; finished in 0.11s
+tests/organization_migration.rs      1 passed; finished in 0.19s
+tests/postgres_smoke.rs             21 passed; finished in 2.39s
+tests/production_hardening.rs       24 passed; finished in 1.74s
+tests/redis_state.rs                 4 passed; finished in 0.06s
+tests/user_journey_qa.rs             1 passed; finished in 2.69s
 Doc-tests codasaurus                 0 passed; finished in 0.00s
 ```
 
-The full suite was also run a **second time against the same reused DB**: exit 0, again 581 passed /
-0 failed. The earlier claim that `tests/full_backend.rs:3431` fails on a reused DB was **not
-reproduced** at this HEAD; the containing test
-`full_user_journey_bootstrap_auth_config_sync_review_teardown` (`tests/full_backend.rs:3350`) also
-passed twice in isolation. That historical risk is retired, not confirmed fixed by a code change.
+The first E2E attempt reused the database `cargo test` had populated, which left 19 `owner` rows
+behind: `/api/setup/status` returned `admin:true`, global-setup skipped owner creation, and logins
+got 401. Re-running against a second fresh disposable database gave 5/5. CI uses a fresh test
+database, so this was a local-only harness artefact, not a product defect. Local Node is v26.13.1
+against the Node 22 stated in `AGENTS.md`; lint, test and build still passed.
 
 ## 3. What was independently reviewed (and what that review rejected)
 
@@ -127,11 +127,14 @@ and dead-code audits against source. It was read-only: no test or runtime execut
   rejected as bypasses.
 
 **Still open from those audits (not fixed here):**
-- Severity-direction divergence: threshold/max family vs ascending-sort family; no single contract.
+- Severity ranking is shared for sort and merge sites by O-32 (`79ddbfb`), but the threshold/max
+  family remains separate; there is still no single contract across every site.
 - Two retry engines share backoff/jitter but differ in rate-limit header handling and metrics.
-- Auto-fix review POST reports success on 5xx without post-failure reconciliation.
-- `src/detectors/graph.rs` / `slop.rs` have no tests (O-18); process-global registry offline `AtomicBool`
-  (O-13); frontend MCP id/upsert (O-16); dead `database_provider` write (O-19).
+- Process-global registry offline `AtomicBool` (O-13) stays OPEN; RLS (`0059`) is unshipped. The MCP
+  prefix gate and multi-org `cfg(test)` fake remain as described in §5.
+- Auto-fix post-failure reconciliation is now FIXED by O-33 (`7cf2fb8`); graph/slop tests (O-18)
+  in `04ea439`, the frontend MCP id (O-16) via frontend `f5b1d35` pinned by `5f0cf76`, and the dead
+  `database_provider` write (O-19) in `06dc412`.
 
 ## 4. Measured performance (cited, not re-measured)
 
@@ -154,11 +157,12 @@ requests per endpoint):
 
 ## 5. REMAINING RISKS (no spin)
 
-1. **RLS is not shipped.** Migration `0059` does not exist. ADR-0002:25-26 preconditions remain open:
-   no application role that neither owns protected tables nor has `BYPASSRLS`, no per-transaction
-   tenant GUC, and test #9 (cross-tenant negative coverage as a release blocker) is not an RLS test.
-   Tenant isolation rests on application-level `organization_id` scoping only; a future query that
-   forgets the predicate has no database backstop. See `MULTI_ORG_CONTRACT_PLAN.md` §10.
+1. **RLS is not shipped.** Migration `0059` does not exist and was deliberately left out. ADR-0002:25-26
+   preconditions remain open: no application role that neither owns protected tables nor has
+   `BYPASSRLS`, no per-transaction tenant GUC, and test #9 (cross-tenant negative coverage as a release
+   blocker) is not an RLS test. Tenant isolation rests on application-level `organization_id` scoping
+   only; a future query that forgets the predicate has no database backstop. See
+   `RELEASE_READINESS.md` and `MULTI_ORG_CONTRACT_PLAN.md:4-9`.
 2. **Multi-org installation-claiming is proven only against the `cfg(test)` fake.** The claim tests
    call `claim_installation(..., "test-jwt", ...)` (`src/api/github.rs:539,589`; DB assertion at
    `tests/postgres_smoke.rs:998`). No real GitHub App installation or manifest flow was exercised;
@@ -167,38 +171,54 @@ requests per endpoint):
    (`src/mcp/mod.rs:20-76`) lowercases and splits on `_`, so camelCase/suffix forms such as
    `issueComment`, `file_append` and `jira_issue_transition` classify as read-only. Tool metadata is
    discarded (`:219`), the name-only list reaches LiteLLM with `"require_approval": "never"`
-   (`src/llm/mod.rs:38`). CAP-10's capability/risk classification and operator allowlist are absent.
-4. **Browser E2E is Chromium-only and partial.** The real-backend suite has 3 journeys — owner
-   sign-in, wrong-password control, workspace lifecycle — and does not cover the full dashboard
-   (settings, reviews, triage, invites, audit, MCP) or any real GitHub/IdP path. The backend review
+   (`src/llm/mod.rs:38`). CAP-10's capability/risk classification and operator allowlist are absent
+   (`RELEASE_READINESS_REPORT.md:169-174`, `FEATURE_INVENTORY.md:29`).
+4. **Browser E2E is Chromium-only and partial.** The real-backend suite has exactly 5 journeys —
+   sign-in, wrong-password control, workspace lifecycle, settings persistence and review visibility —
+   and does not cover triage, invites, audit, MCP or any real GitHub/IdP path. The backend review
    lifecycle is covered by Rust tests (`src/bot/worker.rs:721`, `tests/full_backend.rs:3350`), not
    by a browser. The suite is not wired into `.github/workflows/ci.yml`; it only runs by hand.
 5. **No push, therefore no CI run on this branch.** `git rev-parse --abbrev-ref --symbolic-full-name
    @{u}` reports "no upstream configured for branch 'hardening/2026-11-29'". All PASS results above
    are local, on one host, with a locally installed toolchain; the DCO, actionlint, Docker build and
-   cargo-deny CI jobs have not run.
-6. **`cargo-deny` was not run locally.** The binary is absent (exit 127 on version probe), so
+   cargo-deny CI jobs have never run.
+6. **`cargo-deny` was not run locally.** The binary is absent (`error: no such command: deny`), so
    licenses/bans/sources policy is unverified locally. CI installs it; until CI runs, that policy
    has no evidence at this HEAD.
-7. **Four documented OPEN issues remain**: O-13 (process-global registry
-   offline race), O-16 (frontend MCP fabricated `custom-` id / PUT upsert — the new lint warning at
-   `codasaurus-frontend/src/routes/mcp.tsx:407` is the same `Math.random` pattern), O-18 (detector
-   test gaps), O-19 (dead `database_provider` write). See `ISSUE_REGISTER.md`.
-8. **Audit findings left unfixed:** severity-direction divergence, retry-engine rate-limit/metrics
-   divergence, and auto-fix POST success-on-5xx without reconciliation. These are known and
-   triaged, not silent.
-9. **`cargo audit` is a time-of-check result with a degraded yank check.** Both runs reported
-   `couldn't check if the package is yanked: registry: request could not be completed in the allotted
-   timeframe` while still exiting 0. Only the three documented ignores were used; a new advisory
-   published after the run is not covered, and yanked-version status was not established.
-10. **Full review pipeline E2E is still absent.** No test calls `review_pr_with_options` end-to-end;
+7. **`cargo audit` is a time-of-check result and its yank check was degraded.** The earlier runs
+   reported that the yanked-version check could not complete while still exiting 0; the current run
+   reports 1590 advisories and `warning: 1 allowed warning found` (chrono `RUSTSEC-2026-0543`,
+   unmaintained, not a vulnerability). Only the three documented ignores were used; a new advisory
+   published after the run is not covered.
+8. **O-13 stays OPEN.** The process-global registry offline flag is written from four sites
+   (`src/serve.rs:98`, `src/api/settings.rs:431`, `src/bot/commands.rs:1139`,
+   `src/bot/review/pipeline.rs:165`) and `effective.offline` is resolved globally, not per repo.
+   Every cheap exit changes offline behaviour or admits no failing test first: an env-only read fails
+   open, task-local overrides break at `spawn_blocking` and `JoinSet`, and threading an `offline`
+   flag needs ~15-20 signatures across detectors and registry. See `ISSUE_REGISTER.md:21` and
+   `:93-101`.
+9. **`review_exists` ORs `commit_id` with the marker**, so reconciliation can accept a pre-existing
+   Tier-1 review as the auto-fix review for the same commit. That predicate is explicit in
+   `src/bot/review/github.rs:531-570` but was previously undocumented; see `REVIEW_E2E_SPEC.md:160`
+   and `ISSUE_REGISTER.md:12`. It is correct for de-duplication but means the auto-fix path can
+   treat a non-auto-fix review as its own.
+10. **A pre-existing unlocked test remains.** `manual_default_branch_survives_sync`
+    (`tests/full_backend.rs:3307`) still takes no serialisation guard; `0f90339` scoped only the
+    journey test at `:3350`, not this one. Running the suite concurrently with itself can still
+    contend on shared rows.
+11. **The Reviews LIST does not render `pr_title`.** The title is detail-only
+    (`codasaurus-frontend/src/routes/reviews.tsx:110-153` vs
+    `codasaurus-frontend/src/routes/review-detail.tsx:194-196`), reported at `TEST_EVIDENCE.md:750-756`
+    and deliberately not patched.
+12. **Severity ordering is user-visible.** Findings now order `blocking → warning → info` instead of
+    alphabetically (`blocking, info, warning`); no test pins the old order, only the new one
+    (O-30 / `333503e`; `TEST_EVIDENCE.md:661-819`). The 25-item prior-review LLM memory changes with it.
+13. **Two retry engines remain.** They share backoff/jitter but differ in rate-limit header handling
+    and metrics; not consolidated.
+14. **Full review pipeline E2E is still absent.** No test calls `review_pr_with_options` end-to-end;
     `REVIEW_E2E_SPEC.md` is a spec, not an implementation. Check-run creation has no GitHub
     idempotency key (`src/bot/github_extra.rs:347-348`), and inline finding comments can fail open
     to a duplicate when the comment list fails (`src/bot/review/github.rs:237-243`).
-11. **Live integrations remain unproven:** OIDC/ZITADEL, semantic retrieval effectiveness, learning
+15. **Live integrations remain unproven:** OIDC/ZITADEL, semantic retrieval effectiveness, learning
     rule effect on emitted findings, readiness fail-closed branches, and named assertions for 10
     inline-only detectors. Do not infer production behaviour from the local password-auth E2E.
-12. **Only 16 frontend lint warnings, but they are not all cosmetic:** besides fast-refresh and
-    `set-state-in-effect` noise, the unused `baseURL` import in
-    `src/tests/e2e-real/workspace-lifecycle.real.spec.ts:5` and the `Math.random` call at
-    `src/routes/mcp.tsx:407` are real signals. Lint exits 0 because they are warnings.

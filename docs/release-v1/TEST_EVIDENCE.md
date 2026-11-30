@@ -858,3 +858,74 @@ submodule carry only the intended commits. Raw logs:
 `/private/var/folders/g9/0vx7hgvx6j14dnsbyk32dy2w0000gn/T/opencode/review-e2e/`.
 `cargo audit`, `cargo-deny` and `cargo build --release` were not rerun here; the
 last recorded results are in the preceding gate sections.
+
+## Final gate at `d221b39` (2026-11-30)
+
+Backend HEAD `d221b39`, frontend pin `64399c9`, branch `hardening/2026-11-29`. No source changes
+were made for this pass. Both disposable Postgres databases were on `127.0.0.1:55432` and were
+dropped after their runs; Redis was the local `redis://127.0.0.1:6379` (no `FLUSHDB`/`FLUSHALL`; test
+keys are UUID-suffixed).
+
+| Command | Exit code | Key output |
+| --- | ---: | --- |
+| `cargo fmt --all -- --check` | 0 | no diff |
+| `cargo sort --check` | 0 | `Checking codasaurus...` |
+| `cargo clippy --locked --all-targets -- -D warnings` | 0 | `Finished dev profile` |
+| `cargo check --all-targets --locked` | 0 | `Finished dev profile` in 10.23s |
+| `cargo test --locked` | 0 | 13 binaries, 596 passed, 0 failed |
+| `cargo machete` | 0 | `didn't find any unused dependencies` |
+| `cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0387` | 0 | 1590 advisories; `warning: 1 allowed warning found` (chrono `RUSTSEC-2026-0543`, unmaintained, not a vulnerability) |
+| `cargo build --release --locked` | 0 | `Finished release profile` in 2m 59s |
+| `npm ci` | SKIPPED | `node_modules` already present |
+| `npm run lint` | 0 | warnings only (`only-export-components`, `set-state-in-effect`) |
+| `npm test` | 0 | `Test Files 15 passed (15)`; `Tests 156 passed (156)` |
+| `npm run build` | 0 | `✓ built in 653ms` |
+| `npx playwright test --config playwright.real.config.ts` | 0 | `5 passed (8.0s)` |
+| `SKIP_E2E_WEBSERVER=1 npx playwright test --config playwright.real.config.ts` | 1 | `5 failed`; backend unreachable at `http://127.0.0.1:3123` |
+| `cargo-deny check licenses bans sources` | NOT RUN | binary absent locally (`error: no such command: deny`) |
+
+`cargo audit` is time-of-check: the yank check was degraded in earlier runs (timed out while still
+exiting 0); the current run reports 1590 advisories and 1 allowed warning.
+
+Every `cargo test --locked` result line, verbatim:
+
+```
+test result: ok. 475 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.45s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.43s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.86s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 32.53s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.39s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.74s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.69s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+Total 596 across 13 binaries, in order: lib, main, cross_tenant_isolation, detectors_integration,
+docs_links, full_backend, golden_detectors, organization_migration, postgres_smoke,
+production_hardening, redis_state, user_journey_qa, doc-tests.
+
+Playwright, server up — the five journeys are the sign-in dashboard reach, the wrong-password
+control, the workspace lifecycle, settings persistence, and review visibility:
+
+```
+5 passed (8.0s)
+```
+
+Playwright, server down (`SKIP_E2E_WEBSERVER=1`):
+
+```
+5 failed
+backend unreachable at http://127.0.0.1:3123
+```
+
+Harness note: the first E2E attempt reused the database `cargo test` had used, which already held 19
+`owner` rows. `/api/setup/status` therefore returned `admin:true`, so global-setup's
+`ownerExists()` skipped `createOwner()` and logins got 401. Re-running against a second fresh
+disposable database gave 5/5. CI uses a fresh test database, so this was local-only. Local Node is
+v26.13.1 while `AGENTS.md` states Node 22; lint, test and build passed, but the drift is recorded
+here.
