@@ -212,9 +212,11 @@ pub async fn record_completed_review(
         effective_policy,
         has_blocking,
         None,
+        None,
         build_findings,
     )
     .await
+    .map(|id| id.expect("unfenced review writes always store a row"))
 }
 
 pub(crate) async fn record_completed_review_with_check(
@@ -223,12 +225,30 @@ pub(crate) async fn record_completed_review_with_check(
     effective_policy: &Value,
     has_blocking: bool,
     pending_check: Option<&Value>,
+    job_lease: Option<&str>,
     build_findings: impl FnOnce(i64) -> Vec<FindingCreate>,
-) -> Result<i64, sqlx::Error> {
+) -> Result<Option<i64>, sqlx::Error> {
     let mut policy = effective_policy.clone();
     policy.sort_all_objects();
     let fingerprint = hex::encode(Sha256::digest(policy.to_string()));
     let mut tx = pool.as_pg().begin().await?;
+    // Fence the whole write with the queue lease: a reclaimed worker must not
+    // reset or overwrite the result persisted by its successor. FOR SHARE keeps
+    // a concurrent claim from stealing the lease between this check and commit.
+    if let Some(lease) = job_lease {
+        let owned = sqlx::query_scalar::<_, String>(
+            "SELECT lease_id::text FROM review_jobs
+              WHERE lease_id::text = $1 AND status = 'running' FOR SHARE",
+        )
+        .bind(lease)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+        if !owned {
+            tracing::warn!(%lease, "review lease lost before persistence; keeping the existing result");
+            return Ok(None);
+        }
+    }
     let organization_id: String =
         sqlx::query_scalar("SELECT organization_id::text FROM repos WHERE id = $1")
             .bind(review.repo_id)
@@ -271,7 +291,7 @@ pub(crate) async fn record_completed_review_with_check(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(review.id)
+    Ok(Some(review.id))
 }
 
 pub(crate) async fn pending_github_check(
@@ -520,4 +540,144 @@ pub async fn get_stats(
         "reviews_last_7_days": stats.reviews_last_7_days,
         "dismissals_last_7_days": stats.dismissals_last_7_days,
     }))
+}
+
+#[cfg(test)]
+mod lease_guard_tests {
+    use super::*;
+    use crate::db::{create_pool, test_database_url, DEFAULT_ORGANIZATION_ID, TEST_POOL_LOCK};
+
+    #[tokio::test]
+    async fn stale_worker_cannot_overwrite_the_current_owners_result() {
+        let _guard = TEST_POOL_LOCK.lock().await;
+        let pool = create_pool(&test_database_url()).await.unwrap();
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let installation = (uuid::Uuid::new_v4().as_u128() & (i64::MAX as u128 - 1)) as i64;
+        assert!(crate::db::installations::claim_for_organization(
+            &pool,
+            DEFAULT_ORGANIZATION_ID,
+            installation,
+        )
+        .await
+        .unwrap());
+        let repo = crate::db::repos::create_repo(
+            &pool,
+            DEFAULT_ORGANIZATION_ID,
+            &crate::db::RepoCreate {
+                github_id: Some(installation),
+                full_name: format!("fixture/lease-review-{unique}"),
+                owner: "fixture".into(),
+                name: unique.clone(),
+                default_branch: None,
+                installation_id: installation,
+                private: true,
+            },
+        )
+        .await
+        .unwrap();
+        let job_id = crate::bot::queue::enqueue(
+            &pool,
+            DEFAULT_ORGANIZATION_ID,
+            &repo.full_name,
+            7,
+            &format!("sha-{unique}"),
+            Some(installation),
+            "opened",
+        )
+        .await
+        .unwrap();
+
+        // Worker A owns the claim (and starts its review).
+        let first = crate::bot::queue::claim_next(&pool, 600)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.id, job_id);
+
+        // The lease expires; worker B reclaims the same job.
+        sqlx::query(
+            "UPDATE review_jobs SET leased_until = NOW() - INTERVAL '1 second' WHERE id = $1",
+        )
+        .bind(job_id)
+        .execute(pool.as_pg())
+        .await
+        .unwrap();
+        let second = crate::bot::queue::claim_next(&pool, 600)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(first.lease_id, second.lease_id);
+
+        let review = ReviewCreate {
+            repo_id: repo.id,
+            pr_number: 7,
+            pr_title: Some("fixture".into()),
+            pr_author: None,
+            pr_base_branch: None,
+            pr_head_branch: None,
+            pr_head_sha: Some(format!("sha-{unique}")),
+        };
+        let policy = serde_json::json!({});
+        // B persists its verdict as the current owner.
+        let b_id = record_completed_review_with_check(
+            &pool,
+            &review,
+            &policy,
+            false,
+            None,
+            Some(&second.lease_id),
+            |_| Vec::new(),
+        )
+        .await
+        .unwrap()
+        .expect("the current owner can persist");
+
+        // A finishes late and tries to persist its (blocking) verdict.
+        let a_result = record_completed_review_with_check(
+            &pool,
+            &review,
+            &policy,
+            true,
+            None,
+            Some(&first.lease_id),
+            |_| Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        let status: String = sqlx::query_scalar("SELECT status FROM reviews WHERE id = $1")
+            .bind(b_id)
+            .fetch_one(pool.as_pg())
+            .await
+            .unwrap();
+        assert_eq!(
+            status, "passed",
+            "stale worker overwrote the current owner's result"
+        );
+        assert!(
+            a_result.is_none(),
+            "stale worker must be rejected by the lease guard"
+        );
+
+        sqlx::query("DELETE FROM reviews WHERE id = $1")
+            .bind(b_id)
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM review_jobs WHERE id = $1")
+            .bind(job_id)
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+        assert!(
+            crate::db::repos::delete_repo(&pool, DEFAULT_ORGANIZATION_ID, repo.id)
+                .await
+                .unwrap()
+        );
+        sqlx::query("DELETE FROM github_installations WHERE id = $1")
+            .bind(installation)
+            .execute(pool.as_pg())
+            .await
+            .unwrap();
+    }
 }

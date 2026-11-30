@@ -25,6 +25,8 @@ pub struct ReviewOptions {
     pub force_draft: bool,
     /// Bypass completed same-SHA claim (slash `@codasaurus review`).
     pub force_rereview: bool,
+    /// Queue lease the caller must still own when it persists the verdict.
+    pub job_lease: Option<String>,
 }
 
 impl Default for ReviewOptions {
@@ -34,6 +36,7 @@ impl Default for ReviewOptions {
             auto_review_diff: true,
             force_draft: false,
             force_rereview: false,
+            job_lease: None,
         }
     }
 }
@@ -71,6 +74,7 @@ pub(crate) async fn review_pr_with_options(
     let head_sha = super::github::pull_request_head(pr)?;
 
     let pool = crate::bot::CONFIG_POOL.get();
+    let job_lease = options.job_lease.clone();
 
     // Honor dashboard active toggle (single fetch; reused for config overlay below).
     let db_repo = if let Some(pool) = pool {
@@ -967,7 +971,7 @@ pub(crate) async fn review_pr_with_options(
                 Some((&gate_result, block_on_gate_failure)),
             )
         });
-        let review_id = persist_review(
+        let Some(review_id) = persist_review(
             repo_id,
             repo_name,
             pr_number,
@@ -978,8 +982,17 @@ pub(crate) async fn review_pr_with_options(
             gate_blocks_review,
             &policy_snapshot,
             check.as_ref(),
+            job_lease.as_deref(),
         )
-        .await?;
+        .await?
+        else {
+            tracing::warn!(
+                repo = repo_name,
+                pr = pr_number,
+                "review lease lost before persistence; leaving the current result in place"
+            );
+            return Ok(ReviewRunOutcome::Superseded);
+        };
         let publication = finish_review(review_id, check).await;
         if matches!(publication, Ok(ReviewRunOutcome::Superseded)) {
             return publication;
@@ -1168,7 +1181,7 @@ pub(crate) async fn review_pr_with_options(
     let check = policy_pack
         .create_check_run
         .then(|| build_review_check(&findings.findings, &summary_extra, check_run_gate));
-    let review_id = persist_review(
+    let Some(review_id) = persist_review(
         repo_id,
         repo_name,
         pr_number,
@@ -1179,8 +1192,17 @@ pub(crate) async fn review_pr_with_options(
         has_blocking || gate_blocks_review,
         &policy_snapshot,
         check.as_ref(),
+        job_lease.as_deref(),
     )
-    .await?;
+    .await?
+    else {
+        tracing::warn!(
+            repo = repo_name,
+            pr = pr_number,
+            "review lease lost before persistence; leaving the current result in place"
+        );
+        return Ok(ReviewRunOutcome::Superseded);
+    };
     let publication = finish_review(review_id, check).await;
     if matches!(publication, Ok(ReviewRunOutcome::Superseded)) {
         return publication;
@@ -1322,7 +1344,8 @@ async fn persist_review(
     has_blocking: bool,
     policy_snapshot: &serde_json::Value,
     pending_check: Option<&ReviewCheck>,
-) -> Result<i64> {
+    job_lease: Option<&str>,
+) -> Result<Option<i64>> {
     let pending_check = pending_check.map(serde_json::to_value).transpose()?;
     save_review_to_db(
         repo_id,
@@ -1337,6 +1360,7 @@ async fn persist_review(
         has_blocking,
         policy_snapshot,
         pending_check.as_ref(),
+        job_lease,
     )
     .await
 }
@@ -1803,6 +1827,7 @@ mod tests {
             &policy,
             false,
             Some(&invalid_payload),
+            None,
             |_| Vec::new(),
         )
         .await
@@ -1819,9 +1844,11 @@ mod tests {
             &policy,
             false,
             Some(&payload),
+            None,
             |_| Vec::new(),
         )
-        .await?;
+        .await?
+        .expect("unfenced review write stores a review");
         // The failure path releases its claim, but the review and payload stay durable.
         state.release_sha_claim(&repo, pr, sha).await?;
         let retry_pool = db::create_pool(&url).await?;

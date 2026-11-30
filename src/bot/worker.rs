@@ -397,6 +397,7 @@ async fn process_queued_review(
         auto_review_diff: true,
         force_draft: false,
         force_rereview: false,
+        job_lease: Some(lease_id.to_string()),
     };
 
     let result = timeout(Duration::from_secs(timeout_secs), async {
