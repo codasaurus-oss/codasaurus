@@ -1,0 +1,8 @@
+# Numeric env knobs should go through src/env.rs (u32/u64/usize), which
+# rejects zero and non-numeric values. Local copies drift and accept zero.
+id: inline-env-numeric-parse
+language: Rust
+severity: warning
+message: inline numeric env parsing; prefer crate::env::u32/u64/usize
+rule:
+  pattern: std::env::var($K).ok().and_then(|$V| $V.parse().ok())

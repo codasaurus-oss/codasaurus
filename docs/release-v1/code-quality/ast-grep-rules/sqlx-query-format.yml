@@ -1,0 +1,11 @@
+# Parameterise SQL with bind(); format! interpolation risks injection and
+# defeats prepared-statement caching.
+id: sqlx-query-format
+language: Rust
+severity: error
+message: sqlx query built with format!; bind values instead of interpolating
+rule:
+  any:
+    - pattern: sqlx::query(&format!($$$ARGS))
+    - pattern: sqlx::query_as(&format!($$$ARGS))
+    - pattern: sqlx::query_scalar(&format!($$$ARGS))
