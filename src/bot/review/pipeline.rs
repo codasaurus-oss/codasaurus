@@ -2322,8 +2322,14 @@ mod tests {
         assert_eq!(list.status(), StatusCode::OK);
         let list_bytes = list.into_body().collect().await?.to_bytes();
         let list: serde_json::Value = serde_json::from_slice(&list_bytes)?;
-        assert_eq!(list["total"].as_i64(), Some(1));
-        assert_eq!(list["reviews"][0]["id"].as_i64(), Some(review_id));
+        // Scope to our review id: other tests may leave rows in the shared
+        // bootstrap workspace, so an exact total is not a safe assertion.
+        let listed = list["reviews"]
+            .as_array()
+            .expect("reviews array")
+            .iter()
+            .any(|row| row["id"].as_i64() == Some(review_id));
+        assert!(listed, "the review must be visible in the list");
 
         let detail = app
             .clone()
