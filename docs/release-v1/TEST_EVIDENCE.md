@@ -657,3 +657,51 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
   deleting it. Behaviour is unchanged.
 - Clippy was a cache hit on an unchanged tree.
 - No CI wiring for this suite was added.
+
+## Final gate at `79ddbfb` (2026-11-30) — severity ordering
+
+Three commits: `333503ec94bb6ce87831ae2c3d2ff6d5d57d4d45` (severity priority ordering in the three
+finding readers), `d18bd92eda5ab36d547c273a63b1371238460c91` (`critical` folded into `blocking` at the
+LLM/Tier-1 boundary) and `79ddbfbbb72bd5e2bc63d76721f9d07acd199b87` (one `severity_rank` shared by the
+sort and merge sites).
+
+O-30 changes what users see, deliberately. Findings used to be ordered by the severity string itself,
+so `info` sorted before `warning`; they now order by tier priority, `blocking, warning, info`, with
+the same `file_path` tie-break and the same rows. That also fixes the 25-item prior-review LLM memory,
+where `info` could displace `warning`. The proof is fail-then-pass on the same test: before the fix
+`finding_severity_orders_blocking_warning_info` failed with `left: ["blocking", "info", "warning"]` /
+`right: ["blocking", "warning", "info"]` (exit 101); after it the same test passes (exit 0).
+
+| Command | Exit code | Key output | Result |
+| --- | --- | --- | --- |
+| `cargo fmt --all -- --check` | 0 | no output | PASS |
+| `cargo fmt --check` | 0 | no output | PASS |
+| `cargo sort --check` | 0 | `Checking codasaurus...` (cargo-sort 2.1.5) | PASS |
+| `cargo clippy --locked --all-targets -- -D warnings` | 0 | 0 warnings, 0 errors | PASS |
+| `cargo test --locked` | 0 | 13 binaries, 596 passed, 0 failed, 0 ignored | PASS |
+| `npm run lint` | 0 | 15 pre-existing warnings, 0 errors | PASS |
+| `npm test` | 0 | 15 files / 156 tests | PASS |
+| `npm run build` | 0 | built in 470ms | PASS |
+| `npm ci` | — | node_modules already present | NOT RUN |
+
+Every `cargo test --locked` result line, verbatim:
+
+```
+test result: ok. 475 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.90s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.26s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.81s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.53s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.77s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.94s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+Total 596. The database was a fresh disposable `severity_gates_80286` on `127.0.0.1:55432`, dropped
+after the run; no shared database was used, and the password came from `.env` and is not recorded
+here.
