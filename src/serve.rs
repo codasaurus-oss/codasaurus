@@ -60,10 +60,6 @@ pub async fn serve(
     tracing::info!("Database connected (PostgreSQL)");
     println!("  Database connected (PostgreSQL)");
 
-    // Mark setup database step complete for Compose / env-based boots.
-    // Do not persist DATABASE_URL credentials into app_config.
-    let _ = crate::db::config::set_config(&pool, "database_provider", "postgres").await;
-
     // Try loading bot config from DB (setup wizard may have stored it),
     // with env vars taking precedence.
     let bot_config = resolve_bot_config(&pool, host, port, env_bot_config).await;

@@ -579,8 +579,6 @@ pub(crate) async fn setup_database(
                     "Postgres URL validated (not stored; set DATABASE_URL for the server)".into();
             }
 
-            db::config::set_config(&state.pool, "database_provider", "postgres").await?;
-
             Ok(Json(SetupResponse {
                 status: "ok".into(),
                 message: Some(message),
