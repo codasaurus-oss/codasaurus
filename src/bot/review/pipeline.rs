@@ -1785,6 +1785,163 @@ async fn complete_sha_claim(
 mod tests {
     use super::publication_target_is_current;
 
+    /// Minimal local chat-completions endpoint: returns one fixed structured
+    /// review so `maybe_post_auto_improve` reaches the auto-fix posting path.
+    fn fake_llm_base_url(review: serde_json::Value) -> String {
+        let app = axum::Router::new().fallback(move || {
+            let content = review.to_string();
+            async move {
+                axum::Json(serde_json::json!({
+                    "choices": [{"message": {"content": content}}]
+                }))
+            }
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fake LLM listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking fake LLM listener");
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("fake LLM runtime");
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, app).await.unwrap();
+            });
+        });
+        base
+    }
+
+    /// The main Tier-1 review is published for `head_sha` before auto-improve
+    /// runs (`publish_pr_review` at pipeline.rs:1090). The auto-fix review is a
+    /// different kind, so its idempotency check must not match the main review
+    /// on `commit_id` alone. Regression: the auto-fix review used to be skipped.
+    #[tokio::test]
+    async fn auto_improve_posts_fix_review_despite_main_review_on_same_sha() -> anyhow::Result<()> {
+        let _guard = crate::db::TEST_POOL_LOCK.lock().await;
+        let fake = crate::github_api::test_support::fake();
+        fake.reset();
+        let client = reqwest::Client::new();
+        let head_sha = "auto-fix-pipeline-head";
+        let pr_number = 7717;
+
+        // Gate is open: no blocking Tier-1 findings, auto_review_diff enabled.
+        assert!(crate::llm::should_run_auto_improve(
+            false,
+            &["src/lib.rs".to_string()],
+            true,
+            1,
+            200,
+        ));
+
+        // The real pipeline publishes the main review before auto-improve.
+        let main_body = serde_json::json!({
+            "commit_id": head_sha,
+            "body": "### Codasaurus\n\nTier-1 findings",
+            "event": "COMMENT",
+        });
+        assert!(
+            super::publish_pr_review(
+                &client,
+                "Bearer test",
+                "acme/repo",
+                pr_number,
+                head_sha,
+                "findings",
+                &main_body,
+            )
+            .await?
+        );
+        assert_eq!(fake.review_posts().len(), 1);
+
+        let review = serde_json::json!({
+            "verdict": "fix-before-ship",
+            "issues": [{
+                "severity": "warning",
+                "category": "correctness",
+                "file": "src/lib.rs",
+                "line": 3,
+                "description": "off-by-one loop bound includes terminal index",
+                "suggestion": "use an exclusive bound",
+                "confidence": "high",
+                "rationale": "the loop bound includes the terminal index so it runs one extra time",
+                "replacement": {"original": "let n = 0;", "replacement": "let n = 1;"}
+            }],
+            "summary": "One loop-bound nit."
+        });
+        let base_url = fake_llm_base_url(review);
+        let llm_cfg = crate::llm::LlmConfig {
+            api_key: String::new(),
+            model: "test-model".into(),
+            text_model: "test-model".into(),
+            max_tokens: 512,
+            temperature: 0.0,
+            base_url: format!("{base_url}/v1"),
+            embedding_model: String::new(),
+        };
+        let files = vec![serde_json::json!({
+            "filename": "src/lib.rs",
+            "patch": "@@ -1,3 +1,3 @@\n let x = 1;\n-let n = 0;\n+let n = 1;\n",
+        })];
+
+        super::maybe_post_auto_improve(
+            &client,
+            "Bearer test",
+            crate::db::DEFAULT_ORGANIZATION_ID,
+            "acme/repo",
+            pr_number,
+            head_sha,
+            &files,
+            &llm_cfg,
+            &crate::llm::ReviewContext::default(),
+            &None,
+            20_000,
+            10,
+            &[],
+            None,
+            false,
+        )
+        .await?;
+
+        let posts = fake.review_posts();
+        assert_eq!(posts.len(), 2, "main review + auto-fix review: {posts:?}");
+        assert_eq!(
+            posts
+                .iter()
+                .filter(|post| post["body"]
+                    .as_str()
+                    .is_some_and(|body| body.contains("<!-- codasaurus:auto-fix -->")))
+                .count(),
+            1,
+            "exactly one auto-fix review: {posts:?}"
+        );
+
+        // A retried auto-improve must not post a second auto-fix review.
+        super::maybe_post_auto_improve(
+            &client,
+            "Bearer test",
+            crate::db::DEFAULT_ORGANIZATION_ID,
+            "acme/repo",
+            pr_number,
+            head_sha,
+            &files,
+            &llm_cfg,
+            &crate::llm::ReviewContext::default(),
+            &None,
+            20_000,
+            10,
+            &[],
+            None,
+            false,
+        )
+        .await?;
+        assert_eq!(fake.review_posts().len(), 2, "retry posted a duplicate");
+        fake.reset();
+        Ok(())
+    }
+
     #[tokio::test]
     async fn github_check_checkpoint_survives_failed_publication_and_clears_with_the_claim(
     ) -> anyhow::Result<()> {

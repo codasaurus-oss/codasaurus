@@ -557,6 +557,46 @@ pub(crate) async fn review_exists(
     Ok(false)
 }
 
+/// True when GitHub already has a review whose body carries `marker`.
+///
+/// Unlike [`review_exists`], this ignores `commit_id` on purpose: the auto-fix
+/// review is a different kind from the Tier-1 review already posted for the
+/// same commit, so SHA matching would suppress it entirely.
+pub(crate) async fn review_exists_with_marker(
+    client: &reqwest::Client,
+    auth_header: &str,
+    repo_name: &str,
+    pr_number: i64,
+    marker: &str,
+) -> Result<bool> {
+    let headers = github_api_headers(auth_header)?;
+    for page in 1..=MAX_REVIEW_PAGES {
+        let url = format!(
+            "{}/repos/{repo_name}/pulls/{pr_number}/reviews?per_page=100&page={page}",
+            github_api_base(),
+        );
+        let reviews: Vec<serde_json::Value> = github_get(
+            client,
+            &headers,
+            &url,
+            "list_pr_reviews",
+            &RetryConfig::quick(),
+        )
+        .await?;
+        let page_len = reviews.len();
+        if reviews
+            .iter()
+            .any(|r| r["body"].as_str().is_some_and(|body| body.contains(marker)))
+        {
+            return Ok(true);
+        }
+        if page_len < 100 {
+            break;
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{next_github_link, parse_fingerprint_markers};

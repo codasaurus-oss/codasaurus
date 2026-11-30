@@ -3,7 +3,7 @@ use crate::state::ReviewState;
 use anyhow::Result;
 use std::fmt::Write;
 
-use super::github::{post_or_update_comment, review_exists};
+use super::github::{post_or_update_comment, review_exists_with_marker};
 
 /// Marks the body of the LLM auto-fix suggestion review so its own idempotency
 /// check never collides with the Tier-1 review already posted for the same commit.
@@ -206,16 +206,9 @@ async fn post_auto_fix_suggestions(
         return Ok(());
     }
 
-    if review_exists(
-        client,
-        auth_header,
-        repo_name,
-        pr_number,
-        head_sha,
-        Some(AUTO_FIX_MARKER),
-    )
-    .await
-    .unwrap_or(false)
+    if review_exists_with_marker(client, auth_header, repo_name, pr_number, AUTO_FIX_MARKER)
+        .await
+        .unwrap_or(false)
     {
         return Ok(());
     }
@@ -255,13 +248,12 @@ async fn post_auto_fix_suggestions(
         // Ambiguous failure: the create may have landed server-side. Re-list by
         // marker and reconcile instead of re-POSTing; surface the original error
         // only when no marked review exists.
-        return match review_exists(
+        return match review_exists_with_marker(
             client,
             auth_header,
             repo_name,
             pr_number,
-            head_sha,
-            Some(AUTO_FIX_MARKER),
+            AUTO_FIX_MARKER,
         )
         .await
         {
