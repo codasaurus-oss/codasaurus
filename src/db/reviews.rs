@@ -354,7 +354,7 @@ pub async fn get_findings_for_review(
         Finding,
         "SELECT * FROM findings
          WHERE organization_id = ?::text::uuid AND review_id = ?
-         ORDER BY severity, file_path",
+         ORDER BY CASE severity WHEN 'blocking' THEN 0 WHEN 'warning' THEN 1 WHEN 'info' THEN 2 ELSE 3 END, file_path",
         organization_id,
         review_id
     )
@@ -369,7 +369,7 @@ pub(crate) async fn get_organization_findings(
         pool,
         Finding,
         "SELECT * FROM findings WHERE organization_id = ?::text::uuid AND review_id = ?
-         ORDER BY severity, file_path",
+         ORDER BY CASE severity WHEN 'blocking' THEN 0 WHEN 'warning' THEN 1 WHEN 'info' THEN 2 ELSE 3 END, file_path",
         organization_id,
         review_id
     )
@@ -395,7 +395,7 @@ pub async fn get_latest_completed_findings_for_pr(
            ORDER BY r.completed_at DESC NULLS LAST, r.created_at DESC
            LIMIT 1
          )
-         ORDER BY f.severity, f.file_path",
+         ORDER BY CASE f.severity WHEN 'blocking' THEN 0 WHEN 'warning' THEN 1 WHEN 'info' THEN 2 ELSE 3 END, f.file_path",
         organization_id,
         organization_id,
         repo_id,

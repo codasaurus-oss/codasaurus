@@ -1540,3 +1540,92 @@ async fn latest_completed_findings_ignore_newer_pending_reviews() {
         .await
         .expect("cleanup");
 }
+
+#[tokio::test]
+async fn finding_severity_orders_blocking_warning_info() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = db::create_pool(&pg_url()).await.expect("pool");
+    let suffix = uuid::Uuid::new_v4().simple();
+    let full_name = format!("acme/severity-{suffix}");
+    let repo = db::repos::create_repo(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        &db::models::RepoCreate {
+            github_id: Some((uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64),
+            full_name: full_name.clone(),
+            owner: "acme".into(),
+            name: format!("severity-{suffix}"),
+            default_branch: Some("main".into()),
+            installation_id: 1,
+            private: false,
+        },
+    )
+    .await
+    .expect("repo");
+    let review = db::models::ReviewCreate {
+        repo_id: repo.id,
+        pr_number: 11,
+        pr_title: None,
+        pr_author: None,
+        pr_base_branch: None,
+        pr_head_branch: None,
+        pr_head_sha: Some(format!("sha-{suffix}")),
+    };
+    let finding = |severity: &str, file_path: &str| db::models::FindingCreate {
+        review_id: 0,
+        fingerprint: Some(format!("{severity}:{file_path}")),
+        file_path: file_path.into(),
+        line_start: None,
+        line_end: None,
+        column_start: None,
+        column_end: None,
+        severity: severity.into(),
+        detector: "test".into(),
+        rule_id: None,
+        message: severity.into(),
+        suggested_fix: None,
+        code_snippet: None,
+        context: None,
+        category: None,
+        confidence: Some(4),
+        judge_rationale: None,
+    };
+    let review_id =
+        db::reviews::record_completed_review(&pool, &review, &serde_json::json!({}), true, |id| {
+            vec![
+                finding("info", "a_info.rs"),
+                finding("warning", "m_warning.rs"),
+                finding("blocking", "z_blocking.rs"),
+            ]
+            .into_iter()
+            .map(|mut f| {
+                f.review_id = id;
+                f
+            })
+            .collect()
+        })
+        .await
+        .expect("completed review");
+
+    let prior = db::reviews::get_latest_completed_findings_for_pr(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        repo.id,
+        11,
+    )
+    .await
+    .expect("prior findings");
+    let severities: Vec<_> = prior.iter().map(|f| f.severity.as_str()).collect();
+    assert_eq!(severities, ["blocking", "warning", "info"]);
+
+    let for_review =
+        db::reviews::get_findings_for_review(&pool, db::DEFAULT_ORGANIZATION_ID, review_id)
+            .await
+            .expect("review findings");
+    let severities: Vec<_> = for_review.iter().map(|f| f.severity.as_str()).collect();
+    assert_eq!(severities, ["blocking", "warning", "info"]);
+
+    db::repos::delete_repo(&pool, db::DEFAULT_ORGANIZATION_ID, repo.id)
+        .await
+        .expect("cleanup");
+}
