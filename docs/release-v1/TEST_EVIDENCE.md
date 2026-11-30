@@ -530,3 +530,130 @@ No `REAL_HTTP_CALLS` lines appear. A suite that mocked `**/api/**` would still p
 cannot reach a page at all. Both databases were dropped after the runs; parent and submodule were
 clean. `cargo audit` is a time-of-check result (advisory DB fetched over the network) and its yank
 check timed out in this run; neither `cargo-deny` nor CI has evidence at this HEAD.
+
+## Settings round-trip browser E2E: fourth journey (2026-11-30)
+
+Date 2026-11-30, branch `hardening/2026-11-29`, backend HEAD `0fbf14f`, frontend submodule
+cbf6350dae1fbd85b55c18c506c2d525f3dcde18. **This supersedes the earlier report that the real-backend E2E covered only
+three journeys** (the 3-test run recorded above): the suite now has four tests in three specs.
+
+### Setting chosen: `max_warnings`
+
+`max_warnings` (dashboard label "Max warnings", Settings → Advanced tab → Review policy, number
+input) is in `ALLOWED_KEYS` (`src/api/settings.rs:55-118`), written through
+`PUT /api/settings/max_warnings` (`src/api/settings.rs:397-415`), returned by `GET /api/settings`
+(`src/api/settings.rs:145-218`), and validated as a non-negative integer before any write
+(`src/api/settings.rs:237-246`, `:285-286`). It is not sensitive, needs no restart, and triggers no
+GitHub or outbound network call. That makes it representative of the owner-only settings
+write → persist → read path without dragging in a credential or an external dependency.
+
+### Spec and config
+
+New spec `codasaurus-frontend/src/tests/e2e-real/settings-persistence.real.spec.ts:43` (43:1). The
+config `codasaurus-frontend/playwright.real.config.ts` is unchanged; the existing three journeys are
+untouched.
+
+### What it asserts
+
+1. Real login through the form returns 200 (`POST /api/auth/login`, asserted via `waitForResponse`).
+2. The `PUT /api/settings/max_warnings` response status is 200, also asserted via `waitForResponse`.
+3. A full `page.reload()` leaves the new value in the "Max warnings" field.
+4. The value reads back through an authenticated `GET /api/settings` and matches.
+5. Submitting `-1` returns 400 with visible `Something went wrong` and
+   `max_warnings must be a non-negative integer`, and the stored value is unchanged.
+6. The original value is restored with a `PUT` that returns 200, so the run is repeatable.
+
+No `page.route` intercepts `/api/**`, no cookie is injected, no auth bypass is added.
+
+### Live run (server up)
+
+`npx playwright test --config playwright.real.config.ts` from `codasaurus-frontend`, exit 0. Fresh
+database `codasaurus_e2e_settings_20261130_160409` on `127.0.0.1:55432` (password from the ignored
+`.env`, never recorded), Redis `redis://127.0.0.1:6379`, backend built with `cargo build --locked`,
+SPA built with `npm run build`. Verbatim key output:
+
+```
+[WebServer]   ⚠ Webhook secret is empty — all GitHub events will return 401
+[WebServer]   → Run the setup wizard to configure your GitHub App
+
+Running 4 tests using 3 workers
+
+REAL_WORKSPACE_JOURNEY second_org=33da4017-2f81-4fb8-8a3a-250f1cb014b3 repo=e2e/tenant-mx34s7pg
+  ✓  2 [chromium] › src/tests/e2e-real/workspace-lifecycle.real.spec.ts:50:1 › an owner creates and switches workspaces through the browser and the data view follows (2.6s)
+REAL_SETTINGS_JOURNEY original=<unset> saved=7
+  ✓  3 [chromium] › src/tests/e2e-real/settings-persistence.real.spec.ts:43:1 › max warnings persists through the real backend, rejects invalid input and restores (2.8s)
+REAL_HTTP_CALLS count=36
+...
+  ✓  1 [chromium] › src/tests/e2e-real/critical-journey.real.spec.ts:16:1 › an owner signs in to the real backend and reaches the dashboard (3.0s)
+  ✓  4 [chromium] › src/tests/e2e-real/critical-journey.real.spec.ts:59:1 › a wrong password is rejected without a session cookie (592ms)
+
+  4 passed (7.7s)
+```
+
+The 36 `REAL_HTTP_CALLS` lines are the fixed post-login asset/API window logged by the sign-in spec,
+not the whole session. The database was dropped after both runs.
+
+### Server-down control
+
+`SKIP_E2E_WEBSERVER=1 E2E_BASE_URL=http://127.0.0.1:3199 npx playwright test --config
+playwright.real.config.ts`, exit 1, `4 failed`. Every failure is
+`Error: page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:3199/#/login`, with zero
+`REAL_HTTP_CALLS` and zero `REAL_SETTINGS_JOURNEY` lines. A mocked suite would still pass here.
+
+### Gates
+
+| Command | Exit | Result |
+| --- | --- | --- |
+| `npm run build` (frontend) | 0 | `✓ built in 619ms` |
+| `npm test` (frontend) | 0 | `Test Files 15 passed (15)`, `Tests 156 passed (156)`, `Duration 5.49s` |
+| `npm run lint` (frontend) | 0 | warnings only, 0 errors |
+| `cargo build --locked` | 0 | Finished dev profile |
+| `cargo fmt --check` | 0 | no output |
+| `cargo sort --check` | 0 | `Checking codasaurus...` |
+| `cargo clippy --locked --all-targets -- -D warnings` | 0 | no warnings (cache hit, unchanged tree) |
+| `cargo test --locked` | 0 | 13 result lines, 585 passed, 0 failed (fresh DB `codasaurus_backend_gate_20261130_153909`, dropped) |
+
+Every `cargo test --locked` result line, verbatim:
+
+```
+Running unittests src/lib.rs
+test result: ok. 465 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.49s
+Running unittests src/main.rs
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/cross_tenant_isolation.rs
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.49s
+Running tests/detectors_integration.rs
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.90s
+Running tests/docs_links.rs
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/full_backend.rs
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.03s
+Running tests/golden_detectors.rs
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+Running tests/organization_migration.rs
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+Running tests/postgres_smoke.rs
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.25s
+Running tests/production_hardening.rs
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.74s
+Running tests/redis_state.rs
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/user_journey_qa.rs
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.58s
+Doc-tests codasaurus
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+### Caveats
+
+- Both databases were dropped after their runs. Parent and submodule carried only the intended
+  changes.
+- The backend's listening banner is not relayed by the installed Playwright: `webServer` stdout is not
+  piped. Startup is proven by `url: ${baseURL}/health/ready` in `playwright.real.config.ts:43` and by
+  the database state, not by a banner line.
+- `npm run lint` warnings are pre-existing, including an unused `baseURL` import in the unchanged
+  workspace spec.
+- When `max_warnings` was originally unset, restoring it writes an empty-string row rather than
+  deleting it. Behaviour is unchanged.
+- Clippy was a cache hit on an unchanged tree.
+- No CI wiring for this suite was added.
