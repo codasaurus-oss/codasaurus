@@ -1,6 +1,6 @@
 # Release Readiness — status: PARTIAL
 
-**One-line status:** PARTIAL — the hardening fixes for O-01/02/03/04/05/06/08/09/10/11/12 are present at HEAD `9546a98` with named tests in-tree, but no test was executed in this pass, several integration tests are DB-gated, and the three unshipped items at the bottom remain open; this is not a release-ready declaration.
+**One-line status:** PARTIAL — at backend HEAD `48f0e14` (frontend pin `9704884`) the register marks O-01/02/03/04/05/06/07/08/09/10/11/12/15/17 FIXED with named tests in-tree, but nothing was executed in this documentation pass (frontend fixes are in the submodule, several backend tests are DB-gated), O-13/16/18/19 remain OPEN, `cargo-deny` is BLOCKED locally (binary absent; CI installs it), real-backend browser E2E is in progress and NOT yet proven, and multi-org is NOT shipped; this is not a release-ready declaration.
 
 Scope of evidence: direct code reads at HEAD `9546a98` on `hardening/2026-11-29` (which includes the dispatch-time HEAD `626c6bf`) plus `git show` of each fix commit. Cargo was **not** run. Every test below was confirmed to exist by name in `src/` or `tests/`; existence is verified, pass/fail is not.
 
