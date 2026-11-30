@@ -1928,72 +1928,86 @@ mod tests {
     }
 
     /// Fake GitHub API implementing only the two endpoints the review publish
-    /// path needs: listing reviews and creating one.
+    /// path needs: listing reviews and creating one. One loopback server is
+    /// shared because the test-only API-base override may be set only once.
     struct ReviewStub {
-        base: String,
         log: std::sync::Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>>,
         reviews: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
         fail_next_post: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        server: tokio::task::JoinHandle<()>,
     }
 
-    impl ReviewStub {
-        async fn start() -> Self {
-            use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
-            use std::sync::atomic::{AtomicBool, Ordering};
+    static REVIEW_STUB: std::sync::LazyLock<ReviewStub> = std::sync::LazyLock::new(|| {
+        use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-            let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let reviews = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let fail_next_post = std::sync::Arc::new(AtomicBool::new(false));
-            let logged = std::sync::Arc::clone(&log);
-            let listed = std::sync::Arc::clone(&reviews);
-            let fail = std::sync::Arc::clone(&fail_next_post);
-            let app = Router::new().fallback(move |request: Request| {
-                let logged = std::sync::Arc::clone(&logged);
-                let listed = std::sync::Arc::clone(&listed);
-                let fail = std::sync::Arc::clone(&fail);
-                async move {
-                    let (parts, body) = request.into_parts();
-                    let method = parts.method.to_string();
-                    let path = parts.uri.path().to_string();
-                    let bytes = axum::body::to_bytes(body, 1 << 20)
-                        .await
-                        .unwrap_or_default();
-                    let payload = serde_json::from_slice::<serde_json::Value>(&bytes)
-                        .unwrap_or(serde_json::Value::Null);
-                    logged
-                        .lock()
-                        .unwrap()
-                        .push((method.clone(), path.clone(), payload.clone()));
-                    if method == "GET" && path.ends_with("/reviews") {
-                        let current = listed.lock().unwrap().clone();
-                        return Json(current).into_response();
-                    }
-                    if method == "POST" && path.ends_with("/reviews") {
-                        let mut review = payload;
-                        let id = listed.lock().unwrap().len() as i64 + 1;
-                        review["id"] = serde_json::json!(id);
-                        // Record first, then fail: this is the ambiguous case
-                        // where the write landed but the caller saw a 502.
-                        listed.lock().unwrap().push(review);
-                        if fail.swap(false, Ordering::SeqCst) {
-                            return StatusCode::BAD_GATEWAY.into_response();
-                        }
-                        return Json(serde_json::json!({ "id": id })).into_response();
-                    }
-                    Json(serde_json::Value::Array(Vec::new())).into_response()
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reviews = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fail_next_post = std::sync::Arc::new(AtomicBool::new(false));
+        let logged = std::sync::Arc::clone(&log);
+        let listed = std::sync::Arc::clone(&reviews);
+        let fail = std::sync::Arc::clone(&fail_next_post);
+        let app = Router::new().fallback(move |request: Request| {
+            let logged = std::sync::Arc::clone(&logged);
+            let listed = std::sync::Arc::clone(&listed);
+            let fail = std::sync::Arc::clone(&fail);
+            async move {
+                let (parts, body) = request.into_parts();
+                let method = parts.method.to_string();
+                let path = parts.uri.path().to_string();
+                let bytes = axum::body::to_bytes(body, 1 << 20)
+                    .await
+                    .unwrap_or_default();
+                let payload = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .unwrap_or(serde_json::Value::Null);
+                logged
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), payload.clone()));
+                if method == "GET" && path.ends_with("/reviews") {
+                    let current = listed.lock().unwrap().clone();
+                    return Json(current).into_response();
                 }
-            });
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            Self {
-                base,
-                log,
-                reviews,
-                fail_next_post,
-                server,
+                if method == "POST" && path.ends_with("/reviews") {
+                    let mut review = payload;
+                    let id = listed.lock().unwrap().len() as i64 + 1;
+                    review["id"] = serde_json::json!(id);
+                    // Record first, then fail: this is the ambiguous case
+                    // where the write landed but the caller saw a 502.
+                    listed.lock().unwrap().push(review);
+                    if fail.swap(false, Ordering::SeqCst) {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    return Json(serde_json::json!({ "id": id })).into_response();
+                }
+                Json(serde_json::Value::Array(Vec::new())).into_response()
             }
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("review stub listener");
+        listener
+            .set_nonblocking(true)
+            .expect("review stub listener nonblocking");
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("review stub runtime");
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, app).await.unwrap();
+            });
+        });
+        crate::bot::review::github::set_github_api_base_for_tests(&base);
+        ReviewStub {
+            log,
+            reviews,
+            fail_next_post,
+        }
+    });
+
+    impl ReviewStub {
+        async fn start() -> &'static Self {
+            &REVIEW_STUB
         }
 
         fn review_posts(&self) -> Vec<serde_json::Value> {
@@ -2014,18 +2028,13 @@ mod tests {
         }
     }
 
-    impl Drop for ReviewStub {
-        fn drop(&mut self) {
-            self.server.abort();
-        }
-    }
-
     #[tokio::test]
     async fn review_publish_posts_once_and_reconciles_after_ambiguous_failure() {
         use std::sync::atomic::Ordering;
 
+        let _guard = crate::db::TEST_POOL_LOCK.lock().await;
         let stub = ReviewStub::start().await;
-        crate::bot::review::github::set_github_api_base_for_tests(&stub.base);
+        stub.reset();
         let client = reqwest::Client::new();
         let body = serde_json::json!({
             "commit_id": "review-head",
@@ -2075,5 +2084,274 @@ mod tests {
             "marker must outrank SHA matching"
         );
         assert_eq!(stub.review_posts().len(), 1);
+        stub.reset();
+    }
+
+    /// Signed webhook -> durable queue row -> review + findings through the real
+    /// persistence path -> one publication to the fake GitHub -> the same review
+    /// read back over the real HTTP API.
+    ///
+    /// The worker/pipeline execution step is deliberately NOT driven here: its
+    /// GitHub reads use hard-coded `https://api.github.com` URLs with no test
+    /// seam, unlike the publish path's `set_github_api_base_for_tests`. Driving
+    /// it would require reshaping production code, so this test stops at the
+    /// real persistence and publication seams.
+    #[tokio::test]
+    async fn signed_webhook_queue_persist_publish_and_http_review_read() -> anyhow::Result<()> {
+        use axum::body::Body;
+        use axum::extract::connect_info::MockConnectInfo;
+        use axum::http::{header, Request, StatusCode};
+        use hmac::{Hmac, Mac};
+        use http_body_util::BodyExt;
+        use sha2::Sha256;
+        use tower::ServiceExt;
+
+        const WEBHOOK_SECRET: &str = "review-lifecycle-webhook-secret";
+
+        let _guard = crate::db::TEST_POOL_LOCK.lock().await;
+        let stub = ReviewStub::start().await;
+        stub.reset();
+
+        let url = crate::db::test_database_url();
+        let pool = crate::db::create_pool(&url).await?;
+        let unique = uuid::Uuid::new_v4().simple();
+        let email = format!("lifecycle-{unique}@example.test");
+        crate::db::users::create_bootstrap_owner(&pool, &email, "password123").await?;
+        let token = crate::db::sessions::create_session(&pool, &email).await?;
+
+        let repo_name = format!("acme/lifecycle-{unique}");
+        let github_id = (uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64;
+        let installation_id = (uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64;
+        let repo = crate::db::repos::create_repo(
+            &pool,
+            crate::db::DEFAULT_ORGANIZATION_ID,
+            &crate::db::models::RepoCreate {
+                github_id: Some(github_id),
+                full_name: repo_name.clone(),
+                owner: "acme".into(),
+                name: format!("lifecycle-{unique}"),
+                default_branch: Some("main".into()),
+                installation_id,
+                private: false,
+            },
+        )
+        .await?;
+        crate::db::installations::claim_for_organization(
+            &pool,
+            crate::db::DEFAULT_ORGANIZATION_ID,
+            installation_id,
+        )
+        .await?;
+        crate::db::repos::update_repo(
+            &pool,
+            crate::db::DEFAULT_ORGANIZATION_ID,
+            repo.id,
+            None,
+            Some(true),
+            None,
+        )
+        .await?;
+
+        let pr_number = 4242;
+        let head_sha = format!("lifecycle-head-{unique}");
+        let delivery = format!("lifecycle-delivery-{unique}");
+        let payload = serde_json::json!({
+            "action": "opened",
+            "repository": {"id": github_id, "full_name": repo_name},
+            "installation": {"id": installation_id},
+            "pull_request": {
+                "number": pr_number,
+                "title": "Review lifecycle",
+                "head": {"sha": head_sha, "ref": "feature"},
+                "base": {"sha": "base", "ref": "main", "repo": {"id": github_id}},
+                "user": {"login": "dev"},
+            },
+        })
+        .to_string();
+        let mut mac = Hmac::<Sha256>::new_from_slice(WEBHOOK_SECRET.as_bytes()).unwrap();
+        mac.update(payload.as_bytes());
+        let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+
+        let redis = crate::redis::StateStore::connect(
+            &std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into()),
+        )
+        .await
+        .expect("connect redis test store");
+        let bot_config = crate::bot::BotConfig {
+            app_id: "123456".into(),
+            private_key: String::new(),
+            webhook_secret: WEBHOOK_SECRET.into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+        };
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(true);
+        drop(shutdown_tx);
+        let app = crate::serve::build_router_with_shutdown(
+            pool.clone(),
+            redis,
+            Some(bot_config),
+            shutdown_rx,
+        )
+        .layer(MockConnectInfo(
+            "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/webhook")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-github-event", "pull_request")
+            .header("x-github-delivery", &delivery)
+            .header("x-hub-signature-256", &signature)
+            .body(Body::from(payload))
+            .unwrap();
+        let response = app.clone().oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let ack = response.into_body().collect().await?.to_bytes();
+        let ack: serde_json::Value = serde_json::from_slice(&ack)?;
+        assert!(ack["job_id"].as_i64().is_some(), "ack: {ack}");
+
+        let (job_id, status): (i64, String) = sqlx::query_as(
+            "SELECT id, status::text FROM review_jobs
+              WHERE repo = $1 AND head_sha = $2 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(&repo_name)
+        .bind(&head_sha)
+        .fetch_one(pool.as_pg())
+        .await?;
+        assert_eq!(ack["job_id"].as_i64(), Some(job_id));
+        let recorded: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM webhook_deliveries WHERE delivery_id = $1)",
+        )
+        .bind(&delivery)
+        .fetch_one(pool.as_pg())
+        .await?;
+        assert!(recorded, "delivery must be durably recorded");
+        assert_eq!(status, "pending");
+
+        // Real persistence path (the same one the pipeline uses) stores the
+        // review and its findings in one transaction.
+        let expected_repo_id = repo.github_id;
+        let review = crate::db::models::ReviewCreate {
+            repo_id: repo.id,
+            pr_number,
+            pr_title: Some("Review lifecycle".into()),
+            pr_author: Some("dev".into()),
+            pr_base_branch: Some("main".into()),
+            pr_head_branch: Some("feature".into()),
+            pr_head_sha: Some(head_sha.clone()),
+        };
+        let policy = serde_json::json!({"version": 1});
+        let review_id = crate::db::reviews::record_completed_review_with_check(
+            &pool,
+            &review,
+            &policy,
+            true,
+            None,
+            None,
+            |id| {
+                vec![crate::db::models::FindingCreate {
+                    review_id: id,
+                    fingerprint: Some(format!("lifecycle-{unique}")),
+                    file_path: "src/lib.rs".into(),
+                    line_start: Some(1),
+                    line_end: Some(1),
+                    column_start: None,
+                    column_end: None,
+                    severity: "blocking".into(),
+                    detector: "secrets".into(),
+                    rule_id: None,
+                    message: "lifecycle finding".into(),
+                    suggested_fix: None,
+                    code_snippet: None,
+                    context: None,
+                    category: None,
+                    confidence: None,
+                    judge_rationale: None,
+                }]
+            },
+        )
+        .await?
+        .expect("review persisted");
+        let finding_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM findings WHERE review_id = $1")
+                .bind(review_id)
+                .fetch_one(pool.as_pg())
+                .await?;
+        assert_eq!(finding_count, 1);
+
+        // Exactly one PR review (the published comment) reaches the fake GitHub.
+        let review_body = serde_json::json!({
+            "commit_id": head_sha,
+            "body": "### Codasaurus\n\nlifecycle finding",
+            "event": "COMMENT",
+        });
+        assert!(
+            super::publish_pr_review(
+                &reqwest::Client::new(),
+                "Bearer test",
+                &repo_name,
+                pr_number,
+                &head_sha,
+                "findings",
+                &review_body,
+            )
+            .await?
+        );
+        let posts = stub.review_posts();
+        assert_eq!(posts.len(), 1, "one published PR comment");
+        assert!(posts[0]["body"].as_str().is_some_and(|b| b.contains(
+            &crate::bot::review::github::review_marker(&head_sha, "findings")
+        )));
+        assert_eq!(posts[0]["commit_id"].as_str(), Some(head_sha.as_str()));
+        assert_eq!(expected_repo_id, Some(github_id));
+
+        // The same review is visible through the real HTTP product surface.
+        let cookie = format!("codasaurus_session={token}");
+        let list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/reviews?repo_id={}&limit=20", repo.id))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await?;
+        assert_eq!(list.status(), StatusCode::OK);
+        let list_bytes = list.into_body().collect().await?.to_bytes();
+        let list: serde_json::Value = serde_json::from_slice(&list_bytes)?;
+        assert_eq!(list["total"].as_i64(), Some(1));
+        assert_eq!(list["reviews"][0]["id"].as_i64(), Some(review_id));
+
+        let detail = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/reviews/{review_id}"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await?;
+        assert_eq!(detail.status(), StatusCode::OK);
+        let detail_bytes = detail.into_body().collect().await?.to_bytes();
+        let detail: serde_json::Value = serde_json::from_slice(&detail_bytes)?;
+        assert_eq!(detail["review"]["id"].as_i64(), Some(review_id));
+        assert_eq!(detail["summary"]["finding_count"].as_i64(), Some(1));
+        assert_eq!(
+            detail["findings"][0]["message"].as_str(),
+            Some("lifecycle finding")
+        );
+
+        // Keep the queue tidy for the other DB-gated tests.
+        let _ = sqlx::query("UPDATE review_jobs SET status = 'done' WHERE id = $1")
+            .bind(job_id)
+            .execute(pool.as_pg())
+            .await;
+        stub.reset();
+        Ok(())
     }
 }
