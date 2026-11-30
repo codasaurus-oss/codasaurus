@@ -929,3 +929,60 @@ Harness note: the first E2E attempt reused the database `cargo test` had used, w
 disposable database gave 5/5. CI uses a fresh test database, so this was local-only. Local Node is
 v26.13.1 while `AGENTS.md` states Node 22; lint, test and build passed, but the drift is recorded
 here.
+
+
+## Auto-improve publication fix — gate evidence (2026-11-30)
+
+Backend HEAD `9cfe3de` (fix + regression test), `aa0e3ad` (test-only guard). Branch
+`hardening/2026-11-29`. Gates run on a fresh disposable database
+`codasaurus_h1796044873` at `127.0.0.1:55432` (password from `.env`, never the shared
+`codasaurus` DB) with `REDIS_URL=redis://127.0.0.1:6379`.
+
+| Gate | Exit code | Evidence |
+|---|---:|---|
+| `cargo fmt --all -- --check` | 0 | no diff |
+| `cargo sort --check` | 0 | `Checking codasaurus...` |
+| `cargo clippy --locked --all-targets -- -D warnings` | 0 | `Finished dev profile` |
+| `cargo test --locked` | 0 | 596 passed / 0 failed across 13 binaries |
+
+Full-suite result lines, in binary order (lib, main, cross_tenant_isolation,
+detectors_integration, docs_links, full_backend, golden_detectors,
+organization_migration, postgres_smoke, production_hardening, redis_state,
+user_journey_qa, doc-tests):
+
+```
+test result: ok. 476 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.65s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.59s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.13s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 30.89s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.44s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.76s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.65s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+Fail-then-pass proof for `auto_improve_posts_fix_review_despite_main_review_on_same_sha`
+(`src/bot/review/pipeline.rs:1822`):
+
+```
+# before fix (exit 101)
+assertion `left == right` failed: main review + auto-fix review: [Object {"body": String("### Codasaurus\n\nTier-1 findings\n<!-- codasaurus:review:auto-fix-pipeline-head:findings -->"), "commit_id": String("auto-fix-pipeline-head"), "event": String("COMMENT")}]
+  left: 1
+ right: 2
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 475 filtered out; finished in 0.13s
+
+# after fix (exit 0)
+test bot::review::pipeline::tests::auto_improve_posts_fix_review_despite_main_review_on_same_sha ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 475 filtered out; finished in 0.04s
+```
+
+Pipeline behaviour changed: the auto-fix suggestion review is now posted alongside
+the main review. Its idempotency check matches only the `AUTO_FIX_MARKER` body
+marker (`src/bot/review/github.rs:565`, used at `src/bot/review/llm.rs:209` and `:251`);
+Tier-1 dedup keeps its marker-OR-SHA predicate (`src/bot/review/github.rs:515`) and
+its existing test passes.

@@ -65,6 +65,12 @@ These rows record O-30..O-37 at the `d221b39` reconciliation. O-30, O-31 and O-3
 
 Reconciliation note: only `d221b39` and `cd916ea` appear in `git log bcf206b..HEAD`. O-33..O-36 predate that range and were never recorded in the earlier reconciliation; they are recorded here for completeness. No source changes were made for this reconciliation.
 
+
+## Auto-improve publication fix (O-38)
+
+| ID | Title | Severity | Owner | Status | Evidence (file:line / named test) | User impact |
+|---|---:|---|---|---|---|---|
+| O-38 | Auto-fix suggestion review never posted when the main review exists for the same SHA | High | C detectors/llm | FIXED IN `9cfe3de` (test guard `aa0e3ad`) | New marker-only predicate `review_exists_with_marker` at `src/bot/review/github.rs:565`; both auto-fix idempotency checks use it at `src/bot/review/llm.rs:209` (pre-check) and `:251` (post-failure reconcile). Regression test `auto_improve_posts_fix_review_despite_main_review_on_same_sha` (`src/bot/review/pipeline.rs:1822`) failed before the fix (1 review posted, exit 101) and passes after (2 reviews, exactly one auto-fix, retry adds none). Tier-1's lenient predicate at `src/bot/review/github.rs:515` is unchanged; `review_publish_posts_once_and_reconciles_after_ambiguous_failure` still passes. Test-only: `manual_default_branch_survives_sync` (`tests/full_backend.rs:3307`) now takes the `TEST_SERIAL` guard at `:3308`. | In the normal path the main Tier-1 review is published with `commit_id: head_sha` before auto-improve runs, so the auto-fix pre-check matched on SHA and returned early — the auto-fix review was never posted. The narrow path with no inline review comments and no blocking findings could still post one. Behaviour change: auto-fix suggestion reviews are now posted alongside the main review; dedup is by `AUTO_FIX_MARKER` only. |
 ## Retracted / Not Defects
 
 | Item | Status | Evidence | Note |
