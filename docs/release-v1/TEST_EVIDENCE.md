@@ -605,7 +605,7 @@ playwright.real.config.ts`, exit 1, `4 failed`. Every failure is
 | Command | Exit | Result |
 | --- | --- | --- |
 | `npm run build` (frontend) | 0 | `✓ built in 619ms` |
-| `npm test` (frontend) | 0 | `Test Files 15 passed (15)`, `Tests 156 passed (156)`, `Duration 5.49s` |
+| `npm test` (frontend) | 0 | `Test Files 15 passed (15)`, `Tests 156 passed (156)`, `Duration 5.24s` |
 | `npm run lint` (frontend) | 0 | warnings only, 0 errors |
 | `cargo build --locked` | 0 | Finished dev profile |
 | `cargo fmt --check` | 0 | no output |
@@ -705,3 +705,156 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 Total 596. The database was a fresh disposable `severity_gates_80286` on `127.0.0.1:55432`, dropped
 after the run; no shared database was used, and the password came from `.env` and is not recorded
 here.
+
+## Review visibility browser E2E: fifth journey (2026-11-30)
+
+Branch `hardening/2026-11-29`. Before these commits the backend parent was `bcf206b`
+and the frontend pin `0598aa8`. The frontend submodule commit is
+`64399c95e83464c49cfa48bf8f5b56960cb511de`; the parent pointer bump is
+`cd916eaaade4d67432b9e1cccc3568d462bb5430`. No production code changed and no CI
+job was added.
+
+### Gap closed
+
+The browser suite proved sign-in, workspace switching and settings persistence,
+while `src/bot/worker.rs` proved the review pipeline. Nothing proved that a
+produced review is *visible*. The new spec
+`codasaurus-frontend/src/tests/e2e-real/review-visibility.real.spec.ts:80:1` connects
+the two: it seeds a review and its findings as a prerequisite, signs in through
+the real form, uses the real sidebar navigation, opens the review, asserts the
+severity rendering and order, and reads the same review back through the real API.
+The suite is now five tests; the existing four are untouched.
+
+The comment at `:28-31` states explicitly that the seed writes real rows to the
+disposable database and that no `/api/**` stub, cookie injection or auth bypass
+is used. The `test.beforeAll` guard at `:32-40` copies the workspace journey's
+style, including refusing to seed a database named `codasaurus`. It inserts one
+unique repo, one `passed` review with a `pr_number`, `pr_title`, author, head SHA
+and timestamps, and three findings (`blocking`, `warning`, `info`) in the same
+file, with unique fingerprints. The `info` finding is deliberate: the fixed SQL
+bug was lexical severity order (`blocking, info, warning`), so blocking+warning
+alone would pass both before and after the fix.
+
+### Selectors derived from components
+
+| Selector | Derived from |
+| --- | --- |
+| `getByRole("button", { name: "Toggle Sidebar" })` then `getByRole("link", { name: "Reviews" })` | `src/components/ui/sidebar.tsx:252-274` (`Toggle Sidebar` sr-only label) and `:497-549` (menu button tooltip); `src/components/layout/navigation.ts:25` (`Reviews`, `#/app/reviews`) |
+| `getByRole("combobox", { name: "Filter by repository" })` → `getByRole("option", { name: seededRepo })`, then the row scoped by repo | `src/routes/reviews.tsx:166-185,122-151` (repo filter + row cells); keeps the seeded review on page 1 of a reused DB |
+| `getByRole("heading", { name: "Reviews" })` | `src/routes/reviews.tsx:161-164` (`PageHeader title`) |
+| `getByRole("link", { name: "#<pr_number>" })`, row text `<repo>` and `passed` | `src/routes/reviews.tsx:122-151` (PR link, repo cell, `StatusBadge`) |
+| Detail heading `#<pr_number> <pr_title>` | `src/routes/review-detail.tsx:194-196` |
+| `[data-slot="badge"][data-variant="destructive"]` with text `blocking`; `[data-slot="badge"][data-variant="outline"]` with text `warning` and class `text-warning` | `src/features/reviews/findings-by-file.tsx:32-40,58-64` (`severityTone`), `src/components/common/status-badge.tsx:5-27` (tone → variant/class), `src/components/ui/badge.tsx:29-48` (`data-slot`, `data-variant`) |
+| Web-first `expect(...).toHaveText(["blocking","warning","info"])` on `tbody tr td:first-child`; API severities compared to the same literal | `src/features/reviews/findings-by-file.tsx:156-178` (Severity is the first column) |
+
+**Finding, not a blocker:** the Reviews list does not render `pr_title` at all —
+it shows PR number, repository, author, status and timestamps
+(`src/routes/reviews.tsx:110-153`). The title is rendered only on the detail page
+(`src/routes/review-detail.tsx:194-196`). The spec therefore asserts the seeded
+review is listed by its unique PR number, repository and status, then asserts the
+title on the detail page. Forcing a title onto the list would have required a
+production change, which was explicitly out of scope.
+
+### Live run (server up)
+
+Fresh disposable database `codasaurus_review_visibility_1796041802` on
+`127.0.0.1:55432` (password from the ignored `.env`, never recorded), Redis
+`127.0.0.1:6379`, backend built with `cargo build --locked`, SPA built with
+`npm run build`. Command: `npx playwright test --config playwright.real.config.ts`
+from `codasaurus-frontend`. Exit **0**. Verbatim key output:
+
+```
+[WebServer]   ⚠ Webhook secret is empty — all GitHub events will return 401
+[WebServer]   → Run the setup wizard to configure your GitHub App
+
+Running 5 tests using 4 workers
+
+REAL_HTTP_CALLS count=35
+  ✓  1 [chromium] › src/tests/e2e-real/critical-journey.real.spec.ts:16:1 › an owner signs in to the real backend and reaches the dashboard (2.6s)
+REAL_REVIEW_JOURNEY review=1 pr=#41807 page=blocking,warning,info api=blocking,warning,info
+REAL_SETTINGS_JOURNEY original=<unset> saved=7
+  ✓  4 [chromium] › src/tests/e2e-real/review-visibility.real.spec.ts:80:1 › a produced review and its severity-ordered findings are visible through the browser and the real API (3.5s)
+  ✓  3 [chromium] › src/tests/e2e-real/settings-persistence.real.spec.ts:43:1 › max warnings persists through the real backend, rejects invalid input and restores (3.6s)
+REAL_WORKSPACE_JOURNEY second_org=109ba296-38ea-43d9-bb72-27754747663e repo=e2e/tenant-mx38x3yx
+  ✓  5 [chromium] › src/tests/e2e-real/critical-journey.real.spec.ts:59:1 › a wrong password is rejected without a session cookie (1.1s)
+  ✓  2 [chromium] › src/tests/e2e-real/workspace-lifecycle.real.spec.ts:50:1 › an owner creates and switches workspaces through the browser and the data view follows (3.9s)
+  5 passed (8.1s)
+```
+
+Real traffic is counted, not mocked: `REAL_HTTP_CALLS` includes
+`POST /api/auth/login`, `GET /api/auth/me` and the authenticated SPA reads; the
+review journey logs its API-observed order under `REAL_REVIEW_JOURNEY`.
+
+### Server-down control
+
+`SKIP_E2E_WEBSERVER=1 E2E_BASE_URL=http://127.0.0.1:3199 npx playwright test
+--config playwright.real.config.ts`, exit **1**, `5 failed`. All five failures are
+`Error: page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:3199/#/login`.
+The output contains zero `REAL_HTTP_CALLS` and zero `REAL_REVIEW_JOURNEY` lines.
+A suite that still mocked `/api/**` would pass here; this one cannot even load
+the page.
+
+### Independent review
+
+A read-only review of the spec found no correctness or security defect. Two low-severity hardening items were applied before the final runs: the PR link is now scoped to the row selected by the seeded repository (`:98-106`), and the severity order uses a web-first `toHaveText` with the API compared to the same literal rather than to a one-shot snapshot (`:132-145`). The repository filter also removes the pagination dependency on reused databases. The reviewer's optional items (shared seed helper, `afterAll` cleanup, info-tone assertion) were not applied.
+
+### Ordering assertion was meaningful
+
+Against the same seeded database, the regressed lexical order and the fixed
+priority order were compared directly:
+
+```
+$ SELECT severity FROM findings WHERE review_id = 1 ORDER BY severity, file_path
+blocking
+info
+warning
+$ SELECT severity FROM findings WHERE review_id = 1 ORDER BY CASE severity WHEN 'blocking' THEN 0 WHEN 'warning' THEN 1 WHEN 'info' THEN 2 ELSE 3 END, file_path
+blocking
+warning
+info
+```
+
+The spec asserts `blocking, warning, info` on the page and requires the API order
+to equal the page order, so it fails under the old sort and passes under the new
+one. It would not have discriminated the bug with only two findings.
+
+### Gates
+
+| Command | Exit | Key output | Result |
+| --- | ---: | --- | --- |
+| `npm run build` (frontend) | 0 | `✓ built in 519ms` | PASS |
+| `npm test` (frontend) | 0 | `Test Files 15 passed (15)`, `Tests 156 passed (156)`, `Duration 5.24s` | PASS |
+| `npm run lint` (frontend) | 0 | 14 pre-existing warnings, 0 errors | PASS |
+| `cargo build --locked` | 0 | `Finished \`dev\` profile ... in 18.58s` | PASS |
+| `cargo fmt --check` | 0 | no output | PASS |
+| `cargo sort --check` | 0 | `Checking codasaurus...` (cargo-sort 2.1.5) | PASS |
+| `cargo clippy --locked --all-targets -- -D warnings` | 0 | `Finished \`dev\` profile ... in 0.79s`, no warnings | PASS |
+| `cargo test --locked` | 0 | 13 `test result:` lines, 596 passed, 0 failed, 0 ignored (below) | PASS |
+| `npx playwright test --config playwright.real.config.ts` | 0 | `Running 5 tests using 4 workers`, `5 passed (8.1s)` | PASS |
+| `SKIP_E2E_WEBSERVER=1 E2E_BASE_URL=http://127.0.0.1:3199 npx playwright test --config playwright.real.config.ts` | 1 (expected) | `5 failed`, all `net::ERR_CONNECTION_REFUSED` | PASS |
+
+`cargo test --locked` ran with `DATABASE_URL` unset and `CODASAURUS_TEST_DATABASE_URL`
+pointing at a fresh disposable `codasaurus_review_gate_1796041436` on
+`127.0.0.1:55432`. Every result line, verbatim:
+
+```
+test result: ok. 475 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.63s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.51s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.25s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.36s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.73s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.59s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+Total 596. Both disposable databases were dropped after their runs; parent and
+submodule carry only the intended commits. Raw logs:
+`/private/var/folders/g9/0vx7hgvx6j14dnsbyk32dy2w0000gn/T/opencode/review-e2e/`.
+`cargo audit`, `cargo-deny` and `cargo build --release` were not rerun here; the
+last recorded results are in the preceding gate sections.
