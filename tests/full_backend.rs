@@ -3305,6 +3305,7 @@ async fn cli_queue_replay_schedule_and_reset_password() {
 
 #[tokio::test]
 async fn manual_default_branch_survives_sync() {
+    let _guard = TEST_SERIAL.lock().await;
     let pool = test_pool().await;
     let repo = seed_repo(&pool).await;
     db::repos::update_repo(
