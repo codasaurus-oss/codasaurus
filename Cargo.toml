@@ -40,14 +40,12 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 
-# Config / paths
-dirs = "6"
+dirs = "6" # Config / paths
 hex = "0.4"
 hmac = "0.12"
 ipnet = "2"
 
-# JWT generation (for GitHub App auth)
-jsonwebtoken = { version = "12", features = ["use_pem", "rust_crypto"] }
+jsonwebtoken = { version = "12", features = ["use_pem", "rust_crypto"] } # JWT generation (for GitHub App auth)
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["grpc-tonic", "tls-ring", "tls-webpki-roots", "trace"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
@@ -64,25 +62,22 @@ regex = "1"
 # HTTP & Async
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "gzip", "http2", "json", "rustls-tls"] }
 
-# Serialization
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1", features = ["derive"] } # Serialization
+serde_json = "1" # Serialization
 sha2 = "0.10"
 
 # Database (Postgres + TLS for Render / Neon / Supabase / etc.)
 sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "chrono"] }
 
-# Crypto
-subtle = "2.6"
+subtle = "2.6" # Crypto: constant-time primitives
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
 toml = "0.8"
 tower = { version = "0.5", features = ["timeout", "util"] }
 tower-http = { version = "0.6", features = ["compression-gzip", "fs", "limit", "trace"] }
 
-# Observability
-tracing = "0.1"
-tracing-opentelemetry = { version = "0.34", default-features = false }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing = "0.1" # Observability
+tracing-opentelemetry = { version = "0.34", default-features = false } # Observability
+tracing-subscriber = { version = "0.3", features = ["env-filter"] } # Observability
 tree-sitter = "0.26.11"
 tree-sitter-go = "0.25.0"
 tree-sitter-javascript = "0.25.0"
@@ -91,9 +86,8 @@ tree-sitter-rust = "0.24.2"
 tree-sitter-typescript = "0.23.2"
 url = "2"
 
-# OpenAPI
-utoipa = "6"
-utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] }
+utoipa = "6" # OpenAPI
+utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] } # OpenAPI
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
