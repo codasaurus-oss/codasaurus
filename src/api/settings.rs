@@ -15,14 +15,6 @@ pub struct SetSettingBody {
     pub value: String,
 }
 
-const GITHUB_KEYS: &[&str] = &[
-    "github_app_id",
-    "github_private_key",
-    "github_webhook_secret",
-    "github_app_name",
-    "github_app_slug",
-];
-
 const OIDC_KEYS: &[&str] = &[
     "oidc_issuer",
     "oidc_client_id",
@@ -60,7 +52,6 @@ const ALLOWED_KEYS: &[&str] = &[
     "llm_model_cheap",
     "llm_embedding_model",
     "llm_daily_budget_usd",
-    "public_url",
     "default_severity",
     "max_warnings",
     "max_blocking",
@@ -87,12 +78,23 @@ const ALLOWED_KEYS: &[&str] = &[
     "auto_approve",
     "pr_title_fix",
     "offline_mode",
-    // Runtime / ops (env mirrors)
+    // Read from app_config by the /metrics handler.
+    "metrics_token",
+    // Ticket integrations
+    "jira_base_url",
+    "jira_email",
+    "jira_api_token",
+    "linear_api_key",
+];
+
+// Runtime limits and cookie/HSTS flags are `CODASAURUS_*` deployment settings;
+// rows from older installs stay readable in app_config, and PUT points the
+// operator at the env var instead of calling the key unknown.
+const RETIRED_RUNTIME_KEYS: &[&str] = &[
     "audit_retention_days",
     "queue_workers",
     "max_concurrent_reviews",
     "hsts",
-    "metrics_token",
     "review_timeout_secs",
     "max_inline_comments",
     "max_reviewer_files",
@@ -102,19 +104,21 @@ const ALLOWED_KEYS: &[&str] = &[
     "auto_improve_max_diff",
     "insecure_cookies",
     "secure_cookies",
-    // Ticket integrations
-    "jira_base_url",
-    "jira_email",
-    "jira_api_token",
-    "linear_api_key",
-    // OIDC / SSO
-    "oidc_issuer",
-    "oidc_client_id",
-    "oidc_client_secret",
-    "oidc_redirect_uri",
-    "oidc_scopes",
-    "oidc_allow_open_join",
-    "oidc_allow_public_client",
+];
+
+// Never expose connection strings or retired keys (still present on upgraded
+// installs) that the dashboard can no longer write.
+const HIDDEN_KEYS: &[&str] = &[
+    "database_url",
+    "llm_base_url",
+    "allow_local_llm",
+    "openrouter_api_key",
+    "oidc_allow_unverified_email",
+    "review_strictness",
+    // `PUBLIC_URL` is deployment-owned; a stored row is stale.
+    "public_url",
+    // Internal one-shot upgrade marker, never an operator setting.
+    "deployment_env_migrated",
 ];
 
 pub fn router() -> Router<AppState> {
@@ -155,20 +159,10 @@ pub(crate) async fn get_settings(
     let actor = access.user;
     let entries = db::config::get_all_config(&state.pool).await?;
 
-    // Never expose connection strings or retired keys (still present on upgraded
-    // installs) that the dashboard can no longer write.
-    const HIDDEN_KEYS: &[&str] = &[
-        "database_url",
-        "llm_base_url",
-        "allow_local_llm",
-        "openrouter_api_key",
-        "oidc_allow_unverified_email",
-        "review_strictness",
-    ];
-
     let mut map = serde_json::Map::new();
     for entry in entries {
         if HIDDEN_KEYS.contains(&entry.key.as_str())
+            || RETIRED_RUNTIME_KEYS.contains(&entry.key.as_str())
             || (!actor.is_bootstrap && OIDC_KEYS.contains(&entry.key.as_str()))
         {
             continue;
@@ -183,18 +177,6 @@ pub(crate) async fn get_settings(
         map.insert("review_strictness".into(), json!(strictness));
     }
 
-    // Fill missing mirrors from process env so the form shows effective values.
-    for (db_key, env_key) in db::config::ENV_MIRROR_KEYS {
-        if map.contains_key(*db_key) || (!actor.is_bootstrap && OIDC_KEYS.contains(db_key)) {
-            continue;
-        }
-        if let Ok(val) = std::env::var(env_key) {
-            if !val.is_empty() {
-                map.insert((*db_key).to_string(), json!(mask_if_sensitive(db_key, val)));
-            }
-        }
-    }
-
     // Offline is a kill-switch independent of the LLM gateway credential. Surface the
     // effective value when `CODASAURUS_OFFLINE` in the process env overrides DB.
     let db_off = map
@@ -204,8 +186,7 @@ pub(crate) async fn get_settings(
     let (effective, source) = crate::bot::offline::offline_mode_source(db_off.as_deref());
     map.insert("offline_mode_effective".into(), json!(effective));
     map.insert("offline_mode_source".into(), json!(source));
-    // Prefer DB when the kill-switch is on in app_config; process env alone can
-    // look like a platform setting the operator never chose after `apply_db_to_env`.
+    // Prefer the dashboard kill-switch when it is on in app_config.
     if effective {
         map.insert(
             "offline_mode_hint".into(),
@@ -216,22 +197,6 @@ pub(crate) async fn get_settings(
     }
 
     Ok(Json(serde_json::Value::Object(map)))
-}
-
-fn parse_positive_int(value: &str, key: &str, min: u64, max: u64) -> Result<(), ApiError> {
-    if value.trim().is_empty() {
-        return Ok(());
-    }
-    let n: u64 = value
-        .trim()
-        .parse()
-        .map_err(|_| ApiError::bad_request(format!("{key} must be an integer")))?;
-    if n < min || n > max {
-        return Err(ApiError::bad_request(format!(
-            "{key} must be between {min} and {max}"
-        )));
-    }
-    Ok(())
 }
 
 fn parse_nonnegative_int(value: &str, key: &str) -> Result<(), ApiError> {
@@ -284,41 +249,32 @@ fn validate_setting(key: &str, value: &str) -> Result<(), ApiError> {
 
     match key {
         "max_warnings" | "max_blocking" => parse_nonnegative_int(value, key)?,
-        "audit_retention_days" => parse_positive_int(value, key, 7, 730)?,
-        "queue_workers" => parse_positive_int(value, key, 1, 8)?,
-        "max_concurrent_reviews" => parse_positive_int(value, key, 1, 64)?,
-        "review_timeout_secs" => parse_positive_int(value, key, 30, 3600)?,
-        "max_inline_comments" => parse_positive_int(value, key, 1, 100)?,
-        "max_reviewer_files" => parse_positive_int(value, key, 1, 200)?,
-        "max_comment_bytes" => parse_positive_int(value, key, 1000, 500_000)?,
-        "max_llm_diff_chars" => parse_positive_int(value, key, 500, 200_000)?,
-        "auto_improve_max_files" => parse_positive_int(value, key, 1, 500)?,
-        "auto_improve_max_diff" => parse_positive_int(value, key, 1000, 500_000)?,
-        "hsts"
-        | "insecure_cookies"
-        | "secure_cookies"
-        | "oidc_allow_open_join"
-        | "oidc_allow_public_client"
-        | "offline_mode" => parse_boolish(value, key)?,
-        "public_url" | "oidc_redirect_uri" if !value.trim().is_empty() => {
-            let v = value.trim();
-            if !(v.starts_with("http://") || v.starts_with("https://")) {
-                return Err(ApiError::bad_request(format!(
-                    "{key} must be an http(s) URL"
-                )));
-            }
-        }
-        "oidc_issuer" | "jira_base_url" if !value.trim().is_empty() => {
-            // Network validation lives in the handler (async SSRF check).
-        }
+        "offline_mode" => parse_boolish(value, key)?,
         _ => {}
     }
     Ok(())
 }
 
+/// Actionable 400 for keys the dashboard cannot write because they come from
+/// the server environment.
+fn deployment_key_hint(key: &str) -> Option<String> {
+    let upper = key.to_ascii_uppercase();
+    if RETIRED_RUNTIME_KEYS.contains(&key) {
+        Some(format!(
+            "{key} is a deployment setting; set CODASAURUS_{upper} in the server environment and restart"
+        ))
+    } else if OIDC_KEYS.contains(&key) {
+        Some(format!(
+            "{key} is a deployment setting; set {upper} in the server environment and restart"
+        ))
+    } else {
+        None
+    }
+}
+
 /// Async-only checks (SSRF URL validation) that need I/O.
 async fn validate_setting_async(key: &str, value: &str) -> Result<(), ApiError> {
-    if (key == "oidc_issuer" || key == "jira_base_url") && !value.trim().is_empty() {
+    if key == "jira_base_url" && !value.trim().is_empty() {
         crate::ssrf::validate_http_url_resolved(value.trim(), false)
             .await
             .map_err(ApiError::bad_request)?;
@@ -359,13 +315,11 @@ pub(crate) async fn set_setting(
     }
     if !ALLOWED_KEYS.contains(&key.as_str()) {
         super::rbac::require_owner(&state, &headers).await?;
-        return Err(ApiError::bad_request(format!("Unknown setting: {key}")));
+        return Err(ApiError::bad_request(
+            deployment_key_hint(&key).unwrap_or_else(|| format!("Unknown setting: {key}")),
+        ));
     }
-    let actor = if OIDC_KEYS.contains(&key.as_str()) {
-        super::rbac::require_instance_operator(&state, &headers).await?
-    } else {
-        super::rbac::require_owner(&state, &headers).await?
-    };
+    let actor = super::rbac::require_owner(&state, &headers).await?;
     // Don't persist the masked placeholder from GET /settings.
     // Empty `metrics_token` clears the token; other secrets keep prior values when blank.
     if SENSITIVE_KEYS.contains(&key.as_str()) {
@@ -377,7 +331,6 @@ pub(crate) async fn set_setting(
         if body.value.is_empty() {
             if key == "metrics_token" {
                 db::config::delete_config(&state.pool, &key).await?;
-                db::config::apply_setting_to_env(&key, "");
                 db::audit::log_event(
                     &state.pool,
                     db::DEFAULT_ORGANIZATION_ID,
@@ -416,7 +369,6 @@ pub(crate) async fn set_setting(
     if let Some(mcp_key) = db::config::ticket_mcp_key(&key) {
         db::config::set_config(&state.pool, mcp_key, &body.value).await?;
     }
-    db::config::apply_setting_to_env(&key, &body.value);
     db::audit::log_event(
         &state.pool,
         db::DEFAULT_ORGANIZATION_ID,
@@ -429,19 +381,12 @@ pub(crate) async fn set_setting(
     if key == "offline_mode" {
         let on = crate::util::flag_truthy(&body.value);
         crate::registry::set_offline_mode(on);
-        // Clearing the kill-switch: drop process env so a stale CODASAURUS_OFFLINE=1
-        // from an earlier mirror does not keep LLM disabled until restart.
-        // Platform dashboard env vars still win on the next deploy — remove them there.
-        if !on {
-            std::env::remove_var("CODASAURUS_OFFLINE");
-        }
     }
 
-    let restart_required = db::config::RESTART_REQUIRED_KEYS.contains(&key.as_str());
     Ok(Json(json!({
         "status": "ok",
         "key": key,
-        "restart_required": restart_required,
+        "restart_required": false,
     })))
 }
 
@@ -451,48 +396,36 @@ pub(crate) async fn get_github_settings(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     super::rbac::require_maintainer(&state, &headers).await?;
-    // Independent lookups — one wave instead of three sequential round-trips.
-    let (app_id, app_name, slug) = tokio::join!(
-        db::config::get_config(&state.pool, "github_app_id"),
-        db::config::get_config(&state.pool, "github_app_name"),
-        db::config::get_config(&state.pool, "github_app_slug"),
-    );
-    let app_id = app_id
+    let deployment = crate::deployment::deployment();
+    let app_id = deployment.github_app_id();
+    let app_name = db::config::get_config(&state.pool, "github_app_name")
+        .await
         .ok()
-        .flatten()
-        .or_else(|| std::env::var("GITHUB_APP_ID").ok());
-
-    let app_name = app_name.ok().flatten();
-
-    let slug = slug
-        .ok()
-        .flatten()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("GITHUB_APP_SLUG")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+        .flatten();
 
     Ok(Json(json!({
         "app_id": app_id,
         "app_name": app_name,
-        "slug": slug,
+        "slug": deployment.github_app_slug(),
         "configured": app_id.is_some(),
     })))
 }
 
+/// DELETE /api/settings/github — disconnect reviews locally without deleting
+/// deployment-owned credentials.
 #[utoipa::path(delete, path = "/api/settings/github", tag = "settings", responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
 pub(crate) async fn delete_github_settings(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let actor = super::rbac::require_owner(&state, &headers).await?;
-    db::config::delete_configs(&state.pool, GITHUB_KEYS).await?;
+    // Only the display name is dashboard-owned. App credentials and the slug are
+    // deployment settings (`GITHUB_APP_*`); deleting their rows here would be a
+    // dashboard write to deployment config, so they are left untouched.
+    db::config::delete_config(&state.pool, "github_app_name").await?;
     // Drop live credentials so webhooks fail closed and workers stop minting tokens.
     crate::bot::clear_bot_config();
-    // Without App credentials we cannot talk to GitHub; stop reviewing locally.
+    // Without live App credentials we cannot talk to GitHub; stop reviewing locally.
     let _ = crate::db::db_execute!(&state.pool, "UPDATE repos SET active = false");
     db::audit::log_event(
         &state.pool,
@@ -505,19 +438,14 @@ pub(crate) async fn delete_github_settings(
     .await;
     Ok(Json(json!({
         "status": "ok",
-        "message": "Local GitHub App config cleared and repos marked inactive. This does not uninstall the App on GitHub. Remove it under GitHub Settings → Applications if needed."
+        "message": "GitHub reviews disconnected locally and repositories marked inactive. GitHub App credentials are deployment-owned (GITHUB_APP_*); their stored rows were left untouched. This does not uninstall the App on GitHub."
     })))
 }
 
-async fn clear_mirrored_keys(pool: &db::DbPool, keys: &[&str]) -> Result<(), ApiError> {
+async fn clear_config_keys(pool: &db::DbPool, keys: &[&str]) -> Result<(), ApiError> {
     db::config::delete_configs(pool, keys).await?;
-    for key in keys {
-        db::config::apply_setting_to_env(key, "");
-    }
     Ok(())
 }
-
-use db::config::config_or_env;
 
 fn http_client(secs: u64) -> Result<reqwest::Client, ApiError> {
     reqwest::Client::builder()
@@ -538,8 +466,7 @@ pub(crate) async fn test_github_connection(
     let (app_id, private_key) = if let Some(c) = cfg {
         (c.app_id, c.private_key)
     } else {
-        super::github_app_credentials(&state.pool)
-            .await
+        super::github_app_credentials()
             .ok_or_else(|| ApiError::bad_request("GitHub App is not configured"))?
     };
 
@@ -574,27 +501,17 @@ pub(crate) async fn test_github_connection(
     })))
 }
 
-/// DELETE /api/settings/oidc — clear SSO config from DB + process env.
-#[utoipa::path(delete, path = "/api/settings/oidc", tag = "settings", responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
+/// DELETE /api/settings/oidc — rejected: OIDC is deployment-owned.
+#[utoipa::path(delete, path = "/api/settings/oidc", tag = "settings", responses((status = 400, description = "OIDC is a deployment setting"), (status = 401, description = "Authentication required")))]
 pub(crate) async fn delete_oidc_settings(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let actor = super::rbac::require_instance_operator(&state, &headers).await?;
-    clear_mirrored_keys(&state.pool, OIDC_KEYS).await?;
-    db::audit::log_event(
-        &state.pool,
-        db::DEFAULT_ORGANIZATION_ID,
-        "oidc.config_cleared",
-        Some(&actor.email),
-        Some("oidc"),
-        None,
-    )
-    .await;
-    Ok(Json(json!({
-        "status": "ok",
-        "message": "SSO (OIDC) configuration cleared.",
-    })))
+    super::rbac::require_instance_operator(&state, &headers).await?;
+    Err(ApiError::bad_request(
+        "OIDC is a deployment setting and cannot be cleared from the dashboard. \
+         Remove OIDC_* / ZITADEL_* from the server environment and restart.",
+    ))
 }
 
 /// POST /api/settings/oidc/test — fetch OpenID discovery document.
@@ -605,10 +522,9 @@ pub(crate) async fn test_oidc_connection(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     super::rbac::require_instance_operator(&state, &headers).await?;
 
-    let issuer = config_or_env(&state.pool, "oidc_issuer", "OIDC_ISSUER")
-        .await
+    let issuer = crate::deployment::deployment()
+        .oidc_issuer()
         .ok_or_else(|| ApiError::bad_request("OIDC issuer is not configured"))?;
-    let issuer = issuer.trim().trim_end_matches('/').to_string();
     crate::ssrf::validate_http_url_resolved(&issuer, false)
         .await
         .map_err(ApiError::bad_request)?;
@@ -659,7 +575,7 @@ pub(crate) async fn delete_ticket_settings(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let actor = super::rbac::require_owner(&state, &headers).await?;
-    clear_mirrored_keys(&state.pool, TICKET_KEYS).await?;
+    clear_config_keys(&state.pool, TICKET_KEYS).await?;
     db::audit::log_event(
         &state.pool,
         db::DEFAULT_ORGANIZATION_ID,
@@ -683,14 +599,17 @@ pub(crate) async fn test_jira_connection(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     super::rbac::require_maintainer(&state, &headers).await?;
 
-    let base = config_or_env(&state.pool, "jira_base_url", "JIRA_BASE_URL")
-        .await
+    let base = db::config::get_config(&state.pool, "jira_base_url")
+        .await?
+        .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| ApiError::bad_request("Jira base URL is not configured"))?;
-    let email = config_or_env(&state.pool, "jira_email", "JIRA_EMAIL")
-        .await
+    let email = db::config::get_config(&state.pool, "jira_email")
+        .await?
+        .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| ApiError::bad_request("Jira email is not configured"))?;
-    let token = config_or_env(&state.pool, "jira_api_token", "JIRA_API_TOKEN")
-        .await
+    let token = db::config::get_config(&state.pool, "jira_api_token")
+        .await?
+        .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| ApiError::bad_request("Jira API token is not configured"))?;
 
     let base = base.trim().trim_end_matches('/');
@@ -736,8 +655,9 @@ pub(crate) async fn test_linear_connection(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     super::rbac::require_maintainer(&state, &headers).await?;
 
-    let api_key = config_or_env(&state.pool, "linear_api_key", "LINEAR_API_KEY")
-        .await
+    let api_key = db::config::get_config(&state.pool, "linear_api_key")
+        .await?
+        .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| ApiError::bad_request("Linear API key is not configured"))?;
 
     let client = http_client(10)?;
@@ -801,13 +721,37 @@ mod tests {
     }
 
     #[test]
+    fn retired_runtime_keys_are_not_writable() {
+        const RETIRED: &[&str] = &[
+            "audit_retention_days",
+            "queue_workers",
+            "max_concurrent_reviews",
+            "hsts",
+            "review_timeout_secs",
+            "max_inline_comments",
+            "max_reviewer_files",
+            "max_comment_bytes",
+            "max_llm_diff_chars",
+            "auto_improve_max_files",
+            "auto_improve_max_diff",
+            "insecure_cookies",
+            "secure_cookies",
+        ];
+        for key in RETIRED {
+            assert!(!ALLOWED_KEYS.contains(key), "{key} must be env-only");
+            assert!(RETIRED_RUNTIME_KEYS.contains(key), "{key} must be retired");
+            let hint = deployment_key_hint(key).expect(key);
+            assert!(
+                hint.contains(&format!("CODASAURUS_{}", key.to_ascii_uppercase())),
+                "{hint}"
+            );
+        }
+        assert!(deployment_key_hint("bogus_key").is_none());
+        assert!(ALLOWED_KEYS.contains(&"metrics_token"));
+    }
+
+    #[test]
     fn numeric_bounds_reject_out_of_range() {
-        assert!(validate_setting("queue_workers", "4").is_ok());
-        assert!(validate_setting("queue_workers", "0").is_err());
-        assert!(validate_setting("queue_workers", "9").is_err());
-        assert!(validate_setting("queue_workers", "many").is_err());
-        assert!(validate_setting("queue_workers", "").is_ok());
-        assert!(validate_setting("review_timeout_secs", "29").is_err());
         assert!(validate_setting("llm_daily_budget_usd", "abc").is_err());
         assert!(validate_setting("llm_daily_budget_usd", "12.5").is_ok());
 
@@ -823,9 +767,26 @@ mod tests {
             assert!(validate_setting("offline_mode", v).is_ok(), "{v}");
         }
         assert!(validate_setting("offline_mode", "maybe").is_err());
-        assert!(validate_setting("public_url", "https://bots.example.com").is_ok());
-        assert!(validate_setting("public_url", "gopher://x").is_err());
+        // jira_base_url's URL and SSRF checks live in validate_setting_async.
+        assert!(validate_setting("jira_base_url", "https://jira.example.com").is_ok());
         // Unknown keys pass through — the ALLOWED_KEYS gate lives in the handler.
         assert!(validate_setting("custom_instructions", "anything").is_ok());
+    }
+
+    #[test]
+    fn deployment_owned_keys_are_hidden_and_rejected() {
+        assert!(HIDDEN_KEYS.contains(&"public_url"));
+        for key in [
+            "public_url",
+            "oidc_issuer",
+            "oidc_client_id",
+            "oidc_client_secret",
+            "oidc_redirect_uri",
+            "oidc_scopes",
+            "oidc_allow_open_join",
+            "oidc_allow_public_client",
+        ] {
+            assert!(!ALLOWED_KEYS.contains(&key), "{key} must be env-only");
+        }
     }
 }

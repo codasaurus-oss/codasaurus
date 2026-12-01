@@ -6,7 +6,6 @@ use serde_json::json;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use crate::bot;
 use crate::db;
 use crate::github_jwt;
 use crate::ssrf;
@@ -271,10 +270,6 @@ pub struct GithubBody {
     pub app_id: String,
     pub private_key: String,
     pub webhook_secret: String,
-    /// Optional for manual setup — when omitted, resolved from `GET /app`
-    /// and persisted so install URLs keep working.
-    #[serde(default)]
-    pub slug: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -399,8 +394,8 @@ pub struct SetupStatus {
     /// Present when a GitHub App slug is known — used by the complete screen before login.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github_install_url: Option<String>,
-    /// Effective public URL (DB → env → request Host) the manifest uses for
-    /// webhook and callback URLs. The wizard shows it for confirmation.
+    /// Effective public URL from the deployment environment. The wizard shows
+    /// it for confirmation.
     pub public_url: String,
 }
 
@@ -422,31 +417,21 @@ pub(crate) async fn setup_status(
     use db::config::get_config;
 
     let database = true;
-    let (github_credentials, webhook_secret, llm_provider, llm_configured, admin, slug, public_url) = tokio::join!(
-        super::github_app_credentials(&state.pool),
-        get_config(&state.pool, "github_webhook_secret"),
+    let deployment = crate::deployment::deployment();
+    let (llm_provider, llm_configured, admin) = tokio::join!(
         get_config(&state.pool, "llm_provider"),
         crate::llm::LlmConfig::from_db_or_env(Some(&state.pool)),
         db::users::owner_exists(&state.pool),
-        get_config(&state.pool, "github_app_slug"),
-        resolve_public_url(&state, &headers),
     );
-    let webhook_secret = bot::resolve_github_webhook_secret(webhook_secret?);
-    let github = github_credentials.is_some() && webhook_secret.is_some();
+    let github =
+        super::github_app_credentials().is_some() && deployment.github_webhook_secret().is_some();
     let llm_provider = llm_provider.ok().flatten();
     let llm = llm_step_complete(llm_provider.as_deref(), llm_configured.is_some());
     let admin = admin?;
     let complete = database && llm && github && admin;
 
-    let mut github_install_url = slug
-        .ok()
-        .flatten()
-        .or_else(|| {
-            std::env::var("GITHUB_APP_SLUG")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
+    let mut github_install_url = deployment
+        .github_app_slug()
         .map(|slug| format!("https://github.com/apps/{slug}/installations/new"));
     if !github
         || (admin
@@ -468,7 +453,7 @@ pub(crate) async fn setup_status(
         admin,
         complete,
         github_install_url,
-        public_url,
+        public_url: deployment.public_url(),
     }))
 }
 
@@ -665,18 +650,21 @@ pub(crate) async fn get_llm_config(
             }
         },
     );
+    let deployment = crate::deployment::deployment();
     let provider = match value("llm_provider") {
         Some(provider) if provider.eq_ignore_ascii_case("disabled") => Some("disabled".to_string()),
         Some(_) => Some("litellm".to_string()),
-        None if crate::util::env_set("CODASAURUS_API_KEY")
-            || crate::util::env_set("CODASAURUS_BASE_URL") =>
+        None if deployment.litellm_api_key().is_some()
+            || deployment.litellm_base_url().is_some() =>
         {
             Some("litellm".to_string())
         }
         None => None,
     };
     let api_key = value("llm_api_key").is_some_and(crate::llm::usable_secret)
-        || std::env::var("CODASAURUS_API_KEY").is_ok_and(|value| crate::llm::usable_secret(&value));
+        || deployment
+            .litellm_api_key()
+            .is_some_and(|value| crate::llm::usable_secret(&value));
     let api_key = api_key.then(|| "••••••••".to_string());
 
     Ok(Json(json!({
@@ -744,7 +732,7 @@ pub(crate) async fn setup_llm(
         other => {
             return Err(ApiError::bad_request(format!(
                 "Unsupported LLM provider: {other}. Use litellm or disabled."
-            )))
+            )));
         }
     };
     let api_key = body.api_key.as_deref().unwrap_or("");
@@ -831,7 +819,6 @@ pub(crate) async fn setup_llm(
                 ],
             )
             .await?;
-            db::config::apply_setting_to_env("llm_api_key", "");
         }
     }
 
@@ -885,27 +872,19 @@ pub(crate) async fn setup_llm(
                     .unwrap_or(""),
             ),
         ]);
-        db::config::apply_setting_to_env("llm_model", &managed.primary.alias);
-        db::config::apply_setting_to_env("llm_model_cheap", cheap_alias);
-        db::config::apply_setting_to_env("llm_embedding_model", embedding_alias);
-        db::config::apply_setting_to_env("llm_api_key", &managed.virtual_key);
     } else {
         // A masked placeholder from GET /api/setup/llm must not overwrite the real key.
         if crate::llm::usable_secret(api_key) {
             entries.push(("llm_api_key", api_key));
-            db::config::apply_setting_to_env("llm_api_key", api_key);
         }
         if let Some(model) = &body.model {
             entries.push(("llm_model", model.as_str()));
-            db::config::apply_setting_to_env("llm_model", model);
         }
         if let Some(model_cheap) = &body.model_cheap {
             entries.push(("llm_model_cheap", model_cheap.trim()));
-            db::config::apply_setting_to_env("llm_model_cheap", model_cheap.trim());
         }
         if let Some(embedding_model) = &body.embedding_model {
             entries.push(("llm_embedding_model", embedding_model.trim()));
-            db::config::apply_setting_to_env("llm_embedding_model", embedding_model.trim());
         }
     }
     db::config::set_configs(&state.pool, &entries).await?;
@@ -932,7 +911,7 @@ pub(crate) async fn setup_llm(
 
     // If ?test=true, send a lightweight probe to the gateway
     let test_passed = if params.test.unwrap_or(false) {
-        test_llm_connection(provider).await?
+        test_llm_connection(provider, &state.pool).await?
     } else {
         None
     };
@@ -971,14 +950,14 @@ fn llm_saved_message(test_passed: Option<bool>) -> Option<String> {
 }
 
 /// Probe the configured gateway with a minimal chat completion.
-async fn test_llm_connection(provider: &str) -> Result<Option<bool>, ApiError> {
+async fn test_llm_connection(provider: &str, pool: &db::DbPool) -> Result<Option<bool>, ApiError> {
     if provider == "disabled" {
         return Ok(Some(true));
     }
     if crate::bot::offline::offline_mode_from_env_and_db(None) {
         return Ok(Some(false));
     }
-    let Some(config) = crate::llm::LlmConfig::from_env() else {
+    let Some(config) = crate::llm::LlmConfig::from_db_or_env(Some(pool)).await else {
         return Ok(Some(false));
     };
     Ok(Some(crate::llm::check_connection(&config).await.is_ok()))
@@ -996,22 +975,11 @@ pub(crate) async fn get_public_url(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_setup_open_or_admin(&state, &headers).await?;
-    let from_db = db::config::get_config(&state.pool, "public_url")
-        .await
-        .ok()
-        .flatten();
-    let from_env = std::env::var("PUBLIC_URL").ok();
-    let effective = resolve_public_url(&state, &headers).await;
-    let source = if from_db.is_some() {
-        "dashboard"
-    } else if from_env.is_some() {
-        "env"
-    } else {
-        "auto"
-    };
+    let deployment = crate::deployment::deployment();
+    let effective = deployment.public_url();
     Ok(Json(json!({
         "url": effective,
-        "source": source,
+        "source": deployment.public_url_source().as_str(),
         "localhost": is_local_url(&effective),
     })))
 }
@@ -1024,67 +992,22 @@ fn is_local_url(url: &str) -> bool {
         || lower.contains("://localhost:")
 }
 
-/// POST /api/setup/public-url — save the canonical HTTPS origin used for
-/// GitHub manifest webhook/callback URLs. Open before the first owner exists.
-#[utoipa::path(post, path = "/api/setup/public-url", tag = "setup", responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
+/// POST /api/setup/public-url — rejected: `PUBLIC_URL` is deployment-owned.
+#[utoipa::path(post, path = "/api/setup/public-url", tag = "setup", responses((status = 200, description = "OK"), (status = 400, description = "PUBLIC_URL is a deployment setting"), (status = 401, description = "Authentication required")))]
 pub(crate) async fn setup_public_url(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Json(body): Json<PublicUrlBody>,
 ) -> Result<Json<SetupResponse>, ApiError> {
     require_setup_open_or_admin(&state, &headers).await?;
-    let url = body.url.trim().to_string();
+    let url = body.url.trim();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(ApiError::bad_request("Public URL must be an http(s) URL"));
     }
-    let trimmed = url.trim_end_matches('/').to_string();
-    db::config::set_config(&state.pool, "public_url", &trimmed).await?;
-    db::config::apply_setting_to_env("public_url", &trimmed);
-    Ok(Json(SetupResponse {
-        status: "ok".into(),
-        message: Some(if is_local_url(&trimmed) {
-            "Saved. Note: GitHub cannot reach a localhost URL — webhooks need a public HTTPS origin (deployed host or a tunnel)."
-                .into()
-        } else {
-            "Public URL saved".into()
-        }),
-        test_passed: None,
-    }))
-}
-
-/// Resolve the public-facing URL for the GitHub App manifest.
-/// Checks DB config → `PUBLIC_URL` env var → auto-detects from request Host header.
-async fn resolve_public_url(state: &AppState, headers: &axum::http::HeaderMap) -> String {
-    if let Some(url) = db::config::get_config(&state.pool, "public_url")
-        .await
-        .ok()
-        .flatten()
-    {
-        return url;
-    }
-    if let Ok(url) = std::env::var("PUBLIC_URL") {
-        return url;
-    }
-    // Host is client-controlled and only a last-resort fallback. Require plain
-    // `host[:port]` so a spoofed value cannot smuggle a scheme, path, or userinfo
-    // into the manifest and redirect the webhook/OAuth callback.
-    if let Some(host) = headers.get("host").and_then(|v| v.to_str().ok()) {
-        let valid = !host.is_empty()
-            && host.len() <= 253
-            && host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
-        if valid {
-            let scheme = if host.starts_with("localhost") || host.starts_with("127.") {
-                "http"
-            } else {
-                "https"
-            };
-            return format!("{scheme}://{host}");
-        }
-        tracing::warn!(%host, "rejected malformed Host header while resolving public URL");
-    }
-    "http://localhost:3000".to_string()
+    Err(ApiError::bad_request(
+        "PUBLIC_URL is a deployment setting and cannot be changed from the dashboard. \
+         Set PUBLIC_URL in the server environment and restart.",
+    ))
 }
 
 /// Build the GitHub App manifest JSON shared by the HTML page and JSON endpoints.
@@ -1139,7 +1062,7 @@ pub(crate) async fn github_manifest_page(
     use axum::http::{header, StatusCode};
     use axum::response::Html;
 
-    let public_url = resolve_public_url(&state, &headers).await;
+    let public_url = crate::deployment::deployment().public_url();
     let manifest = build_manifest(&public_url);
     let browser = github_manifest_cookie(&headers).unwrap_or_else(uuid::Uuid::new_v4);
     let flow = uuid::Uuid::new_v4();
@@ -1234,7 +1157,7 @@ pub(crate) async fn github_manifest_url(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_setup_open_or_operator(&state, &headers).await?;
-    let public_url = resolve_public_url(&state, &headers).await;
+    let public_url = crate::deployment::deployment().public_url();
     Ok(Json(build_manifest(&public_url)))
 }
 
@@ -1270,55 +1193,20 @@ pub(crate) async fn setup_github(
     }
     let app_info: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
 
-    // The install button needs the app slug (`github.com/apps/<slug>/...`).
-    // Prefer an explicit slug, else whatever `GET /app` returned.
-    let slug = body
-        .slug
-        .clone()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            app_info
-                .get("slug")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        });
-    let app_name = app_info
-        .get("name")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-
-    let mut entries = vec![
-        ("github_app_id", body.app_id.as_str()),
-        ("github_private_key", body.private_key.as_str()),
-        ("github_webhook_secret", body.webhook_secret.as_str()),
-    ];
-    if let Some(slug) = slug.as_deref() {
-        entries.push(("github_app_slug", slug));
-        db::config::apply_setting_to_env("github_app_slug", slug);
+    // App credentials are deployment settings read from the environment, so
+    // only the dashboard display name is persisted here.
+    if let Some(name) = app_info.get("name").and_then(|v| v.as_str()) {
+        db::config::set_config(&state.pool, "github_app_name", name).await?;
     }
-    if let Some(name) = app_name.as_deref() {
-        entries.push(("github_app_name", name));
-    }
-    db::config::set_configs(&state.pool, &entries).await?;
-
-    let host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into());
-    let port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(3000);
-    bot::set_bot_config(bot::BotConfig {
-        app_id: body.app_id.clone(),
-        private_key: body.private_key.clone(),
-        webhook_secret: body.webhook_secret.clone(),
-        host,
-        port,
-    });
-    bot::ensure_review_worker(state.pool.clone(), bot::shutdown_receiver());
 
     Ok(Json(SetupResponse {
         status: "ok".into(),
-        message: Some("GitHub App credentials verified and saved".into()),
+        message: Some(
+            "GitHub App credentials verified. Set GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY \
+             (or GITHUB_APP_PRIVATE_KEY_B64), GITHUB_WEBHOOK_SECRET and GITHUB_APP_SLUG \
+             in the server environment, then restart Codasaurus."
+                .into(),
+        ),
         test_passed: Some(test_passed),
     }))
 }
@@ -1426,8 +1314,20 @@ pub(crate) async fn github_callback_page(
         const data = await r.json();
         if (!r.ok) throw new Error(data.error || 'Request failed');
         document.getElementById('spinner').style.display = 'none';
-        document.getElementById('status').textContent = 'GitHub App created and credentials saved!';
+        document.getElementById('status').textContent = 'GitHub App created.';
         document.getElementById('status').className = 'success';
+        const result = document.getElementById('result');
+        const open = document.createElement('p');
+        const link = document.createElement('a');
+        link.href = 'https://github.com/settings/apps/' + encodeURIComponent(data.slug || '');
+        link.target = '_blank';
+        link.rel = 'noreferrer';
+        link.textContent = 'Open the new App settings on GitHub';
+        open.appendChild(link);
+        result.appendChild(open);
+        const steps = document.createElement('p');
+        steps.textContent = 'Generate a private key and set a webhook secret on that page. Then set GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY (or GITHUB_APP_PRIVATE_KEY_B64), GITHUB_WEBHOOK_SECRET and GITHUB_APP_SLUG in the server environment and restart Codasaurus.';
+        result.appendChild(steps);
         const btn = document.createElement('button');
         btn.textContent = 'Return to Setup';
         btn.onclick = () => {{ window.location.href = '/#/setup/github'; }};
@@ -1454,10 +1354,7 @@ pub(crate) async fn github_callback_page(
     (
         StatusCode::OK,
         [
-            (
-                axum::http::header::CONTENT_TYPE,
-                "text/html; charset=utf-8",
-            ),
+            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
             // The page exchanges the code with an inline script; the global
             // `script-src 'self'` would block it.
             (
@@ -1523,14 +1420,6 @@ pub(crate) async fn github_callback(
         .as_i64()
         .ok_or_else(|| ApiError::bad_request("Missing 'id' in GitHub response"))?
         .to_string();
-    let pem = data["pem"]
-        .as_str()
-        .ok_or_else(|| ApiError::bad_request("Missing 'pem' in GitHub response"))?
-        .to_string();
-    let webhook_secret = data["webhook_secret"]
-        .as_str()
-        .ok_or_else(|| ApiError::bad_request("Missing 'webhook_secret' in GitHub response"))?
-        .to_string();
     let slug = data["slug"]
         .as_str()
         .or_else(|| data["name"].as_str())
@@ -1538,35 +1427,9 @@ pub(crate) async fn github_callback(
         .to_string();
     let app_name = data["name"].as_str().unwrap_or(&slug).to_string();
 
-    db::config::set_configs(
-        &state.pool,
-        &[
-            ("github_app_id", app_id.as_str()),
-            ("github_private_key", pem.as_str()),
-            ("github_webhook_secret", webhook_secret.as_str()),
-            ("github_app_name", app_name.as_str()),
-            ("github_app_slug", slug.as_str()),
-        ],
-    )
-    .await?;
-    db::config::apply_setting_to_env("github_app_slug", &slug);
-
-    // Update the in-memory bot config so the webhook handler picks up the
-    // new credentials immediately without requiring a server restart.
-    let host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into());
-    let port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(3000);
-    bot::set_bot_config(bot::BotConfig {
-        app_id: app_id.clone(),
-        private_key: pem,
-        webhook_secret: webhook_secret.clone(),
-        host,
-        port,
-    });
-    // Wizard-first installs often boot without credentials; start workers now if not yet running.
-    bot::ensure_review_worker(state.pool.clone(), bot::shutdown_receiver());
+    // The manifest-generated key and webhook secret cannot be persisted (they
+    // are deployment settings); only the dashboard display name is stored.
+    db::config::set_config(&state.pool, "github_app_name", &app_name).await?;
 
     let install_url = format!("https://github.com/apps/{slug}/installations/new");
 

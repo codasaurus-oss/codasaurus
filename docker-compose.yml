@@ -1,6 +1,20 @@
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-security: &default-security
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
 services:
   postgres:
     image: pgvector/pgvector:0.8.7-pg19-trixie
+    restart: unless-stopped
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     environment:
@@ -8,8 +22,6 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-codasaurus}
       POSTGRES_DB: codasaurus
     volumes:
-      # PG18+ keeps PGDATA under /var/lib/postgresql/<major>/docker. Mounting
-      # /var/lib/postgresql/data would put data in an anonymous volume.
       - codasaurus-pg:/var/lib/postgresql
       - ./docker/litellm-init.sql:/docker-entrypoint-initdb.d/01-litellm.sql:ro
     healthcheck:
@@ -17,15 +29,11 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
-    restart: unless-stopped
+    logging: *default-logging
 
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
     ports:
       - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     command: ["redis-server", "--save", "", "--appendonly", "no"]
@@ -34,20 +42,14 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
-    restart: unless-stopped
+    logging: *default-logging
 
-  # Optional local identity provider. Enable with:
-  #   docker compose --profile identity up -d
-  # Production deployments should set ZITADEL_DOMAIN, TLS, and all secrets in
-  # an external environment file before enabling this profile.
+  # Enable the optional local identity provider with --profile identity.
   zitadel:
+    <<: *default-security
     image: ghcr.io/zitadel/zitadel:${ZITADEL_VERSION:-v4.20.2}
     profiles: [identity]
+    restart: unless-stopped
     command:
       - start-from-init
       - --masterkey
@@ -56,10 +58,9 @@ services:
       - disabled
     environment:
       ZITADEL_DATABASE_POSTGRES_DSN: postgresql://codasaurus:${POSTGRES_PASSWORD:-codasaurus}@postgres:5432/zitadel?sslmode=disable
-      ZITADEL_EXTERNALSECURE: ${ZITADEL_EXTERNALSECURE:-false}
-      ZITADEL_EXTERNALPORT: ${ZITADEL_EXTERNALPORT:-8080}
+      ZITADEL_EXTERNALSECURE: "${ZITADEL_EXTERNALSECURE:-false}"
+      ZITADEL_EXTERNALPORT: "${ZITADEL_EXTERNALPORT:-8080}"
       ZITADEL_EXTERNALDOMAIN: ${ZITADEL_EXTERNALDOMAIN:-host.docker.internal}
-      # This local profile serves the built-in login UI from the API container.
       ZITADEL_DEFAULTINSTANCE_FEATURES_LOGINV2_REQUIRED: "false"
       ZITADEL_FIRSTINSTANCE_ORG_HUMAN_USERNAME: ${ZITADEL_FIRSTINSTANCE_ORG_HUMAN_USERNAME:-zitadel-admin@zitadel.localhost}
       ZITADEL_FIRSTINSTANCE_ORG_HUMAN_PASSWORD: ${ZITADEL_FIRSTINSTANCE_ORG_HUMAN_PASSWORD:-LocalDevZitadel1!}
@@ -69,56 +70,46 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    restart: unless-stopped
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
 
   litellm-migrate:
-    image: ghcr.io/berriai/litellm:v1.110.2
+    image: &litellm-image ghcr.io/berriai/litellm:v1.110.2
+    restart: "no"
     entrypoint: ["/bin/sh", "-c"]
     command:
       - /app/.venv/bin/prisma migrate deploy --schema /app/.venv/lib/python*/site-packages/litellm_proxy_extras/schema.prisma
     environment:
-      - DATABASE_URL=${LITELLM_DATABASE_URL:?required}
+      DATABASE_URL: ${LITELLM_DATABASE_URL:?required}
     depends_on:
       postgres:
         condition: service_healthy
-    restart: "no"
 
   litellm:
-    image: ghcr.io/berriai/litellm:v1.110.2
+    <<: *default-security
+    image: *litellm-image
+    restart: unless-stopped
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     environment:
-      - LITELLM_MODE=PRODUCTION
-      - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:?required}
-      - STORE_MODEL_IN_DB=True
-      - DATABASE_URL=${LITELLM_DATABASE_URL:?required}
-      - LITELLM_SALT_KEY=${LITELLM_SALT_KEY:?required}
-      # Provider credentials and models are configured through Codasaurus
-      # onboarding / Settings → LLM, not in the mounted gateway config.
+      LITELLM_MODE: PRODUCTION
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?required}
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:?required}
+      DATABASE_URL: ${LITELLM_DATABASE_URL:?required}
+      STORE_MODEL_IN_DB: "True"
     volumes:
       - ./litellm.config.yaml:/app/config.yaml:ro
     depends_on:
       litellm-migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:4000/health/readiness')"]
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request;urllib.request.urlopen('http://localhost:4000/health/readiness')"
       interval: 15s
       timeout: 5s
       retries: 5
       start_period: 30s
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
-    restart: unless-stopped
+    logging: *default-logging
     deploy:
       resources:
         limits:
@@ -126,84 +117,97 @@ services:
           memory: 512M
 
   codasaurus:
+    <<: *default-security
     build:
       context: .
       dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    read_only: true
+    stop_grace_period: 30s
     ports:
       - "${APP_PORT:-3000}:3000"
     environment:
-      - DATABASE_URL=postgres://codasaurus:${POSTGRES_PASSWORD:-codasaurus}@postgres:5432/codasaurus
-      # Required to create the first owner on an empty database.
-      - CODASAURUS_BOOTSTRAP_SECRET=${CODASAURUS_BOOTSTRAP_SECRET:-}
-      - REDIS_URL=redis://redis:6379
-      - CODASAURUS_TRUSTED_PROXIES=${CODASAURUS_TRUSTED_PROXIES:-127.0.0.0/8,::1/128}
-      - CODASAURUS_DATA_DIR=/data
-      - PORT=3000
-      - GITHUB_APP_ID=${GITHUB_APP_ID:-}
-      - GITHUB_APP_PRIVATE_KEY_B64=${GITHUB_APP_PRIVATE_KEY_B64:-}
-      - GITHUB_APP_PRIVATE_KEY=${GITHUB_APP_PRIVATE_KEY:-}
-      - GITHUB_WEBHOOK_SECRET=${GITHUB_WEBHOOK_SECRET:-}
-      - CODASAURUS_MODEL=${CODASAURUS_MODEL:-}
-      - CODASAURUS_MODEL_CHEAP=${CODASAURUS_MODEL_CHEAP:-}
-      - CODASAURUS_EMBEDDING_MODEL=${CODASAURUS_EMBEDDING_MODEL:-}
-      - CODASAURUS_BASE_URL=http://litellm:4000/v1
-      # Admin credential for gateway management APIs; never used for inference.
-      - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:?required}
-      - CODASAURUS_MAX_CONCURRENT_REVIEWS=${CODASAURUS_MAX_CONCURRENT_REVIEWS:-4}
-      - OIDC_ISSUER=${OIDC_ISSUER:-}
-      - OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-}
-      - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-}
-      - OIDC_REDIRECT_URI=${OIDC_REDIRECT_URI:-}
-      - CODASAURUS_AUTH_MODE=${CODASAURUS_AUTH_MODE:-zitadel}
-      - ZITADEL_ISSUER=${ZITADEL_ISSUER:-http://host.docker.internal:8080}
-      - ZITADEL_CLIENT_ID=${ZITADEL_CLIENT_ID:-}
-      - ZITADEL_CLIENT_SECRET=${ZITADEL_CLIENT_SECRET:-}
-      - CODASAURUS_ZITADEL_EVENT_KEY=${CODASAURUS_ZITADEL_EVENT_KEY:-}
-      - PUBLIC_URL=${PUBLIC_URL:-http://localhost:3000}
-      # Optional standard OTLP gRPC export. Empty means zero telemetry egress.
-      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
-      - OTEL_TRACES_SAMPLER_ARG=${OTEL_TRACES_SAMPLER_ARG:-0.1}
-      - OTEL_RESOURCE_ATTRIBUTES=${OTEL_RESOURCE_ATTRIBUTES:-deployment.environment.name=compose}
-      - CODASAURUS_TRUST_TRACE_CONTEXT=${CODASAURUS_TRUST_TRACE_CONTEXT:-0}
-      - JIRA_BASE_URL=${JIRA_BASE_URL:-}
-      - JIRA_EMAIL=${JIRA_EMAIL:-}
-      - JIRA_API_TOKEN=${JIRA_API_TOKEN:-}
-      - LINEAR_API_KEY=${LINEAR_API_KEY:-}
+      # Application and storage
+      DATABASE_URL: postgres://codasaurus:${POSTGRES_PASSWORD:-codasaurus}@postgres:5432/codasaurus
+      REDIS_URL: redis://redis:6379
+      PORT: "3000"
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:3000}
+      CODASAURUS_DATA_DIR: /data
+      CODASAURUS_BOOTSTRAP_SECRET: ${CODASAURUS_BOOTSTRAP_SECRET:-}
+      CODASAURUS_MAX_CONCURRENT_REVIEWS: "${CODASAURUS_MAX_CONCURRENT_REVIEWS:-4}"
+      CODASAURUS_SHUTDOWN_DRAIN_SECS: ${CODASAURUS_SHUTDOWN_DRAIN_SECS:-}
+      CODASAURUS_OFFLINE: ${CODASAURUS_OFFLINE:-}
+
+      # GitHub App
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_APP_PRIVATE_KEY_B64: ${GITHUB_APP_PRIVATE_KEY_B64:-}
+      GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY:-}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+      GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
+
+      # LLM gateway
+      CODASAURUS_BASE_URL: http://litellm:4000/v1
+      CODASAURUS_API_KEY: ${CODASAURUS_API_KEY:-}
+      CODASAURUS_MODEL: ${CODASAURUS_MODEL:-}
+      CODASAURUS_MODEL_CHEAP: ${CODASAURUS_MODEL_CHEAP:-}
+      CODASAURUS_EMBEDDING_MODEL: ${CODASAURUS_EMBEDDING_MODEL:-}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?required}
+
+      # Authentication
+      CODASAURUS_AUTH_MODE: ${CODASAURUS_AUTH_MODE:-zitadel}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-}
+      OIDC_SCOPES: ${OIDC_SCOPES:-}
+      OIDC_ALLOW_OPEN_JOIN: ${OIDC_ALLOW_OPEN_JOIN:-}
+      OIDC_ALLOW_PUBLIC_CLIENT: ${OIDC_ALLOW_PUBLIC_CLIENT:-}
+      ZITADEL_ISSUER: ${ZITADEL_ISSUER:-http://host.docker.internal:8080}
+      ZITADEL_CLIENT_ID: ${ZITADEL_CLIENT_ID:-}
+      ZITADEL_CLIENT_SECRET: ${ZITADEL_CLIENT_SECRET:-}
+      CODASAURUS_ZITADEL_EVENT_KEY: ${CODASAURUS_ZITADEL_EVENT_KEY:-}
+
+      # Network and cookie security
+      CODASAURUS_TRUSTED_PROXIES: ${CODASAURUS_TRUSTED_PROXIES:-127.0.0.0/8,::1/128}
+      CODASAURUS_HSTS: ${CODASAURUS_HSTS:-}
+      CODASAURUS_SECURE_COOKIES: ${CODASAURUS_SECURE_COOKIES:-}
+      CODASAURUS_INSECURE_COOKIES: ${CODASAURUS_INSECURE_COOKIES:-}
+
+      # Logging and telemetry
+      RUST_LOG: ${RUST_LOG:-info}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-}
+      OTEL_TRACES_SAMPLER_ARG: "${OTEL_TRACES_SAMPLER_ARG:-0.1}"
+      OTEL_RESOURCE_ATTRIBUTES: ${OTEL_RESOURCE_ATTRIBUTES:-deployment.environment.name=compose}
+      CODASAURUS_TRUST_TRACE_CONTEXT: "${CODASAURUS_TRUST_TRACE_CONTEXT:-0}"
+
+      # Ticket integrations
+      JIRA_BASE_URL: ${JIRA_BASE_URL:-}
+      JIRA_EMAIL: ${JIRA_EMAIL:-}
+      JIRA_API_TOKEN: ${JIRA_API_TOKEN:-}
+      LINEAR_API_KEY: ${LINEAR_API_KEY:-}
+
     volumes:
       - codasaurus-data:/data
     extra_hosts:
       - "host.docker.internal:host-gateway"
     tmpfs:
       - /tmp:size=64M,mode=1777
-    init: true
-    stop_grace_period: 30s
-    restart: unless-stopped
-    read_only: true
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
       litellm:
-        # The app fails closed without a gateway, so a sidecar that is still
-        # booting (or misconfigured) must not block the dashboard and webhook.
         condition: service_started
     healthcheck:
       test: ["CMD", "codasaurus", "health", "--ready"]
       interval: 30s
-      # Keep above the CLI's own 5s HTTP timeout to avoid false "unhealthy".
       timeout: 10s
       start_period: 90s
       retries: 3
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
+    logging: *default-logging
     deploy:
       resources:
         limits:

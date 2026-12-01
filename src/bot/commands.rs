@@ -125,7 +125,7 @@ fn is_bot_addressed(lower: &str) -> bool {
         return true;
     }
     // App slug from manifest (e.g. `@codasaurus-a1b2`) — not always in autocomplete.
-    if let Ok(slug) = std::env::var("GITHUB_APP_SLUG") {
+    if let Some(slug) = crate::deployment::deployment().github_app_slug() {
         let slug = slug.trim().to_ascii_lowercase();
         if !slug.is_empty() {
             let at = format!("@{slug}");

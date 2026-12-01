@@ -332,7 +332,7 @@ pub async fn create_pool(database_url: &str) -> Result<DbPool, sqlx::Error> {
                  (Aiven Free Service URI or Neon direct/session — not Render free Postgres; \
                  not Supabase :6543 transaction pooler). \
                  Aiven hosts look like *.aivencloud.com with sslmode=require. \
-                 See docs/run-for-free.md. Error: {e}"
+                 Error: {e}"
             );
             tracing::error!("{hint}");
             eprintln!("  ✖ {hint}");

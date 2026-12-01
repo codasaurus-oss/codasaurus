@@ -1,34 +1,15 @@
 //! Shared GitHub App JWT helpers.
 
 use anyhow::{Context, Result};
-use base64::Engine;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Resolve the GitHub App private key from environment.
+/// Resolve the GitHub App private key from the deployment environment.
 ///
 /// Tries `GITHUB_APP_PRIVATE_KEY` (raw PEM) first, then `GITHUB_APP_PRIVATE_KEY_B64`
 /// (standard base64 — safer for PaaS `.env` files).
 pub fn resolve_private_key_from_env() -> Option<String> {
-    if let Ok(key) = std::env::var("GITHUB_APP_PRIVATE_KEY") {
-        if !key.trim().is_empty() {
-            return Some(key);
-        }
-    }
-    let Ok(b64) = std::env::var("GITHUB_APP_PRIVATE_KEY_B64") else {
-        return None;
-    };
-    if b64.trim().is_empty() {
-        return None;
-    }
-    decode_private_key_b64(&b64)
-}
-
-fn decode_private_key_b64(b64: &str) -> Option<String> {
-    base64::engine::general_purpose::STANDARD
-        .decode(b64.trim().as_bytes())
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
+    crate::deployment::deployment().github_private_key()
 }
 
 /// Like [`resolve_private_key_from_env`], but errors when neither env var is set.
@@ -109,15 +90,5 @@ PLACEHOLDER
         let key = resolve_private_key_from_env().expect("raw pem");
         assert!(key.contains("BEGIN RSA"));
         std::env::remove_var("GITHUB_APP_PRIVATE_KEY");
-    }
-
-    #[test]
-    fn base64_private_key_tolerates_surrounding_whitespace() {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(b"private-key");
-
-        assert_eq!(
-            decode_private_key_b64(&format!("  {encoded}\n")),
-            Some("private-key".to_string())
-        );
     }
 }

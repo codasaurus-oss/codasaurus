@@ -542,14 +542,21 @@ async fn public_endpoints_spa_fallback_and_api_404() {
 async fn public_endpoints_metrics_token_gate() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = test_pool().await;
-    let app = app(pool).await;
+    let app = app(pool.clone()).await;
 
-    std::env::remove_var("CODASAURUS_METRICS_TOKEN");
+    let previous = db::config::get_config(&pool, "metrics_token")
+        .await
+        .unwrap();
+    db::config::delete_config(&pool, "metrics_token")
+        .await
+        .unwrap();
     let disabled = call(&app, req("GET", "/metrics", None, None)).await;
     assert_eq!(disabled.status, StatusCode::NOT_FOUND, "{}", disabled.body);
 
     let token = unique("metrics-token");
-    std::env::set_var("CODASAURUS_METRICS_TOKEN", &token);
+    db::config::set_config(&pool, "metrics_token", &token)
+        .await
+        .unwrap();
     let no_auth = call(&app, req("GET", "/metrics", None, None)).await;
     assert_eq!(no_auth.status, StatusCode::UNAUTHORIZED, "{}", no_auth.body);
 
@@ -561,7 +568,15 @@ async fn public_endpoints_metrics_token_gate() {
     let ok = call(&app, authorized).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
     assert!(ok.body.contains("codasaurus_up 1"), "{}", ok.body);
-    std::env::remove_var("CODASAURUS_METRICS_TOKEN");
+
+    match previous {
+        Some(value) => db::config::set_config(&pool, "metrics_token", &value)
+            .await
+            .unwrap(),
+        None => db::config::delete_config(&pool, "metrics_token")
+            .await
+            .unwrap(),
+    }
 }
 
 #[tokio::test]
@@ -585,6 +600,21 @@ async fn public_endpoints_setup_status_and_github_manifest() {
         );
     }
 
+    let github_env = [
+        "GITHUB_APP_ID",
+        "GITHUB_APP_PRIVATE_KEY",
+        "GITHUB_APP_PRIVATE_KEY_B64",
+        "GITHUB_WEBHOOK_SECRET",
+        "GITHUB_APP_SLUG",
+    ];
+    let saved_env: Vec<(&str, Option<std::ffi::OsString>)> = github_env
+        .iter()
+        .map(|key| (*key, std::env::var_os(key)))
+        .collect();
+    for key in github_env {
+        std::env::remove_var(key);
+    }
+
     let keys = [
         "github_app_id",
         "github_private_key",
@@ -595,33 +625,35 @@ async fn public_endpoints_setup_status_and_github_manifest() {
         &pool,
         &[
             ("github_app_id", "123"),
-            ("github_private_key", ""),
-            ("github_webhook_secret", ""),
-        ],
-    )
-    .await
-    .unwrap();
-    let incomplete = call(&app, req("GET", "/api/setup/status", None, None)).await;
-    assert_eq!(incomplete.status, StatusCode::OK, "{}", incomplete.body);
-    let doc: serde_json::Value = serde_json::from_str(&incomplete.body).unwrap();
-    let complete_from_env = codasaurus::github_jwt::resolve_private_key_from_env().is_some()
-        && std::env::var("GITHUB_WEBHOOK_SECRET").is_ok_and(|value| !value.trim().is_empty());
-    assert_eq!(doc["github"], complete_from_env);
-
-    db::config::set_configs(
-        &pool,
-        &[
             ("github_private_key", "configured-key-fixture"),
             ("github_webhook_secret", "configured-secret-fixture"),
         ],
     )
     .await
     .unwrap();
-    let configured = call(&app, req("GET", "/api/setup/status", None, None)).await;
-    assert_eq!(configured.status, StatusCode::OK, "{}", configured.body);
-    let doc: serde_json::Value = serde_json::from_str(&configured.body).unwrap();
-    assert_eq!(doc["github"], true);
-    assert!(!configured.body.contains("configured-secret-fixture"));
+    let from_db_only = call(&app, req("GET", "/api/setup/status", None, None)).await;
+    assert_eq!(from_db_only.status, StatusCode::OK, "{}", from_db_only.body);
+    let doc: serde_json::Value = serde_json::from_str(&from_db_only.body).unwrap();
+    assert_eq!(doc["github"], false, "{}", from_db_only.body);
+    assert!(!from_db_only.body.contains("configured-secret-fixture"));
+
+    std::env::set_var("GITHUB_APP_ID", "123");
+    std::env::set_var("GITHUB_APP_PRIVATE_KEY", "configured-key-fixture");
+    std::env::set_var("GITHUB_WEBHOOK_SECRET", "configured-secret-fixture");
+    std::env::set_var("GITHUB_APP_SLUG", "codasaurus-test");
+    let from_env = call(&app, req("GET", "/api/setup/status", None, None)).await;
+    assert_eq!(from_env.status, StatusCode::OK, "{}", from_env.body);
+    let doc: serde_json::Value = serde_json::from_str(&from_env.body).unwrap();
+    assert_eq!(doc["github"], true, "{}", from_env.body);
+    assert!(!from_env.body.contains("configured-secret-fixture"));
+    assert!(!from_env.body.contains("configured-key-fixture"));
+
+    for (key, value) in saved_env {
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
     for key in keys {
         if let Some(value) = saved.get(key) {
             db::config::set_config(&pool, key, value).await.unwrap();
@@ -754,7 +786,7 @@ async fn public_endpoints_setup_status_and_github_manifest() {
 }
 
 #[tokio::test]
-async fn setup_endpoints_database_llm_public_url() {
+async fn setup_endpoints_database_llm_and_deployment_public_url() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = test_pool().await;
     let (_email, token, _id) = seed_user(&pool, "owner").await;
@@ -890,7 +922,30 @@ async fn setup_endpoints_database_llm_public_url() {
     )
     .await;
     assert_eq!(url_get.status, StatusCode::OK, "{}", url_get.body);
-    assert!(url_get.body.contains("\"url\""), "{}", url_get.body);
+    let public_url: serde_json::Value = serde_json::from_str(&url_get.body).unwrap();
+    let configured = std::env::var("PUBLIC_URL")
+        .ok()
+        .filter(|url| !url.trim().is_empty());
+    let expected_url = configured
+        .as_deref()
+        .map(|url| url.trim_end_matches('/'))
+        .unwrap_or("http://localhost:3000");
+    assert_eq!(
+        public_url["url"].as_str(),
+        Some(expected_url),
+        "{}",
+        url_get.body
+    );
+    assert_eq!(
+        public_url["source"].as_str(),
+        Some(if configured.is_some() {
+            "environment"
+        } else {
+            "default"
+        }),
+        "{}",
+        url_get.body
+    );
 
     let url_post = call(
         &app,
@@ -902,13 +957,16 @@ async fn setup_endpoints_database_llm_public_url() {
         ),
     )
     .await;
-    assert_eq!(url_post.status, StatusCode::OK, "{}", url_post.body);
     assert_eq!(
-        db::config::get_config(&pool, "public_url")
-            .await
-            .unwrap()
-            .as_deref(),
-        Some("http://localhost:3000")
+        url_post.status,
+        StatusCode::BAD_REQUEST,
+        "PUBLIC_URL is deployment-owned: {}",
+        url_post.body
+    );
+    assert_eq!(
+        db::config::get_config(&pool, "public_url").await.unwrap(),
+        old_url,
+        "the endpoint must not write the dashboard DB"
     );
 
     match old_embedding {
@@ -1886,6 +1944,19 @@ async fn settings_endpoints_read_update_and_connection_tests() {
     assert_eq!(unknown.status, StatusCode::BAD_REQUEST, "{}", unknown.body);
     assert!(unknown.body.contains("Unknown setting"), "{}", unknown.body);
 
+    let retired = call(
+        &app,
+        req(
+            "PUT",
+            "/api/settings/hsts",
+            Some(&owner_token),
+            Some(serde_json::json!({"value": "true"})),
+        ),
+    )
+    .await;
+    assert_eq!(retired.status, StatusCode::BAD_REQUEST, "{}", retired.body);
+    assert!(retired.body.contains("CODASAURUS_HSTS"), "{}", retired.body);
+
     let github_test = call(
         &app,
         req(
@@ -2009,8 +2080,8 @@ async fn settings_endpoints_destructive_connection_clears() {
     .await;
     assert_eq!(
         denied_write.status,
-        StatusCode::FORBIDDEN,
-        "{}",
+        StatusCode::BAD_REQUEST,
+        "OIDC keys are deployment-owned and no longer writable: {}",
         denied_write.body
     );
     let denied = call(
@@ -2026,27 +2097,42 @@ async fn settings_endpoints_destructive_connection_clears() {
     )
     .await;
     assert_eq!(github.status, StatusCode::OK, "{}", github.body);
-    assert!(github.body.contains("config cleared"), "{}", github.body);
-    assert!(db::config::get_config(&pool, "github_app_id")
-        .await
-        .unwrap()
-        .is_none());
-    assert!(db::config::get_config(&pool, "github_webhook_secret")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(github.body.contains("deployment-owned"), "{}", github.body);
+    // Credential rows are deployment-owned and must survive a dashboard disconnect.
+    assert!(
+        db::config::get_config(&pool, "github_app_id")
+            .await
+            .unwrap()
+            .is_some(),
+        "github_app_id must not be deleted by the dashboard"
+    );
+    assert!(
+        db::config::get_config(&pool, "github_webhook_secret")
+            .await
+            .unwrap()
+            .is_some(),
+        "github_webhook_secret must not be deleted by the dashboard"
+    );
 
     let oidc = call(
         &app,
         req("DELETE", "/api/settings/oidc", Some(&operator_token), None),
     )
     .await;
-    assert_eq!(oidc.status, StatusCode::OK, "{}", oidc.body);
-    assert!(oidc.body.contains("cleared"), "{}", oidc.body);
-    assert!(db::config::get_config(&pool, "oidc_client_id")
-        .await
-        .unwrap()
-        .is_none());
+    assert_eq!(
+        oidc.status,
+        StatusCode::BAD_REQUEST,
+        "OIDC is deployment-owned and cannot be cleared from the dashboard: {}",
+        oidc.body
+    );
+    assert!(oidc.body.contains("deployment setting"), "{}", oidc.body);
+    assert!(
+        db::config::get_config(&pool, "oidc_client_id")
+            .await
+            .unwrap()
+            .is_some(),
+        "the dashboard must not delete deployment keys"
+    );
 
     let tickets = call(
         &app,

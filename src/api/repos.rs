@@ -1,15 +1,33 @@
-use axum::extract::{Path, State};
-use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
-use serde::Deserialize;
-use serde_json::json;
+use std::future::Future;
 
-use crate::bot::{github_api_headers, github_post, next_github_link, GITHUB_CLIENT};
-use crate::db;
-use crate::retry::RetryConfig;
+use axum::{
+    extract::{Path, State},
+    http::HeaderMap,
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::{DateTime, Utc};
+use reqwest::Client;
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::{json, Value};
 
-use super::errors::ApiError;
-use super::AppState;
+use crate::{
+    bot::{
+        github_api_headers, github_post, next_github_link, EffectiveReviewPolicy, GITHUB_CLIENT,
+    },
+    db, github_api, github_jwt,
+    retry::{self, RetryConfig},
+};
+
+use super::{
+    errors::ApiError,
+    github_app_credentials,
+    rbac::{self, Capability, MinRole},
+    AppState,
+};
+
+const MAX_SYNC_PAGES: usize = 10;
+const MAX_SYNC_REPOSITORIES: usize = 1_000;
 
 #[derive(Deserialize)]
 pub struct UpdateRepoBody {
@@ -23,46 +41,55 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(list_repos))
         .route("/sync", post(sync_repos))
-        .route("/{id}", get(get_repo))
-        .route("/{id}", put(update_repo))
-        .route("/{id}", delete(delete_repo))
+        .route("/{id}", get(get_repo).put(update_repo).delete(delete_repo))
 }
 
 /// GET /api/repos
-#[utoipa::path(get, path = "/api/repos", tag = "repos", responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
+#[utoipa::path(
+    get,
+    path = "/api/repos",
+    tag = "repos",
+    responses(
+        (status = 200, description = "OK"),
+        (status = 401, description = "Authentication required"),
+    ),
+)]
 pub(crate) async fn list_repos(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let access =
-        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Viewer)
-            .await?;
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let access = rbac::require_organization(&state.pool, &headers, MinRole::Viewer).await?;
     let repos = db::repos::list_repos(&state.pool, &access.organization_id).await?;
     Ok(Json(json!(repos)))
 }
 
 /// POST /api/repos/sync — fetch all installations + repos from GitHub and
 /// store them in the local database.  Returns the number of repos synced.
-#[utoipa::path(post, path = "/api/repos/sync", tag = "repos", responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
+#[utoipa::path(
+    post,
+    path = "/api/repos/sync",
+    tag = "repos",
+    responses(
+        (status = 200, description = "OK"),
+        (status = 401, description = "Authentication required"),
+    ),
+)]
 pub(crate) async fn sync_repos(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let access =
-        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Maintainer)
-            .await?;
-    let (app_id, private_key) = super::github_app_credentials(&state.pool)
-        .await
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let access = rbac::require_organization(&state.pool, &headers, MinRole::Maintainer).await?;
+    let (app_id, private_key) = github_app_credentials()
         .ok_or_else(|| ApiError::bad_request("No GitHub App configured"))?;
 
-    let jwt = crate::github_jwt::create_app_jwt(&app_id, &private_key)
+    let jwt = github_jwt::create_app_jwt(&app_id, &private_key)
         .map_err(|e| ApiError::internal_error(format!("JWT error: {e}")))?;
 
     let client = GITHUB_CLIENT
         .as_ref()
         .ok_or_else(|| ApiError::internal_error("GitHub API client not available"))?;
-    let jwt_auth = format!("Bearer {jwt}");
-    let jwt_headers = github_api_headers(&jwt_auth).map_err(ApiError::internal_error)?;
+    let jwt_headers =
+        github_api_headers(&format!("Bearer {jwt}")).map_err(ApiError::internal_error)?;
 
     let sync_started_at = db::repos::sync_started_at(&state.pool).await?;
     let jwt_headers = &jwt_headers;
@@ -72,7 +99,7 @@ pub(crate) async fn sync_repos(
     .await?;
 
     let mut total = 0usize;
-    let mut reachable_installations = 0;
+    let mut has_reachable_installation = false;
     let mut unavailable = incomplete;
     let mut repository_conflict = false;
     for installation in &installations {
@@ -89,7 +116,7 @@ pub(crate) async fn sync_repos(
         }
         match installation_repos(client, jwt_headers, installation.id).await {
             Ok(Some((repos, has_more))) => {
-                reachable_installations += 1;
+                has_reachable_installation = true;
                 unavailable |= has_more;
                 let (synced, conflict) = sync_installation_repos(
                     &state,
@@ -119,7 +146,7 @@ pub(crate) async fn sync_repos(
     } else if installations.is_empty() {
         Some("no_installations")
     } else if unavailable {
-        Some(if reachable_installations == 0 {
+        Some(if !has_reachable_installation {
             "installations_unavailable"
         } else {
             "partial_sync"
@@ -144,11 +171,11 @@ async fn list_installations<Fut>(
     mut fetch_page: impl FnMut(String) -> Fut,
 ) -> Result<(Vec<Installation>, bool), ApiError>
 where
-    Fut: std::future::Future<Output = Result<(Vec<Installation>, Option<String>), ApiError>>,
+    Fut: Future<Output = Result<(Vec<Installation>, Option<String>), ApiError>>,
 {
     let mut installations = Vec::new();
-    let mut next = Some(crate::github_api::url("/app/installations?per_page=100"));
-    for _ in 0..10 {
+    let mut next = Some(github_api::url("/app/installations?per_page=100"));
+    for _ in 0..MAX_SYNC_PAGES {
         let Some(url) = next.take() else { break };
         match fetch_page(url).await {
             Ok((page, next_page)) => {
@@ -169,8 +196,8 @@ async fn sync_installation_repos(
     state: &AppState,
     organization_id: &str,
     inst_id: i64,
-    repos: &[serde_json::Value],
-    sync_started_at: chrono::DateTime<chrono::Utc>,
+    repos: &[Value],
+    sync_started_at: DateTime<Utc>,
 ) -> Result<(usize, bool), ApiError> {
     let creates: Vec<db::models::RepoCreate> = repos
         .iter()
@@ -196,17 +223,17 @@ async fn sync_installation_repos(
     Ok((synced, synced < creates.len()))
 }
 
-/// Installation token + paged repo list. `None` when this installation
-/// yields no usable token (already logged); the sync moves on.
+/// Fetches an installation token and its paginated repository list.
+/// A missing token returns `None`; a failed page aborts this installation.
 async fn installation_repos(
-    client: &reqwest::Client,
-    jwt_headers: &axum::http::HeaderMap,
+    client: &Client,
+    jwt_headers: &HeaderMap,
     inst_id: i64,
-) -> Result<Option<(Vec<serde_json::Value>, bool)>, ApiError> {
-    let token_resp: serde_json::Value = github_post(
+) -> Result<Option<(Vec<Value>, bool)>, ApiError> {
+    let token_resp: Value = github_post(
         client,
         jwt_headers,
-        &crate::github_api::url(&format!("/app/installations/{inst_id}/access_tokens")),
+        &github_api::url(&format!("/app/installations/{inst_id}/access_tokens")),
         None,
         "sync_installation_token",
         &RetryConfig::api_default(),
@@ -220,14 +247,11 @@ async fn installation_repos(
     let token_headers =
         github_api_headers(&format!("Bearer {token}")).map_err(ApiError::internal_error)?;
 
-    let mut all_repos: Vec<serde_json::Value> = Vec::new();
-    let mut page_url: Option<String> = Some(crate::github_api::url(
-        "/installation/repositories?per_page=100",
-    ));
-    let mut pages = 0u32;
+    let mut all_repos = Vec::new();
+    let mut page_url = Some(github_api::url("/installation/repositories?per_page=100"));
 
-    while let Some(url) = page_url.take() {
-        pages += 1;
+    for _ in 0..MAX_SYNC_PAGES {
+        let Some(url) = page_url.take() else { break };
         let (page_data, next_page) = github_json_page::<InstallationRepositories>(
             client,
             &token_headers,
@@ -239,7 +263,7 @@ async fn installation_repos(
 
         all_repos.extend(page_data.repositories);
 
-        if pages >= 10 || all_repos.len() >= 1000 {
+        if all_repos.len() >= MAX_SYNC_REPOSITORIES {
             break;
         }
     }
@@ -248,16 +272,16 @@ async fn installation_repos(
 
 #[derive(Deserialize)]
 struct InstallationRepositories {
-    repositories: Vec<serde_json::Value>,
+    repositories: Vec<Value>,
 }
 
-async fn github_json_page<T: serde::de::DeserializeOwned>(
-    client: &reqwest::Client,
-    headers: &axum::http::HeaderMap,
+async fn github_json_page<T: DeserializeOwned>(
+    client: &Client,
+    headers: &HeaderMap,
     url: &str,
     operation: &'static str,
 ) -> Result<(T, Option<String>), ApiError> {
-    let response = crate::retry::github_request(&RetryConfig::api_default(), operation, || {
+    let response = retry::github_request(&RetryConfig::api_default(), operation, || {
         client.get(url).headers(headers.clone())
     })
     .await
@@ -271,19 +295,26 @@ async fn github_json_page<T: serde::de::DeserializeOwned>(
 }
 
 /// GET /api/repos/:id
-#[utoipa::path(get, path = "/api/repos/{id}", tag = "repos", params(("id" = i64, Path, description = "Resource id")), responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
+#[utoipa::path(
+    get,
+    path = "/api/repos/{id}",
+    tag = "repos",
+    params(("id" = i64, Path, description = "Resource id")),
+    responses(
+        (status = 200, description = "OK"),
+        (status = 401, description = "Authentication required"),
+    ),
+)]
 pub(crate) async fn get_repo(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Path(id): Path<i64>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let access =
-        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Viewer)
-            .await?;
+) -> Result<Json<Value>, ApiError> {
+    let access = rbac::require_organization(&state.pool, &headers, MinRole::Viewer).await?;
     let repo = db::repos::get_organization_repo(&state.pool, &access.organization_id, id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("Repo {id} not found")))?;
-    let policy = crate::bot::EffectiveReviewPolicy::load(
+    let policy = EffectiveReviewPolicy::load(
         Some(&state.pool),
         &access.organization_id,
         Some(&repo),
@@ -299,20 +330,29 @@ pub(crate) async fn get_repo(
 }
 
 /// PUT /api/repos/:id
-#[utoipa::path(put, path = "/api/repos/{id}", tag = "repos", params(("id" = i64, Path, description = "Resource id")), responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
+#[utoipa::path(
+    put,
+    path = "/api/repos/{id}",
+    tag = "repos",
+    params(("id" = i64, Path, description = "Resource id")),
+    responses(
+        (status = 200, description = "OK"),
+        (status = 401, description = "Authentication required"),
+    ),
+)]
 pub(crate) async fn update_repo(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Json(body): Json<UpdateRepoBody>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let access =
-        super::rbac::require_capability(&state, &headers, super::rbac::Capability::RepositoryWrite)
-            .await?;
+) -> Result<Json<Value>, ApiError> {
+    let access = rbac::require_capability(&state, &headers, Capability::RepositoryWrite).await?;
     // Don't persist broken JSON the dashboard could never parse back.
-    if body.config_json.as_deref().is_some_and(|raw| {
-        !raw.trim().is_empty() && serde_json::from_str::<serde_json::Value>(raw).is_err()
-    }) {
+    if body
+        .config_json
+        .as_deref()
+        .is_some_and(|raw| !raw.trim().is_empty() && serde_json::from_str::<Value>(raw).is_err())
+    {
         return Err(ApiError::bad_request("config_json must be valid JSON"));
     }
     if body
@@ -343,15 +383,22 @@ pub(crate) async fn update_repo(
 }
 
 /// DELETE /api/repos/:id
-#[utoipa::path(delete, path = "/api/repos/{id}", tag = "repos", params(("id" = i64, Path, description = "Resource id")), responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
+#[utoipa::path(
+    delete,
+    path = "/api/repos/{id}",
+    tag = "repos",
+    params(("id" = i64, Path, description = "Resource id")),
+    responses(
+        (status = 200, description = "OK"),
+        (status = 401, description = "Authentication required"),
+    ),
+)]
 pub(crate) async fn delete_repo(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Path(id): Path<i64>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let access =
-        super::rbac::require_capability(&state, &headers, super::rbac::Capability::RepositoryWrite)
-            .await?;
+) -> Result<Json<Value>, ApiError> {
+    let access = rbac::require_capability(&state, &headers, Capability::RepositoryWrite).await?;
     if !db::repos::delete_repo(&state.pool, &access.organization_id, id).await? {
         return Err(ApiError::not_found(format!("Repo {id} not found")));
     }
@@ -402,5 +449,55 @@ mod tests {
                 .collect::<Vec<_>>(),
             [1, 2]
         );
+    }
+
+    #[tokio::test]
+    async fn installation_listing_stops_at_page_limit() {
+        let mut requests = 0i64;
+        let (installations, incomplete) = list_installations(|_| {
+            requests += 1;
+            let id = requests;
+            async move {
+                Ok((
+                    vec![Installation {
+                        id,
+                        suspended_at: None,
+                    }],
+                    Some(crate::github_api::url("/app/installations?page=next")),
+                ))
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(requests, 10);
+        assert_eq!(installations.len(), 10);
+        assert!(incomplete);
+    }
+
+    #[tokio::test]
+    async fn installation_listing_stops_when_no_next_page_exists() {
+        let mut requests = 0;
+        let (installations, incomplete) = list_installations(|_| {
+            requests += 1;
+            async { Ok((Vec::new(), None)) }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(requests, 1);
+        assert!(installations.is_empty());
+        assert!(!incomplete);
+    }
+
+    #[tokio::test]
+    async fn installation_listing_propagates_failure_before_any_results() {
+        let result =
+            list_installations(|_| async { Err(ApiError::bad_request("page unavailable")) }).await;
+
+        assert!(matches!(
+            result,
+            Err(ApiError::BadRequest(message)) if message == "page unavailable"
+        ));
     }
 }

@@ -4,9 +4,7 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use codasaurus::bot;
 use codasaurus::db;
-use codasaurus::github_jwt;
 use codasaurus::serve;
 
 #[derive(Parser)]
@@ -130,30 +128,8 @@ fn main() -> Result<()> {
             });
             let database_url = database_url()?;
 
-            let app_id = std::env::var("GITHUB_APP_ID")
-                .ok()
-                .filter(|v| !v.trim().is_empty());
-            let bot_config = if let Some(app_id) = app_id {
-                match github_jwt::require_private_key_from_env() {
-                    Ok(key) => Some(bot::BotConfig {
-                        app_id,
-                        private_key: key,
-                        webhook_secret: std::env::var("GITHUB_WEBHOOK_SECRET").unwrap_or_default(),
-                        host: host.clone(),
-                        port,
-                    }),
-                    Err(e) => {
-                        eprintln!("  Warning: GITHUB_APP_ID set but private key missing: {e}");
-                        eprintln!("  Running in dashboard-only mode (no GitHub bot)");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(serve::serve(host, port, &database_url, bot_config))?;
+            rt.block_on(serve::serve(host, port, &database_url))?;
         }
         Commands::Version => {
             println!("codasaurus v{}", env!("CARGO_PKG_VERSION"));
