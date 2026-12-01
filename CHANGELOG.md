@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/codasaurus-oss/codasaurus/compare/v0.2.2...v0.3.0) (2026-12-01)
+
+
+### Features
+
+* add ZITADEL SaaS onboarding and tenant-scoped LLM credentials ([#84](https://github.com/codasaurus-oss/codasaurus/issues/84)) ([8f1f22d](https://github.com/codasaurus-oss/codasaurus/commit/8f1f22d178da668a95975c7109cd9c06ee9a286e))
+
 ## [0.2.2](https://github.com/codasaurus-oss/codasaurus/compare/v0.2.1...v0.2.2) (2026-12-01)
 
 
