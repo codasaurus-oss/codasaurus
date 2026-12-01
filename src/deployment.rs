@@ -37,6 +37,10 @@ const ENV_KEYS: &[&str] = &[
     "CODASAURUS_API_KEY",
     "CODASAURUS_BASE_URL",
     "CODASAURUS_HSTS",
+    "CODASAURUS_MODE",
+    "GITHUB_OAUTH_CLIENT_ID",
+    "GITHUB_OAUTH_CLIENT_SECRET",
+    "CODASAURUS_SECRET_KEY",
 ];
 
 /// Dashboard keys that used to be the only source for a deployment setting.
@@ -72,6 +76,24 @@ impl PublicUrlSource {
         match self {
             Self::Environment => "environment",
             Self::Default => "default",
+        }
+    }
+}
+
+/// Deployment shape: one workspace, or one workspace per tenant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Phase 2 wires the tenant-mode callers; unit-tested until then.
+pub(crate) enum Mode {
+    SelfHosted,
+    Saas,
+}
+
+#[allow(dead_code)]
+impl Mode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::SelfHosted => "selfhosted",
+            Self::Saas => "saas",
         }
     }
 }
@@ -157,6 +179,11 @@ impl DeploymentConfig {
         self.var("GITHUB_APP_SLUG").map(str::to_string)
     }
 
+    /// Key material for tenant-scoped secrets, base64 of 32 bytes.
+    pub(crate) fn secret_key(&self) -> Option<String> {
+        self.var("CODASAURUS_SECRET_KEY").map(str::to_string)
+    }
+
     pub(crate) fn oidc_issuer(&self) -> Option<String> {
         self.first(&["OIDC_ISSUER", "ZITADEL_ISSUER"])
             .map(|issuer| issuer.trim_end_matches('/').to_string())
@@ -210,6 +237,30 @@ impl DeploymentConfig {
     }
 }
 
+#[allow(dead_code)] // Phase 2 wires the tenant-scoped callers; unit-tested until then.
+impl DeploymentConfig {
+    pub(crate) fn github_oauth_client_id(&self) -> Option<String> {
+        self.var("GITHUB_OAUTH_CLIENT_ID").map(str::to_string)
+    }
+
+    pub(crate) fn github_oauth_client_secret(&self) -> Option<String> {
+        self.var("GITHUB_OAUTH_CLIENT_SECRET").map(str::to_string)
+    }
+
+    /// `CODASAURUS_MODE=saas` selects the multi-tenant mode; blank, unknown or
+    /// unset is the self-hosted single-workspace deployment.
+    pub(crate) fn mode(&self) -> Mode {
+        match self.var("CODASAURUS_MODE") {
+            Some(value) if value.eq_ignore_ascii_case("saas") => Mode::Saas,
+            _ => Mode::SelfHosted,
+        }
+    }
+
+    pub(crate) fn is_saas(&self) -> bool {
+        self.mode() == Mode::Saas
+    }
+}
+
 /// The snapshot installed at boot, if any.
 static INSTALLED: OnceLock<DeploymentConfig> = OnceLock::new();
 
@@ -226,6 +277,16 @@ pub(crate) fn deployment() -> DeploymentConfig {
         .get()
         .cloned()
         .unwrap_or_else(DeploymentConfig::from_env)
+}
+
+#[allow(dead_code)] // Phase 2 callers land next; the methods are unit-tested here.
+pub(crate) fn mode() -> Mode {
+    deployment().mode()
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_saas() -> bool {
+    deployment().is_saas()
 }
 
 /// Apply dashboard-only deployment settings to the boot snapshot once.
@@ -440,6 +501,55 @@ mod tests {
         assert_eq!(empty.litellm_master_key(), None);
         assert_eq!(empty.litellm_api_key(), None);
         assert_eq!(empty.litellm_base_url(), None);
+    }
+
+    #[test]
+    fn mode_defaults_to_self_hosted_and_reads_saas_case_insensitively() {
+        assert_eq!(
+            DeploymentConfig::from_map(HashMap::new()).mode(),
+            Mode::SelfHosted
+        );
+        assert_eq!(
+            DeploymentConfig::from_map(map(&[("CODASAURUS_MODE", " SaaS ")])).mode(),
+            Mode::Saas
+        );
+        let unknown = DeploymentConfig::from_map(map(&[("CODASAURUS_MODE", "multi-tenant")]));
+        assert_eq!(unknown.mode(), Mode::SelfHosted);
+        assert_eq!(unknown.mode().as_str(), "selfhosted");
+        assert!(DeploymentConfig::from_map(map(&[("CODASAURUS_MODE", "saas")])).is_saas());
+        assert!(!unknown.is_saas());
+    }
+
+    #[test]
+    fn oauth_and_secret_key_are_environment_only() {
+        let cfg = DeploymentConfig::from_map(map(&[
+            ("GITHUB_OAUTH_CLIENT_ID", "oauth-id"),
+            ("GITHUB_OAUTH_CLIENT_SECRET", "oauth-secret"),
+            ("CODASAURUS_SECRET_KEY", "c2VjcmV0"),
+        ]));
+        assert_eq!(cfg.github_oauth_client_id().as_deref(), Some("oauth-id"));
+        assert_eq!(
+            cfg.github_oauth_client_secret().as_deref(),
+            Some("oauth-secret")
+        );
+        assert_eq!(cfg.secret_key().as_deref(), Some("c2VjcmV0"));
+
+        let empty = DeploymentConfig::from_map(HashMap::new());
+        assert_eq!(empty.github_oauth_client_id(), None);
+        assert_eq!(empty.github_oauth_client_secret(), None);
+        assert_eq!(empty.secret_key(), None);
+    }
+
+    #[tokio::test]
+    async fn module_mode_wrappers_agree_with_the_snapshot_methods() {
+        let _env = ENV_LOCK.lock().await;
+        let previous = std::env::var("CODASAURUS_MODE").ok();
+        std::env::set_var("CODASAURUS_MODE", "saas");
+        let snapshot = DeploymentConfig::from_env();
+        assert_eq!(mode(), snapshot.mode());
+        assert_eq!(is_saas(), snapshot.is_saas());
+        assert_eq!(mode().as_str(), "saas");
+        restore_env("CODASAURUS_MODE", previous);
     }
 
     #[test]

@@ -304,6 +304,66 @@ impl LlmConfig {
         Self::from_env()
     }
 
+    /// Prefer this organization's BYOK key and model aliases, then deployment
+    /// environment. Fails closed exactly like [`Self::from_db_or_env`].
+    pub async fn from_db_or_env_for_org(
+        pool: &crate::db::DbPool,
+        organization_id: &str,
+    ) -> Option<Self> {
+        if block_reason(Some(pool)).await.is_some() {
+            return None;
+        }
+        let deployment = crate::deployment::deployment();
+        let org_key =
+            match crate::db::organization_secrets::get_secret(pool, organization_id, "llm_api_key")
+                .await
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    // A row that exists but cannot be read must never fall back to
+                    // the deployment key: that would put this tenant on shared
+                    // credentials. Log the tenant, never the secret.
+                    tracing::warn!(
+                        organization_id = organization_id,
+                        setting = "llm_api_key",
+                        error = %error,
+                        "organization LLM setting could not be read; disabling LLM for this tenant"
+                    );
+                    return None;
+                }
+            };
+        let api_key = resolve_api_key(org_key.as_deref(), deployment.litellm_api_key().as_deref());
+        let org_model =
+            match crate::db::organization_secrets::get_secret(pool, organization_id, "llm_model")
+                .await
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    tracing::warn!(
+                        organization_id = organization_id,
+                        setting = "llm_model",
+                        error = %error,
+                        "organization LLM setting could not be read; disabling LLM for this tenant"
+                    );
+                    return None;
+                }
+            };
+        let env_model = env_var("CODASAURUS_MODEL");
+        let model = resolve_model(org_model.as_deref(), env_model.as_deref())?;
+        let text_model =
+            resolve_model(None, env_var("CODASAURUS_MODEL_CHEAP").as_deref()).unwrap_or_default();
+        let embedding_model = resolve_model(None, env_var("CODASAURUS_EMBEDDING_MODEL").as_deref())
+            .unwrap_or_default();
+        let base_url = resolve_base_url(deployment.litellm_base_url())?;
+        Some(Self::new(
+            api_key.unwrap_or_default(),
+            model,
+            text_model,
+            base_url,
+            embedding_model,
+        ))
+    }
+
     /// Human-readable reason when [`Self::from_db_or_env`] returns `None` (for PR replies).
     pub async fn unavailable_reason(pool: Option<&crate::db::DbPool>) -> String {
         match block_reason(pool).await {

@@ -377,6 +377,7 @@ pub fn router() -> Router<AppState> {
         .route("/github/manifest-url", get(github_manifest_url))
         .route("/github", post(setup_github))
         .route("/public-url", get(get_public_url).post(setup_public_url))
+        .route("/oidc", post(setup_oidc))
         .route(
             "/github/callback",
             get(github_callback_page).post(github_callback),
@@ -397,6 +398,7 @@ pub struct SetupStatus {
     /// Effective public URL from the deployment environment. The wizard shows
     /// it for confirmation.
     pub public_url: String,
+    pub oidc_configured: bool,
 }
 
 /// `llm_provider=disabled` is a deliberate opt-out and completes the step;
@@ -454,6 +456,9 @@ pub(crate) async fn setup_status(
         complete,
         github_install_url,
         public_url: deployment.public_url(),
+        oidc_configured: crate::oidc::OidcConfig::resolve(&state.pool)
+            .await
+            .is_ok_and(|config| config.is_some()),
     }))
 }
 
@@ -1518,6 +1523,88 @@ pub(crate) async fn setup_admin(
     result.map_err(setup_db_error)?;
 
     Ok(Json(json!({ "status": "ok" })))
+}
+
+#[derive(Deserialize)]
+pub struct OidcBody {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: String,
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
+    #[serde(default)]
+    pub scopes: Option<String>,
+    #[serde(default)]
+    pub force: Option<bool>,
+}
+
+fn require_non_empty(value: &str, field: &str) -> Result<(), ApiError> {
+    if value.trim().is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "{field} must be a non-empty string"
+        )));
+    }
+    Ok(())
+}
+
+/// POST /api/setup/oidc — store OIDC settings during first-run setup.
+#[utoipa::path(post, path = "/api/setup/oidc", tag = "setup", responses((status = 200, description = "OK"), (status = 400, description = "Malformed OIDC settings"), (status = 401, description = "Invalid or expired bootstrap secret"), (status = 409, description = "A different issuer is already configured")))]
+pub(crate) async fn setup_oidc(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<OidcBody>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let secret = headers
+        .get(super::bootstrap::BOOTSTRAP_SECRET_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    super::bootstrap::validate(&state.redis, secret).await?;
+
+    require_non_empty(&body.issuer, "issuer")?;
+    require_non_empty(&body.client_id, "client_id")?;
+    require_non_empty(&body.client_secret, "client_secret")?;
+    let issuer = body.issuer.trim().trim_end_matches('/').to_string();
+    if issuer.is_empty() {
+        return Err(ApiError::bad_request("issuer must be a non-empty string"));
+    }
+
+    let current = match crate::deployment::deployment().oidc_issuer() {
+        Some(issuer) => Some(issuer),
+        None => db::config::get_oidc_bootstrap(&state.pool)
+            .await?
+            .map(|stored| stored.issuer),
+    };
+    if let Some(current) = current {
+        if current.trim_end_matches('/') != issuer.as_str() && body.force != Some(true) {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({"error": "OIDC is already configured with a different issuer"})),
+            )
+                .into_response());
+        }
+    }
+
+    let optional = |value: Option<String>| {
+        value
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    db::config::set_oidc_bootstrap(
+        &state.pool,
+        &db::config::StoredOidcConfig {
+            issuer: issuer.clone(),
+            client_id: body.client_id.trim().to_string(),
+            client_secret: body.client_secret,
+            redirect_uri: optional(body.redirect_uri),
+            scopes: optional(body.scopes),
+        },
+    )
+    .await?;
+
+    Ok(Json(json!({"configured": true, "issuer": issuer})).into_response())
 }
 
 #[cfg(test)]

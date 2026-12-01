@@ -15,6 +15,7 @@ keywords = ["code-review", "ai", "github-app", "security", "self-hosted"]
 categories = ["development-tools"]
 
 [dependencies]
+aes-gcm = "0.10"
 
 # Static analysis and code parsing
 aho-corasick = "1"

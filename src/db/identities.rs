@@ -1,5 +1,8 @@
 //! Account resolution and first sign-in for a verified OIDC identity.
 
+use argon2::password_hash::rand_core::{OsRng, RngCore};
+use sha2::{Digest, Sha256};
+
 use super::{DbPool, DEFAULT_ORGANIZATION_ID};
 
 pub(crate) async fn lock_oidc_identity(
@@ -224,4 +227,118 @@ pub async fn resolve_oidc_sign_in(
     .await?;
     tx.commit().await?;
     Ok(has_membership.then_some(email))
+}
+
+/// Mirror the identity provider's role onto the single Codasaurus tenant.
+/// Called on every provider sign-in so a local membership can never outlive
+/// the provider grant. ZITADEL organizations are not used for tenancy.
+pub async fn refresh_zitadel_membership(
+    pool: &DbPool,
+    email: &str,
+    role: &str,
+) -> Result<(), sqlx::Error> {
+    if !matches!(role, "owner" | "maintainer" | "viewer") {
+        return Err(sqlx::Error::Protocol(format!(
+            "Unsupported membership role: {role}"
+        )));
+    }
+    let mut tx = pool.as_pg().begin().await?;
+    let user_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = lower($1)")
+        .bind(email)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    sqlx::query(
+        "INSERT INTO organization_memberships (organization_id, user_id, role)
+         VALUES ($1::text::uuid, $2, $3)
+         ON CONFLICT (organization_id, user_id) DO UPDATE SET role = EXCLUDED.role",
+    )
+    .bind(DEFAULT_ORGANIZATION_ID)
+    .bind(user_id)
+    .bind(role)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+fn hash_session_token(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    hex::encode(digest)
+}
+
+/// A dashboard session resolved directly from `sessions`, including the
+/// orgless sessions onboarding creates before a workspace exists.
+#[derive(sqlx::FromRow, Clone)]
+pub struct OnboardingSession {
+    pub user_id: i64,
+    pub email: String,
+    pub organization_id: Option<String>,
+}
+
+pub async fn onboarding_session(
+    pool: &DbPool,
+    token: &str,
+) -> Result<Option<OnboardingSession>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT u.id AS user_id, s.email, s.organization_id::text AS organization_id
+         FROM sessions s JOIN users u ON u.email = s.email
+         WHERE s.token = $1 AND s.expires_at > NOW()",
+    )
+    .bind(hash_session_token(token))
+    .fetch_optional(pool.as_pg())
+    .await
+}
+
+/// Issue an orgless session: the user exists but has no organization yet.
+/// Returns the raw session token (cookie value); only its hash is stored.
+pub async fn create_orgless_session(
+    pool: &DbPool,
+    email: &str,
+    max_age_secs: i64,
+) -> Result<String, sqlx::Error> {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let token = hex::encode(bytes);
+    let inserted = sqlx::query(
+        "INSERT INTO sessions (token, email, expires_at, organization_id)
+         SELECT $1, u.email, NOW() + ($3::bigint * INTERVAL '1 second'), NULL
+         FROM users u WHERE u.email = $2",
+    )
+    .bind(hash_session_token(&token))
+    .bind(email)
+    .bind(max_age_secs)
+    .execute(pool.as_pg())
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    Ok(token)
+}
+
+/// Point a session at an organization the user belongs to.
+///
+/// Kept separate from `db::sessions::switch_organization` because that helper
+/// resolves the current session through the membership view, which excludes the
+/// orgless session onboarding must rebind.
+pub async fn bind_session_organization(
+    pool: &DbPool,
+    token: &str,
+    user_id: i64,
+    organization_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let updated = sqlx::query(
+        "UPDATE sessions s SET organization_id = $3::text::uuid
+         WHERE s.token = $1 AND s.expires_at > NOW()
+           AND s.email = (SELECT email FROM users WHERE id = $2)
+           AND EXISTS (SELECT FROM organization_memberships m
+                       WHERE m.organization_id = $3::text::uuid AND m.user_id = $2)",
+    )
+    .bind(hash_session_token(token))
+    .bind(user_id)
+    .bind(organization_id)
+    .execute(pool.as_pg())
+    .await?
+    .rows_affected();
+    Ok(updated == 1)
 }
