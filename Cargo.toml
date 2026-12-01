@@ -23,6 +23,7 @@ anyhow = "1"
 
 # Authentication and cryptography
 argon2 = "0.5"
+aes-gcm = "0.10"
 
 # HTTP and asynchronous runtime
 axum = "0.8"

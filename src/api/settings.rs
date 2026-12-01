@@ -160,7 +160,11 @@ pub(crate) async fn get_settings(
     let entries = db::config::get_all_config(&state.pool).await?;
 
     let mut map = serde_json::Map::new();
+    let mut legacy_llm_key = false;
     for entry in entries {
+        if entry.key == "llm_api_key" {
+            legacy_llm_key = crate::llm::usable_secret(&entry.value);
+        }
         if HIDDEN_KEYS.contains(&entry.key.as_str())
             || RETIRED_RUNTIME_KEYS.contains(&entry.key.as_str())
             || (!actor.is_bootstrap && OIDC_KEYS.contains(&entry.key.as_str()))
@@ -170,6 +174,20 @@ pub(crate) async fn get_settings(
         let value = mask_if_sensitive(&entry.key, entry.value);
         map.insert(entry.key, json!(value));
     }
+    let org_keys = db::organization_secrets::list_keys(&state.pool, &access.organization_id)
+        .await
+        .map_err(|error| ApiError::internal_error(format!("{error}")))?;
+    let llm_api_key_has_key = legacy_llm_key || org_keys.iter().any(|key| key == "llm_api_key");
+    if llm_api_key_has_key {
+        // The console renders the masked placeholder; derive it from presence so
+        // an organization secret shows up like a stored app_config value.
+        map.insert("llm_api_key".into(), json!("••••••••"));
+    }
+    map.insert("llm_api_key_has_key".into(), json!(llm_api_key_has_key));
+    map.insert(
+        "openrouter_api_key_has_key".into(),
+        json!(org_keys.iter().any(|key| key == "openrouter_api_key")),
+    );
     if let Some(strictness) =
         db::review_defaults::strictness_for_organization(&state.pool, &access.organization_id)
             .await?
@@ -307,6 +325,60 @@ pub(crate) async fn set_setting(
             &access.organization_id,
             &access.user.email,
             &key,
+        )
+        .await;
+        return Ok(Json(
+            json!({ "status": "ok", "key": key, "restart_required": false }),
+        ));
+    }
+    if key == "llm_api_key" || key == "openrouter_api_key" {
+        let access =
+            super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Owner)
+                .await?;
+        // Don't persist the masked placeholder from GET /settings.
+        if body.value.contains('•') || body.value.contains('*') {
+            return Ok(Json(
+                json!({ "status": "ok", "key": key, "skipped": "unchanged" }),
+            ));
+        }
+        if body.value.is_empty() {
+            db::organization_secrets::delete_secret(&state.pool, &access.organization_id, &key)
+                .await
+                .map_err(|error| ApiError::internal_error(format!("{error}")))?;
+            if key == "llm_api_key" && access.organization_id == db::DEFAULT_ORGANIZATION_ID {
+                db::config::delete_config(&state.pool, &key).await?;
+            }
+            db::audit::log_event(
+                &state.pool,
+                &access.organization_id,
+                "settings.updated",
+                Some(&access.user.email),
+                Some(&key),
+                None,
+            )
+            .await;
+            return Ok(Json(json!({ "status": "ok", "key": key, "cleared": true })));
+        }
+        db::organization_secrets::set_secret(
+            &state.pool,
+            &access.organization_id,
+            &key,
+            &body.value,
+        )
+        .await
+        .map_err(|error| ApiError::internal_error(format!("{error}")))?;
+        // Compatibility mirror: the single-organization resolver still reads
+        // app_config, so only the instance workspace gets a plaintext copy.
+        if key == "llm_api_key" && access.organization_id == db::DEFAULT_ORGANIZATION_ID {
+            db::config::set_config(&state.pool, &key, &body.value).await?;
+        }
+        db::audit::log_event(
+            &state.pool,
+            &access.organization_id,
+            "settings.updated",
+            Some(&access.user.email),
+            Some(&key),
+            None,
         )
         .await;
         return Ok(Json(
