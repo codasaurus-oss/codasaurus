@@ -1,21 +1,29 @@
-use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{header, StatusCode};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use std::{
+    fmt::Display,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
+
+use axum::{
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
+    Form, Json, Router,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
 
-use crate::db;
-use crate::redis::StateStore;
+use crate::{
+    db::{self, DbPool},
+    deployment::{deployment, PublicUrlSource},
+    oidc::{self, OidcConfig},
+    redis::StateStore,
+};
 
-use super::errors::ApiError;
-use super::rbac;
-use super::AppState;
+use super::{errors::ApiError, rate_limit, rbac, zitadel, AppState};
 
 const SESSION_COOKIE: &str = "codasaurus_session";
 
@@ -28,8 +36,8 @@ fn zitadel_managed() -> bool {
 /// Provider-managed auth is only active once the provider can actually start
 /// an OIDC flow. This keeps a fresh/local install recoverable when the
 /// optional ZITADEL mode is selected before its client credentials exist.
-pub(super) async fn provider_managed(pool: &db::DbPool) -> bool {
-    zitadel_managed() && crate::oidc::OidcConfig::enabled(pool).await
+pub(super) async fn provider_managed() -> bool {
+    zitadel_managed() && OidcConfig::enabled()
 }
 
 fn login_rate_limit() -> u32 {
@@ -84,33 +92,29 @@ pub fn router() -> Router<AppState> {
         .route("/oidc/callback", get(oidc_callback))
         .route(
             "/oidc/backchannel-logout",
-            post(oidc_backchannel_logout).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+            post(oidc_backchannel_logout).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
             "/zitadel/events",
-            post(super::zitadel::receive_event)
-                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+            post(zitadel::receive_event).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/invite/{token}", get(invite_info))
         .route("/invite/{token}/accept", post(accept_invite))
 }
 
 /// Extract the session token from the Cookie header.
-pub(crate) fn extract_token(headers: &axum::http::HeaderMap) -> Option<String> {
+pub(crate) fn extract_token(headers: &HeaderMap) -> Option<String> {
     let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
-    for pair in cookie.split(';') {
-        let pair = pair.trim();
-        if let Some(val) = pair.strip_prefix(&format!("{SESSION_COOKIE}=")) {
-            return Some(val.to_string());
-        }
-    }
-    None
+
+    cookie.split(';').find_map(|pair| {
+        let (name, value) = pair.trim().split_once('=')?;
+        (name == SESSION_COOKIE).then(|| value.to_owned())
+    })
 }
 
-/// Secure cookies by default. Opt out with `CODASAURUS_INSECURE_COOKIES=1` or
-/// whenever `PUBLIC_URL` isn't `https://` (plain `http://` can't store a
-/// `Secure` cookie at all — the browser silently drops it, so anything short
-/// of explicitly opting into HTTPS would just log everyone out after login).
+/// Explicit secure-cookie settings take precedence over the public URL scheme.
+/// A configured plain-HTTP URL opts out of `Secure` for local installations;
+/// an unset URL stays secure by default.
 pub(crate) fn cookie_should_be_secure() -> bool {
     if std::env::var("CODASAURUS_SECURE_COOKIES")
         .ok()
@@ -124,31 +128,29 @@ pub(crate) fn cookie_should_be_secure() -> bool {
     {
         return false;
     }
-    if let Ok(url) = std::env::var("PUBLIC_URL") {
-        if !url.to_ascii_lowercase().starts_with("https://") {
-            return false;
-        }
+    let config = deployment();
+    secure_cookie_for(&config.public_url(), config.public_url_source())
+}
+
+fn secure_cookie_for(public_url: &str, source: PublicUrlSource) -> bool {
+    source == PublicUrlSource::Default || public_url.to_ascii_lowercase().starts_with("https://")
+}
+
+fn session_cookie(token: &str, max_age: impl Display) -> String {
+    let mut cookie =
+        format!("{SESSION_COOKIE}={token}; HttpOnly; Path=/; Max-Age={max_age}; SameSite=Lax");
+    if cookie_should_be_secure() {
+        cookie.push_str("; Secure");
     }
-    true
+    cookie
 }
 
 fn set_cookie(token: &str) -> String {
-    let mut cookie = format!(
-        "{SESSION_COOKIE}={token}; HttpOnly; Path=/; Max-Age={}; SameSite=Lax",
-        db::sessions::max_age_secs()
-    );
-    if cookie_should_be_secure() {
-        cookie.push_str("; Secure");
-    }
-    cookie
+    session_cookie(token, db::sessions::max_age_secs())
 }
 
 fn clear_cookie() -> String {
-    let mut cookie = format!("{SESSION_COOKIE}=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax");
-    if cookie_should_be_secure() {
-        cookie.push_str("; Secure");
-    }
-    cookie
+    session_cookie("", 0)
 }
 
 fn session_error(error: sqlx::Error) -> ApiError {
@@ -158,8 +160,8 @@ fn session_error(error: sqlx::Error) -> ApiError {
     }
 }
 
-fn auth_rate_key(peer: IpAddr, headers: &axum::http::HeaderMap, email: &str) -> String {
-    let ip = super::rate_limit::client_ip(peer, headers, super::rate_limit::trusted_proxies());
+fn auth_rate_key(peer: IpAddr, headers: &HeaderMap, email: &str) -> String {
+    let ip = rate_limit::client_ip(peer, headers, rate_limit::trusted_proxies());
     let digest = Sha256::digest(format!("{ip}\0{}", email.trim().to_lowercase()).as_bytes());
     format!("rl:auth:{}", hex::encode(digest))
 }
@@ -167,10 +169,10 @@ fn auth_rate_key(peer: IpAddr, headers: &axum::http::HeaderMap, email: &str) -> 
 async fn check_auth_rate_limit(
     store: &StateStore,
     peer: IpAddr,
-    headers: &axum::http::HeaderMap,
+    headers: &HeaderMap,
     email: &str,
 ) -> Result<(), ApiError> {
-    super::rate_limit::check(
+    rate_limit::check(
         store,
         &auth_rate_key(peer, headers, email),
         login_rate_limit(),
@@ -187,21 +189,20 @@ async fn check_auth_rate_limit(
 }
 
 pub(crate) async fn require_session(
-    pool: &crate::db::DbPool,
-    headers: &axum::http::HeaderMap,
+    pool: &DbPool,
+    headers: &HeaderMap,
 ) -> Result<String, StatusCode> {
     let token = extract_token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    let email = db::sessions::get_session(pool, &token)
+    db::sessions::get_session(pool, &token)
         .await
         .map_err(|_| StatusCode::UNAUTHORIZED)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    Ok(email)
+        .ok_or(StatusCode::UNAUTHORIZED)
 }
 
 /// Axum middleware that requires a valid session cookie.
 pub async fn auth_middleware(
     State(state): State<AppState>,
-    req: axum::extract::Request,
+    req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
     require_session(&state.pool, req.headers())
@@ -211,14 +212,19 @@ pub async fn auth_middleware(
 }
 
 /// POST /api/auth/login
-#[utoipa::path(post, path = "/api/auth/login", tag = "auth", responses((status = 200, description = "OK")))]
+#[utoipa::path(
+    post,
+    path = "/api/auth/login",
+    tag = "auth",
+    responses((status = 200, description = "OK"))
+)]
 pub(crate) async fn login(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Json(body): Json<LoginBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if provider_managed(&state.pool).await {
+    if provider_managed().await {
         return Err(ApiError::gone(
             "Local password sign-in is disabled; use the configured ZITADEL sign-in",
         ));
@@ -227,7 +233,8 @@ pub(crate) async fn login(
 
     let user = db::users::verify_password(&state.pool, &body.email, &body.password)
         .await
-        .map_err(|_| ApiError::unauthorized("Invalid email or password"))?
+        .ok()
+        .flatten()
         .ok_or_else(|| ApiError::unauthorized("Invalid email or password"))?;
 
     // A session row is the login — failing to create one must fail the
@@ -265,38 +272,42 @@ pub(crate) async fn login(
 }
 
 /// GET /api/auth/me
-#[utoipa::path(get, path = "/api/auth/me", tag = "auth", responses((status = 200, description = "OK")))]
-pub(crate) async fn me(
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-) -> Json<MeResponse> {
-    if let Some(token) = extract_token(&headers) {
-        if let Ok(Some(user)) = db::sessions::get_session_user(&state.pool, &token).await {
-            return Json(MeResponse {
-                authenticated: true,
-                user: Some(UserInfo {
-                    email: user.email,
-                    role: rbac::normalize_role(&user.role).to_string(),
-                    auth_provider: Some(user.auth_provider),
-                    is_bootstrap: user.is_bootstrap,
-                    capabilities: rbac::effective_grants(&user.role, &user.capabilities),
-                }),
-            });
-        }
+#[utoipa::path(
+    get,
+    path = "/api/auth/me",
+    tag = "auth",
+    responses((status = 200, description = "OK"))
+)]
+pub(crate) async fn me(State(state): State<AppState>, headers: HeaderMap) -> Json<MeResponse> {
+    let user = match extract_token(&headers) {
+        Some(token) => db::sessions::get_session_user(&state.pool, &token)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
     }
+    .map(|user| UserInfo {
+        email: user.email,
+        role: rbac::normalize_role(&user.role).to_string(),
+        auth_provider: Some(user.auth_provider),
+        is_bootstrap: user.is_bootstrap,
+        capabilities: rbac::effective_grants(&user.role, &user.capabilities),
+    });
 
     Json(MeResponse {
-        authenticated: false,
-        user: None,
+        authenticated: user.is_some(),
+        user,
     })
 }
 
 /// POST /api/auth/logout
-#[utoipa::path(post, path = "/api/auth/logout", tag = "auth", responses((status = 200, description = "OK")))]
-pub(crate) async fn logout(
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-) -> impl IntoResponse {
+#[utoipa::path(
+    post,
+    path = "/api/auth/logout",
+    tag = "auth",
+    responses((status = 200, description = "OK"))
+)]
+pub(crate) async fn logout(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Some(token) = extract_token(&headers) {
         let _ = db::sessions::delete_session(&state.pool, &token).await;
     }
@@ -306,10 +317,18 @@ pub(crate) async fn logout(
     )
 }
 
-#[utoipa::path(get, path = "/api/auth/oidc/status", tag = "auth", responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
-pub(crate) async fn oidc_status(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let enabled = crate::oidc::OidcConfig::enabled(&state.pool).await;
-    let managed = provider_managed(&state.pool).await;
+#[utoipa::path(
+    get,
+    path = "/api/auth/oidc/status",
+    tag = "auth",
+    responses(
+        (status = 200, description = "OK"),
+        (status = 401, description = "Authentication required")
+    )
+)]
+pub(crate) async fn oidc_status() -> Json<Value> {
+    let enabled = OidcConfig::enabled();
+    let managed = provider_managed().await;
     Json(json!({
         "enabled": enabled,
         "provider": if zitadel_managed() { "zitadel" } else { "oidc" },
@@ -318,22 +337,29 @@ pub(crate) async fn oidc_status(State(state): State<AppState>) -> Json<serde_jso
     }))
 }
 
-fn oidc_login_error(err: impl std::fmt::Display) -> ApiError {
+fn oidc_login_error(err: impl Display) -> ApiError {
     tracing::error!(error = %err, "failed to start OIDC sign-in");
     ApiError::bad_request("Unable to start sign-in")
 }
 
-#[utoipa::path(get, path = "/api/auth/oidc/login", tag = "auth", responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
+#[utoipa::path(
+    get,
+    path = "/api/auth/oidc/login",
+    tag = "auth",
+    responses(
+        (status = 200, description = "OK"),
+        (status = 401, description = "Authentication required")
+    )
+)]
 pub(crate) async fn oidc_login(
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let cfg = crate::oidc::OidcConfig::from_config(&state.pool)
-        .await
-        .ok_or_else(|| ApiError::bad_request("OIDC is not configured"))?;
-    let (url, _state) = crate::oidc::authorization_url(&cfg, &state.redis)
+    let cfg =
+        OidcConfig::from_env().ok_or_else(|| ApiError::bad_request("OIDC is not configured"))?;
+    let (url, _state) = oidc::authorization_url(&cfg, &state.redis)
         .await
         .map_err(oidc_login_error)?;
-    Ok(axum::response::Redirect::temporary(&url))
+    Ok(Redirect::temporary(&url))
 }
 
 #[derive(Deserialize)]
@@ -343,10 +369,18 @@ pub(crate) struct OidcCallbackParams {
     error: Option<String>,
 }
 
-#[utoipa::path(get, path = "/api/auth/oidc/callback", tag = "auth", responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
+#[utoipa::path(
+    get,
+    path = "/api/auth/oidc/callback",
+    tag = "auth",
+    responses(
+        (status = 200, description = "OK"),
+        (status = 401, description = "Authentication required")
+    )
+)]
 pub(crate) async fn oidc_callback(
     State(state): State<AppState>,
-    axum::extract::Query(params): axum::extract::Query<OidcCallbackParams>,
+    Query(params): Query<OidcCallbackParams>,
 ) -> Result<impl IntoResponse, ApiError> {
     if let Some(err) = params.error {
         return Err(ApiError::upstream("OIDC sign-in was rejected", err));
@@ -357,13 +391,12 @@ pub(crate) async fn oidc_callback(
     let state_param = params
         .state
         .ok_or_else(|| ApiError::bad_request("missing state"))?;
-    let code_verifier = crate::oidc::take_pending(&state.redis, &state_param)
+    let code_verifier = oidc::take_pending(&state.redis, &state_param)
         .await
         .ok_or_else(|| ApiError::bad_request("invalid or expired OIDC state"))?;
-    let cfg = crate::oidc::OidcConfig::from_config(&state.pool)
-        .await
-        .ok_or_else(|| ApiError::bad_request("OIDC is not configured"))?;
-    let identity = crate::oidc::exchange_code(&cfg, &code, &code_verifier)
+    let cfg =
+        OidcConfig::from_env().ok_or_else(|| ApiError::bad_request("OIDC is not configured"))?;
+    let identity = oidc::exchange_code(&cfg, &code, &code_verifier)
         .await
         .map_err(|_| ApiError::bad_request("Unable to verify the identity provider response"))?;
     let email = db::identities::resolve_oidc_sign_in(
@@ -371,7 +404,7 @@ pub(crate) async fn oidc_callback(
         &identity.issuer,
         &identity.subject,
         identity.verified_email.as_deref(),
-        crate::util::env_flag("OIDC_ALLOW_OPEN_JOIN"),
+        deployment().oidc_allow_open_join(),
     )
     .await
     .map_err(ApiError::internal_error)?
@@ -415,36 +448,50 @@ pub(crate) struct BackchannelLogoutBody {
     logout_token: String,
 }
 
-#[utoipa::path(post, path = "/api/auth/oidc/backchannel-logout", tag = "auth",
-    responses((status = 200, description = "Provider session signed out"),
-              (status = 400, description = "Invalid logout token")))]
+#[utoipa::path(
+    post,
+    path = "/api/auth/oidc/backchannel-logout",
+    tag = "auth",
+    responses(
+        (status = 200, description = "Provider session signed out"),
+        (status = 400, description = "Invalid logout token")
+    )
+)]
 pub(crate) async fn oidc_backchannel_logout(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: axum::http::HeaderMap,
-    axum::Form(body): axum::Form<BackchannelLogoutBody>,
+    headers: HeaderMap,
+    Form(body): Form<BackchannelLogoutBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let config = crate::oidc::OidcConfig::from_config(&state.pool)
-        .await
-        .ok_or_else(|| ApiError::not_found("OIDC is not configured"))?;
-    super::rate_limit::check_webhook_rate_limit(&state.redis, peer.ip(), &headers).await?;
-    let logout = crate::oidc::verify_logout_token(&config, &body.logout_token)
+    let config =
+        OidcConfig::from_env().ok_or_else(|| ApiError::not_found("OIDC is not configured"))?;
+    rate_limit::check_webhook_rate_limit(&state.redis, peer.ip(), &headers).await?;
+    let logout = oidc::verify_logout_token(&config, &body.logout_token)
         .await
         .map_err(|_| ApiError::bad_request("Invalid OIDC logout token"))?;
     db::sessions::revoke_oidc_sessions(&state.pool, &config.issuer, &logout).await?;
     Ok((StatusCode::OK, [(header::CACHE_CONTROL, "no-store")]))
 }
 
-pub(super) async fn invite_requires_oidc(pool: &db::DbPool, organization_id: &str) -> bool {
-    organization_id != db::DEFAULT_ORGANIZATION_ID || provider_managed(pool).await
+pub(super) async fn invite_requires_oidc(organization_id: &str) -> bool {
+    organization_id != db::DEFAULT_ORGANIZATION_ID || provider_managed().await
 }
 
 /// GET /api/auth/invite/:token
-#[utoipa::path(get, path = "/api/auth/invite/{token}", tag = "auth", params(("token" = String, Path, description = "Invite token")), responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
+#[utoipa::path(
+    get,
+    path = "/api/auth/invite/{token}",
+    tag = "auth",
+    params(("token" = String, Path, description = "Invite token")),
+    responses(
+        (status = 200, description = "OK"),
+        (status = 401, description = "Authentication required")
+    )
+)]
 pub(crate) async fn invite_info(
     State(state): State<AppState>,
     Path(token): Path<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let invite = db::invites::get_pending_by_token(&state.pool, &token)
         .await?
         .ok_or_else(|| ApiError::not_found("Invite not found or expired"))?;
@@ -453,49 +500,74 @@ pub(crate) async fn invite_info(
         "role": invite.role,
         "expires_at": invite.expires_at,
         "email_locked": invite.email.is_some(),
-        "requires_oidc": invite_requires_oidc(&state.pool, &invite.organization_scope).await,
+        "requires_oidc": invite_requires_oidc(&invite.organization_scope).await,
     })))
 }
 
+fn resolve_invite_email(locked: Option<&str>, provided: Option<&str>) -> Result<String, ApiError> {
+    let provided = provided
+        .map(|email| email.trim().to_lowercase())
+        .filter(|email| !email.is_empty());
+
+    if let Some(locked) = locked {
+        if provided.is_some_and(|email| email != locked.to_lowercase()) {
+            return Err(ApiError::bad_request(
+                "This invite is locked to a different email",
+            ));
+        }
+        return Ok(locked.to_owned());
+    }
+
+    let email = provided.ok_or_else(|| ApiError::bad_request("Email is required"))?;
+    if !email.contains('@') {
+        return Err(ApiError::bad_request("Invalid email address"));
+    }
+    Ok(email)
+}
+
+fn invite_accept_error(error: sqlx::Error) -> ApiError {
+    match &error {
+        sqlx::Error::Database(db_error) if db_error.message().contains("UNIQUE") => {
+            ApiError::bad_request("A user with that email already exists")
+        }
+        sqlx::Error::Protocol(message) if message.starts_with("Invite not found") => {
+            ApiError::upstream("Invalid or expired invite", message)
+        }
+        sqlx::Error::Protocol(message) if message.starts_with("Account already belongs") => {
+            ApiError::upstream("Account already belongs to another user", message)
+        }
+        _ => ApiError::internal_error(error),
+    }
+}
+
 /// POST /api/auth/invite/:token/accept
-#[utoipa::path(post, path = "/api/auth/invite/{token}/accept", tag = "auth", params(("token" = String, Path, description = "Invite token")), responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
+#[utoipa::path(
+    post,
+    path = "/api/auth/invite/{token}/accept",
+    tag = "auth",
+    params(("token" = String, Path, description = "Invite token")),
+    responses(
+        (status = 200, description = "OK"),
+        (status = 401, description = "Authentication required")
+    )
+)]
 pub(crate) async fn accept_invite(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Path(token): Path<String>,
     Json(body): Json<AcceptInviteBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     let invite = db::invites::get_pending_by_token(&state.pool, &token)
         .await?
         .ok_or_else(|| ApiError::not_found("Invite not found or expired"))?;
-    if invite_requires_oidc(&state.pool, &invite.organization_scope).await {
+    if invite_requires_oidc(&invite.organization_scope).await {
         return Err(ApiError::gone(
             "Sign in with the identity provider using the invited email",
         ));
     }
 
-    let email = if let Some(locked) = &invite.email {
-        if let Some(provided) = body.email.as_ref().map(|e| e.trim().to_lowercase()) {
-            if !provided.is_empty() && provided != locked.to_lowercase() {
-                return Err(ApiError::bad_request(
-                    "This invite is locked to a different email",
-                ));
-            }
-        }
-        locked.clone()
-    } else {
-        let e = body
-            .email
-            .as_ref()
-            .map(|e| e.trim().to_lowercase())
-            .filter(|e| !e.is_empty())
-            .ok_or_else(|| ApiError::bad_request("Email is required"))?;
-        if !e.contains('@') {
-            return Err(ApiError::bad_request("Invalid email address"));
-        }
-        e
-    };
+    let email = resolve_invite_email(invite.email.as_deref(), body.email.as_deref())?;
 
     check_auth_rate_limit(&state.redis, peer.ip(), &headers, &email).await?;
 
@@ -520,22 +592,7 @@ pub(crate) async fn accept_invite(
         existing.as_ref(),
     )
     .await
-    .map_err(|e| {
-        if let sqlx::Error::Database(ref db_err) = e {
-            if db_err.message().contains("UNIQUE") {
-                return ApiError::bad_request("A user with that email already exists");
-            }
-        }
-        if let sqlx::Error::Protocol(ref msg) = e {
-            if msg.starts_with("Invite not found") {
-                return ApiError::upstream("Invalid or expired invite", msg);
-            }
-            if msg.starts_with("Account already belongs") {
-                return ApiError::upstream("Account already belongs to another user", msg);
-            }
-        }
-        ApiError::internal_error(e)
-    })?;
+    .map_err(invite_accept_error)?;
 
     let session = db::sessions::create_session(&state.pool, &user.email)
         .await
@@ -564,8 +621,74 @@ pub(crate) async fn accept_invite(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::response::IntoResponse;
     use http_body_util::BodyExt;
+
+    #[test]
+    fn extract_token_preserves_cookie_parsing_behavior() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(extract_token(&headers), None);
+
+        for (cookie, expected) in [
+            ("other=value", None),
+            ("malformed; codasaurus_session=abc=def", Some("abc=def")),
+            (
+                "codasaurus_session=first; codasaurus_session=second",
+                Some("first"),
+            ),
+            ("codasaurus_session=", Some("")),
+            ("codasaurus_session =abc", None),
+            ("other=abc;  codasaurus_session=token  ", Some("token")),
+        ] {
+            headers.insert(header::COOKIE, cookie.parse().unwrap());
+            assert_eq!(extract_token(&headers).as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn resolve_invite_email_preserves_locked_email() {
+        let locked = Some("Owner@Example.com");
+        for provided in [None, Some("  "), Some(" owner@example.com ")] {
+            assert_eq!(
+                resolve_invite_email(locked, provided).ok().as_deref(),
+                locked,
+            );
+        }
+        assert!(resolve_invite_email(locked, Some("other@example.com")).is_err());
+    }
+
+    #[test]
+    fn resolve_invite_email_validates_unlocked_email() {
+        assert_eq!(
+            resolve_invite_email(None, Some(" User@Example.com "))
+                .ok()
+                .as_deref(),
+            Some("user@example.com"),
+        );
+        for provided in [None, Some("  "), Some("invalid")] {
+            assert!(resolve_invite_email(None, provided).is_err());
+        }
+        // Preserve the existing minimal validation, not a stricter email policy.
+        assert_eq!(
+            resolve_invite_email(None, Some("@")).ok().as_deref(),
+            Some("@")
+        );
+    }
+
+    #[test]
+    fn secure_cookie_defaults_to_secure_without_public_url() {
+        assert!(secure_cookie_for(
+            "http://localhost:3000",
+            PublicUrlSource::Default
+        ));
+        assert!(!secure_cookie_for(
+            "http://example.com",
+            PublicUrlSource::Environment
+        ));
+        assert!(secure_cookie_for(
+            "https://example.com",
+            PublicUrlSource::Environment
+        ));
+    }
 
     #[test]
     fn set_cookie_includes_httponly() {

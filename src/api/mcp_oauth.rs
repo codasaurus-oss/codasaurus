@@ -1,17 +1,23 @@
 //! Generic OAuth 2.1 authorization-code + PKCE flow for MCP servers.
 //! Client credentials are instance settings; tokens are owner-scoped secrets.
 
-use axum::extract::{Path, Query, State};
-use axum::routing::{get, post};
-use axum::{Json, Router};
-use base64::Engine;
+use std::time::Duration;
+
+use axum::{
+    extract::{Path, Query, State},
+    http::HeaderMap,
+    routing::{get, post},
+    Json, Router,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use reqwest::{redirect::Policy, Client, ClientBuilder, Url};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::errors::ApiError;
-use super::AppState;
-use crate::db;
+use crate::{db, deployment::deployment, mcp, ssrf};
+
+use super::{errors::ApiError, rbac, AppState};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -26,11 +32,11 @@ pub struct OAuthStatus {
 }
 
 fn base64url(bytes: &[u8]) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    URL_SAFE_NO_PAD.encode(bytes)
 }
 
-async fn owner_id(state: &AppState, headers: &axum::http::HeaderMap) -> Result<i64, ApiError> {
-    let actor = super::rbac::require_owner(state, headers).await?;
+async fn owner_id(state: &AppState, headers: &HeaderMap) -> Result<i64, ApiError> {
+    let actor = rbac::require_owner(state, headers).await?;
     db::users::get_user_by_email(&state.pool, &actor.email)
         .await
         .ok()
@@ -46,29 +52,35 @@ struct Metadata {
 }
 
 async fn validate_token_endpoint_for_post(token_endpoint: &str) -> Result<(), ApiError> {
-    crate::ssrf::validate_http_url_resolved(token_endpoint, false)
+    ssrf::validate_http_url_resolved(token_endpoint, false)
         .await
         .map_err(ApiError::bad_request)
 }
 
+fn oauth_client_builder() -> ClientBuilder {
+    Client::builder()
+        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(Policy::none())
+}
+
+fn callback_url() -> String {
+    format!("{}/api/mcp/oauth/callback", deployment().public_url())
+}
+
 async fn metadata(base_url: &str) -> Result<Metadata, ApiError> {
-    crate::ssrf::validate_http_url_resolved(base_url, false)
+    ssrf::validate_http_url_resolved(base_url, false)
         .await
         .map_err(ApiError::bad_request)?;
     let url = format!(
         "{}/.well-known/oauth-authorization-server",
         base_url.trim_end_matches('/')
     );
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| {
-            tracing::error!(error = %e, "failed to build HTTP client for MCP OAuth metadata request");
-            ApiError::bad_request("HTTP client configuration error")
-        })?;
-    let value: serde_json::Value = client
+    let client = oauth_client_builder().build().map_err(|e| {
+        tracing::error!(error = %e, "failed to build HTTP client for MCP OAuth metadata request");
+        ApiError::bad_request("HTTP client configuration error")
+    })?;
+    let value: Value = client
         .get(&url)
         .send()
         .await
@@ -82,16 +94,16 @@ async fn metadata(base_url: &str) -> Result<Metadata, ApiError> {
 
 async fn start(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let owner = owner_id(&state, &headers).await?;
-    let server = crate::mcp::list_servers(&state.pool)
+    let server = mcp::list_servers(&state.pool)
         .await
         .into_iter()
         .find(|server| server.id == id)
         .ok_or_else(|| ApiError::bad_request("Unknown MCP server"))?;
-    let config = db::config::get_config(&state.pool, &format!("mcp_{id}_oauth_client_id"))
+    let client_id = db::config::get_config(&state.pool, &format!("mcp_{id}_oauth_client_id"))
         .await?
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ApiError::bad_request("Set an OAuth client id for this server first"))?;
@@ -109,18 +121,12 @@ async fn start(
         &verifier,
     )
     .await?;
-    let redirect = format!(
-        "{}/api/mcp/oauth/callback",
-        std::env::var("PUBLIC_URL")
-            .unwrap_or_else(|_| "http://localhost:3000".into())
-            .trim_end_matches('/')
-    );
-    let url = reqwest::Url::parse(&meta.authorization_endpoint)
+    let redirect = callback_url();
+    let mut url = Url::parse(&meta.authorization_endpoint)
         .map_err(|_| ApiError::bad_request("Invalid authorization endpoint"))?;
-    let mut url = url;
     url.query_pairs_mut()
         .append_pair("response_type", "code")
-        .append_pair("client_id", &config)
+        .append_pair("client_id", &client_id)
         .append_pair("redirect_uri", &redirect)
         .append_pair("state", &oauth_state)
         .append_pair("code_challenge", &challenge)
@@ -138,8 +144,8 @@ pub struct CallbackQuery {
 async fn callback(
     State(state): State<AppState>,
     Query(query): Query<CallbackQuery>,
-    headers: axum::http::HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiError> {
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
     // Read before consuming: a mismatched user must get 403 without burning
     // the initiator's pending flow.
     let pending = db::mcp_oauth::peek_state(&state.pool, &query.state)
@@ -154,7 +160,7 @@ async fn callback(
     let pending = db::mcp_oauth::consume_state(&state.pool, &query.state)
         .await?
         .ok_or_else(|| ApiError::bad_request("Invalid or expired OAuth state"))?;
-    let server = crate::mcp::list_servers(&state.pool)
+    let server = mcp::list_servers(&state.pool)
         .await
         .into_iter()
         .find(|server| server.id == pending.server_id)
@@ -173,31 +179,21 @@ async fn callback(
     )
     .await?
     .unwrap_or_default();
-    let redirect = format!(
-        "{}/api/mcp/oauth/callback",
-        std::env::var("PUBLIC_URL")
-            .unwrap_or_else(|_| "http://localhost:3000".into())
-            .trim_end_matches('/')
-    );
+    let redirect = callback_url();
     let mut form = vec![
-        ("grant_type", "authorization_code".to_string()),
-        ("code", query.code.clone()),
-        ("redirect_uri", redirect),
-        ("client_id", client_id.clone()),
-        ("code_verifier", pending.code_verifier.clone()),
+        ("grant_type", "authorization_code"),
+        ("code", query.code.as_str()),
+        ("redirect_uri", redirect.as_str()),
+        ("client_id", client_id.as_str()),
+        ("code_verifier", pending.code_verifier.as_str()),
     ];
     if !client_secret.is_empty() {
-        form.push(("client_secret", client_secret));
+        form.push(("client_secret", client_secret.as_str()));
     }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| {
-            tracing::error!(error = %e, "failed to build HTTP client for MCP OAuth token request");
-            ApiError::bad_request("HTTP client configuration error")
-        })?;
+    let client = oauth_client_builder().build().map_err(|e| {
+        tracing::error!(error = %e, "failed to build HTTP client for MCP OAuth token request");
+        ApiError::bad_request("HTTP client configuration error")
+    })?;
     let response = client
         .post(&meta.token_endpoint)
         .form(&form)
@@ -207,7 +203,7 @@ async fn callback(
     if !response.status().is_success() {
         return Err(ApiError::bad_request("OAuth token exchange was rejected"));
     }
-    let token: serde_json::Value = response
+    let token: Value = response
         .json()
         .await
         .map_err(|e| ApiError::upstream("OAuth provider returned an invalid token response", e))?;
@@ -230,9 +226,9 @@ async fn callback(
 
 async fn disconnect(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let owner = owner_id(&state, &headers).await?;
     db::mcp_oauth::delete_token(&state.pool, &id, owner).await?;
     Ok(Json(json!({ "status": "ok" })))

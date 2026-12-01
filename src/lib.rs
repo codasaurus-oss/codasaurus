@@ -39,6 +39,7 @@ pub(crate) mod bot_runtime;
 pub(crate) mod confidence;
 pub(crate) mod context;
 pub(crate) mod dep_parser;
+pub(crate) mod deployment;
 pub(crate) mod env;
 pub(crate) mod gates;
 pub(crate) mod graph;

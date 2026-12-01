@@ -44,53 +44,32 @@ impl fmt::Debug for OidcConfig {
 }
 
 impl OidcConfig {
-    /// Resolve runtime OIDC settings through the same DB-first authority as the
-    /// dashboard. Returns None if issuer/client_id are missing (OIDC disabled).
-    pub async fn from_config(pool: &crate::db::DbPool) -> Option<Self> {
-        use crate::db::config::config_or_env;
-        let issuer = config_or_env(pool, "oidc_issuer", "OIDC_ISSUER")
-            .await
-            .or_else(|| std::env::var("ZITADEL_ISSUER").ok())?
-            .trim_end_matches('/')
-            .to_string();
-        let client_id = config_or_env(pool, "oidc_client_id", "OIDC_CLIENT_ID")
-            .await
-            .or_else(|| std::env::var("ZITADEL_CLIENT_ID").ok())?;
+    /// Resolve runtime OIDC settings from the deployment environment.
+    /// Returns None if issuer/client_id are missing (OIDC disabled).
+    pub fn from_env() -> Option<Self> {
+        let deployment = crate::deployment::deployment();
+        let issuer = deployment.oidc_issuer()?;
+        let client_id = deployment.oidc_client_id()?;
         if issuer.is_empty() || client_id.is_empty() {
             return None;
         }
-        let client_secret = config_or_env(pool, "oidc_client_secret", "OIDC_CLIENT_SECRET")
-            .await
-            .or_else(|| std::env::var("ZITADEL_CLIENT_SECRET").ok())
-            .unwrap_or_default();
-        let redirect_uri = match config_or_env(pool, "oidc_redirect_uri", "OIDC_REDIRECT_URI").await
-        {
-            Some(uri) => uri,
-            None => {
-                let base = config_or_env(pool, "public_url", "PUBLIC_URL")
-                    .await
-                    .unwrap_or_else(|| "http://localhost:3000".into());
-                format!("{}/api/auth/oidc/callback", base.trim_end_matches('/'))
-            }
-        };
-        let scopes = config_or_env(pool, "oidc_scopes", "OIDC_SCOPES")
-            .await
-            .unwrap_or_else(|| "openid email profile".into());
         Some(Self {
             issuer,
             client_id,
-            client_secret,
-            redirect_uri,
-            scopes,
+            client_secret: deployment.oidc_client_secret().unwrap_or_default(),
+            redirect_uri: deployment.oidc_redirect_uri(),
+            scopes: deployment.oidc_scopes(),
         })
     }
 
-    pub async fn enabled(pool: &crate::db::DbPool) -> bool {
-        Self::from_config(pool).await.is_some()
+    pub fn enabled() -> bool {
+        Self::from_env().is_some()
     }
 
     fn require_client_secret(&self) -> Result<()> {
-        if self.client_secret.is_empty() && !crate::util::env_flag("OIDC_ALLOW_PUBLIC_CLIENT") {
+        if self.client_secret.is_empty()
+            && !crate::deployment::deployment().oidc_allow_public_client()
+        {
             bail!(
                 "OIDC_CLIENT_SECRET is required unless OIDC_ALLOW_PUBLIC_CLIENT=1 (or true/yes/on)"
             );
@@ -600,72 +579,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_issuer_uses_db_value_when_env_differs() -> anyhow::Result<()> {
+    async fn runtime_issuer_comes_from_the_environment_and_ignores_the_dashboard(
+    ) -> anyhow::Result<()> {
         let _env = OIDC_ENV_LOCK.lock().await;
         let _db = crate::db::TEST_POOL_LOCK.lock().await;
         let pool = oidc_test_pool().await?;
-        let previous = [
-            ("OIDC_ISSUER", std::env::var("OIDC_ISSUER").ok()),
-            ("OIDC_CLIENT_ID", std::env::var("OIDC_CLIENT_ID").ok()),
+        let keys = [
+            "OIDC_ISSUER",
+            "OIDC_CLIENT_ID",
+            "OIDC_CLIENT_SECRET",
+            "ZITADEL_ISSUER",
+            "ZITADEL_CLIENT_ID",
+            "ZITADEL_CLIENT_SECRET",
         ];
-        let env_issuer = "https://env.example.test";
-        let db_issuer = "https://db.example.test";
-        std::env::set_var("OIDC_ISSUER", env_issuer);
-        std::env::set_var("OIDC_CLIENT_ID", "fixture-client");
-        crate::db::config::set_config(&pool, "oidc_issuer", db_issuer).await?;
+        let previous: Vec<(&str, Option<String>)> = keys
+            .iter()
+            .map(|key| (*key, std::env::var(key).ok()))
+            .collect();
+        for key in keys {
+            std::env::remove_var(key);
+        }
 
-        let resolved = OidcConfig::from_config(&pool)
-            .await
-            .expect("OIDC configured");
-        assert_eq!(
-            resolved.issuer, db_issuer,
-            "DB setting must be the runtime authority"
+        crate::db::config::set_config(&pool, "oidc_issuer", "https://db.example.test").await?;
+        crate::db::config::set_config(&pool, "oidc_client_id", "db-client").await?;
+
+        // A dashboard row alone must not enable OIDC.
+        assert!(
+            OidcConfig::from_env().is_none(),
+            "dashboard values must not configure OIDC"
         );
-        let dashboard = crate::db::config::config_or_env(&pool, "oidc_issuer", "OIDC_ISSUER")
-            .await
-            .expect("dashboard resolver");
-        assert_eq!(
-            resolved.issuer, dashboard,
-            "one authority for both consumers"
+
+        std::env::set_var("OIDC_ISSUER", "https://env.example.test/");
+        std::env::set_var("OIDC_CLIENT_ID", "env-client");
+        let resolved = OidcConfig::from_env().expect("environment configures OIDC");
+        assert_eq!(resolved.issuer, "https://env.example.test");
+        assert_eq!(resolved.client_id, "env-client");
+        assert_ne!(
+            resolved.issuer, "https://db.example.test",
+            "the deployment environment is the only authority"
         );
 
         crate::db::config::delete_config(&pool, "oidc_issuer").await?;
+        crate::db::config::delete_config(&pool, "oidc_client_id").await?;
         for (key, value) in previous {
             match value {
                 Some(value) => std::env::set_var(key, value),
                 None => std::env::remove_var(key),
             }
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn runtime_issuer_falls_back_to_env_without_a_db_row() -> anyhow::Result<()> {
-        let _env = OIDC_ENV_LOCK.lock().await;
-        let _db = crate::db::TEST_POOL_LOCK.lock().await;
-        let pool = oidc_test_pool().await?;
-        let previous_issuer = std::env::var("OIDC_ISSUER").ok();
-        let previous_client = std::env::var("OIDC_CLIENT_ID").ok();
-        crate::db::config::delete_config(&pool, "oidc_issuer").await?;
-        let env_issuer = "https://env-only.example.test";
-        std::env::set_var("OIDC_ISSUER", env_issuer);
-        std::env::set_var("OIDC_CLIENT_ID", "fixture-client");
-
-        let resolved = OidcConfig::from_config(&pool)
-            .await
-            .expect("OIDC configured");
-        assert_eq!(
-            resolved.issuer, env_issuer,
-            "env is the fallback without a DB row"
-        );
-
-        match previous_issuer {
-            Some(value) => std::env::set_var("OIDC_ISSUER", value),
-            None => std::env::remove_var("OIDC_ISSUER"),
-        }
-        match previous_client {
-            Some(value) => std::env::set_var("OIDC_CLIENT_ID", value),
-            None => std::env::remove_var("OIDC_CLIENT_ID"),
         }
         Ok(())
     }

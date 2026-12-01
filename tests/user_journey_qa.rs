@@ -342,12 +342,12 @@ async fn qa_user_journey() -> anyhow::Result<()> {
         None => db::config::delete_config(&pool, "offline_mode").await?,
     }
 
-    let old_metrics_token = std::env::var_os("CODASAURUS_METRICS_TOKEN");
-    std::env::remove_var("CODASAURUS_METRICS_TOKEN");
+    let old_metrics_token = db::config::get_config(&pool, "metrics_token").await?;
+    db::config::delete_config(&pool, "metrics_token").await?;
     let metrics_disabled = call(&app, request("GET", "/metrics", None, None)).await;
     assert_eq!(metrics_disabled.status, StatusCode::NOT_FOUND);
     let metrics_token = unique("qa-metrics");
-    std::env::set_var("CODASAURUS_METRICS_TOKEN", &metrics_token);
+    db::config::set_config(&pool, "metrics_token", &metrics_token).await?;
     let metrics_denied = call(&app, request("GET", "/metrics", None, None)).await;
     assert_eq!(metrics_denied.status, StatusCode::UNAUTHORIZED);
     let mut metrics_request = request("GET", "/metrics", None, None);
@@ -360,8 +360,8 @@ async fn qa_user_journey() -> anyhow::Result<()> {
     assert!(metrics.body.contains("codasaurus_up 1"));
     assert!(metrics.body.contains("codasaurus_queue_depth"));
     match old_metrics_token {
-        Some(value) => std::env::set_var("CODASAURUS_METRICS_TOKEN", value),
-        None => std::env::remove_var("CODASAURUS_METRICS_TOKEN"),
+        Some(value) => db::config::set_config(&pool, "metrics_token", &value).await?,
+        None => db::config::delete_config(&pool, "metrics_token").await?,
     }
 
     let repo = seed_repo(&pool).await;

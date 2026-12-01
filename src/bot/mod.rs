@@ -269,33 +269,12 @@ pub(crate) async fn repo_or_global_flag(
     enabled
 }
 
-pub(crate) fn resolve_github_webhook_secret(stored: Option<String>) -> Option<String> {
-    stored.filter(|value| !value.trim().is_empty()).or_else(|| {
-        std::env::var("GITHUB_WEBHOOK_SECRET")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-    })
-}
-
 async fn reload_bot_config() -> Option<BotConfig> {
-    let pool = CONFIG_POOL.get()?;
-    let entries = db::config::get_all_config(pool).await.ok()?;
-    let value = |key: &str| {
-        entries
-            .iter()
-            .find(|entry| entry.key == key)
-            .map(|entry| entry.value.clone())
-    };
-    let app_id = value("github_app_id")?;
-    let private_key = value("github_private_key")
-        .filter(|key| !key.trim().is_empty())
-        .or_else(crate::github_jwt::resolve_private_key_from_env)?;
-    let webhook_secret =
-        resolve_github_webhook_secret(value("github_webhook_secret")).unwrap_or_default();
+    let deployment = crate::deployment::deployment();
     Some(BotConfig {
-        app_id,
-        private_key,
-        webhook_secret,
+        app_id: deployment.github_app_id()?,
+        private_key: deployment.github_private_key()?,
+        webhook_secret: deployment.github_webhook_secret().unwrap_or_default(),
         host: "0.0.0.0".into(),
         port: 3000,
     })
@@ -426,7 +405,7 @@ fn comment_from_bot(payload: &WebhookPayload) -> bool {
     if login_l.ends_with("[bot]") {
         return true;
     }
-    if let Ok(slug) = std::env::var("GITHUB_APP_SLUG") {
+    if let Some(slug) = crate::deployment::deployment().github_app_slug() {
         let slug = slug.trim().to_ascii_lowercase();
         if !slug.is_empty() && (login_l == slug || login_l == format!("{slug}[bot]")) {
             return true;

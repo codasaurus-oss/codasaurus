@@ -220,10 +220,11 @@ impl LlmConfig {
     /// `CODASAURUS_MODEL` there is no model, so this fails closed. An API key is
     /// optional for local endpoints.
     pub fn from_env() -> Option<Self> {
-        let base_url = resolve_base_url(env_var("CODASAURUS_BASE_URL"))?;
+        let deployment = crate::deployment::deployment();
+        let base_url = resolve_base_url(deployment.litellm_base_url())?;
         let model = resolve_model(None, env_var("CODASAURUS_MODEL").as_deref())?;
         let api_key =
-            resolve_api_key(None, env_var("CODASAURUS_API_KEY").as_deref()).unwrap_or_default();
+            resolve_api_key(None, deployment.litellm_api_key().as_deref()).unwrap_or_default();
         let text_model =
             resolve_model(None, env_var("CODASAURUS_MODEL_CHEAP").as_deref()).unwrap_or_default();
         let embedding_model = resolve_model(None, env_var("CODASAURUS_EMBEDDING_MODEL").as_deref())
@@ -275,10 +276,11 @@ impl LlmConfig {
                         _ => {}
                     }
                 }
+                let deployment = crate::deployment::deployment();
                 let env_model = env_var("CODASAURUS_MODEL");
                 let model = resolve_model(db_model.as_deref(), env_model.as_deref())?;
                 let api_key =
-                    resolve_api_key(db_key.as_deref(), env_var("CODASAURUS_API_KEY").as_deref());
+                    resolve_api_key(db_key.as_deref(), deployment.litellm_api_key().as_deref());
                 let env_text_model = env_var("CODASAURUS_MODEL_CHEAP");
                 let text_model = resolve_model(db_text_model.as_deref(), env_text_model.as_deref())
                     .unwrap_or_default();
@@ -289,7 +291,7 @@ impl LlmConfig {
                 )
                 .unwrap_or_default();
                 // The gateway URL is a deployment fact; never take it from DB.
-                let base_url = resolve_base_url(env_var("CODASAURUS_BASE_URL"))?;
+                let base_url = resolve_base_url(deployment.litellm_base_url())?;
                 return Some(Self::new(
                     api_key.unwrap_or_default(),
                     model,

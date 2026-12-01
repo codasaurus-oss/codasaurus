@@ -170,8 +170,7 @@ async fn github_review(
         ));
     }
 
-    let (app_id, key) = super::github_app_credentials(&state.pool)
-        .await
+    let (app_id, key) = super::github_app_credentials()
         .ok_or_else(|| ApiError::bad_request("GitHub App is not configured"))?;
     let scope = serde_json::json!({
         "repository_ids": [github_id],

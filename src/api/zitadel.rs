@@ -39,8 +39,7 @@ pub(super) async fn receive_event(
         .ok()
         .filter(|key| !key.trim().is_empty())
         .ok_or_else(|| ApiError::not_found("ZITADEL events are unavailable"))?;
-    let config = crate::oidc::OidcConfig::from_config(&state.pool)
-        .await
+    let config = crate::oidc::OidcConfig::from_env()
         .ok_or_else(|| ApiError::not_found("ZITADEL events are unavailable"))?;
     apply_event(
         &state.pool,

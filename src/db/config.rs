@@ -224,16 +224,6 @@ pub async fn get_configs(
         .collect())
 }
 
-/// Prefer a non-empty DB-backed setting, fall back to an environment variable.
-pub async fn config_or_env(pool: &DbPool, db_key: &str, env_key: &str) -> Option<String> {
-    if let Ok(Some(v)) = get_config(pool, db_key).await {
-        if !v.is_empty() {
-            return Some(v);
-        }
-    }
-    std::env::var(env_key).ok().filter(|v| !v.is_empty())
-}
-
 pub async fn set_config(pool: &DbPool, key: &str, value: &str) -> Result<(), sqlx::Error> {
     db_execute!(
         pool,
@@ -291,61 +281,6 @@ pub async fn get_all_config(pool: &DbPool) -> Result<Vec<AppConfig>, sqlx::Error
     Ok(entries)
 }
 
-/// Dashboard keys that mirror process environment variables.
-///
-/// Format: `(db_key, env_key)`.
-///
-/// Precedence:
-/// - At boot: env wins when set; otherwise DB is applied into the process env.
-/// - On dashboard save: DB is updated and the process env is updated so the
-///   change takes effect immediately (until the next restart, when env from
-///   the host/compose again wins if set).
-pub const ENV_MIRROR_KEYS: &[(&str, &str)] = &[
-    ("public_url", "PUBLIC_URL"),
-    ("audit_retention_days", "CODASAURUS_AUDIT_RETENTION_DAYS"),
-    ("queue_workers", "CODASAURUS_QUEUE_WORKERS"),
-    (
-        "max_concurrent_reviews",
-        "CODASAURUS_MAX_CONCURRENT_REVIEWS",
-    ),
-    ("hsts", "CODASAURUS_HSTS"),
-    ("metrics_token", "CODASAURUS_METRICS_TOKEN"),
-    ("review_timeout_secs", "CODASAURUS_REVIEW_TIMEOUT_SECS"),
-    ("max_inline_comments", "CODASAURUS_MAX_INLINE_COMMENTS"),
-    ("max_reviewer_files", "CODASAURUS_MAX_REVIEWER_FILES"),
-    ("max_comment_bytes", "CODASAURUS_MAX_COMMENT_BYTES"),
-    ("max_llm_diff_chars", "CODASAURUS_MAX_LLM_DIFF_CHARS"),
-    (
-        "auto_improve_max_files",
-        "CODASAURUS_AUTO_IMPROVE_MAX_FILES",
-    ),
-    ("auto_improve_max_diff", "CODASAURUS_AUTO_IMPROVE_MAX_DIFF"),
-    ("insecure_cookies", "CODASAURUS_INSECURE_COOKIES"),
-    ("secure_cookies", "CODASAURUS_SECURE_COOKIES"),
-    ("llm_daily_budget_usd", "CODASAURUS_LLM_DAILY_BUDGET_USD"),
-    ("offline_mode", "CODASAURUS_OFFLINE"),
-    // LLM — so `@codasaurus ask` and workers see dashboard keys without restart.
-    ("llm_api_key", "CODASAURUS_API_KEY"),
-    ("llm_model", "CODASAURUS_MODEL"),
-    ("llm_model_cheap", "CODASAURUS_MODEL_CHEAP"),
-    ("llm_embedding_model", "CODASAURUS_EMBEDDING_MODEL"),
-    ("github_app_slug", "GITHUB_APP_SLUG"),
-    ("jira_base_url", "JIRA_BASE_URL"),
-    ("jira_email", "JIRA_EMAIL"),
-    ("jira_api_token", "JIRA_API_TOKEN"),
-    ("linear_api_key", "LINEAR_API_KEY"),
-    ("oidc_issuer", "OIDC_ISSUER"),
-    ("oidc_client_id", "OIDC_CLIENT_ID"),
-    ("oidc_client_secret", "OIDC_CLIENT_SECRET"),
-    ("oidc_redirect_uri", "OIDC_REDIRECT_URI"),
-    ("oidc_scopes", "OIDC_SCOPES"),
-    ("oidc_allow_open_join", "OIDC_ALLOW_OPEN_JOIN"),
-    ("oidc_allow_public_client", "OIDC_ALLOW_PUBLIC_CLIENT"),
-];
-
-/// Keys that require a process restart to fully apply (concurrency / worker count).
-pub const RESTART_REQUIRED_KEYS: &[&str] = &["queue_workers", "max_concurrent_reviews"];
-
 /// Ticket credentials and MCP credentials are the same secret for the
 /// Atlassian and Linear servers; keep both key names in sync.
 pub fn ticket_mcp_key(db_key: &str) -> Option<&'static str> {
@@ -362,76 +297,6 @@ pub fn mcp_ticket_key(db_key: &str) -> Option<&'static str> {
         "mcp_linear_api_key" => Some("linear_api_key"),
         _ => None,
     }
-}
-
-pub fn env_key_for(db_key: &str) -> Option<&'static str> {
-    ENV_MIRROR_KEYS
-        .iter()
-        .find(|(k, _)| *k == db_key)
-        .map(|(_, env)| *env)
-}
-
-/// Copy DB values into process env when the env var is unset.
-pub async fn apply_db_to_env(pool: &DbPool) {
-    // One round-trip warms the cache for subsequent per-key reads.
-    let Ok(entries) = get_all_config(pool).await else {
-        return;
-    };
-    let map: HashMap<&str, &str> = entries
-        .iter()
-        .map(|e| (e.key.as_str(), e.value.as_str()))
-        .collect();
-    for (db_key, env_key) in ENV_MIRROR_KEYS {
-        if crate::util::env_set(env_key) {
-            continue;
-        }
-        if let Some(v) = map.get(db_key) {
-            if !v.is_empty() {
-                // Bridge so existing env readers pick up dashboard values.
-                std::env::set_var(env_key, *v);
-            }
-        }
-    }
-}
-
-/// Apply a dashboard setting into process env for hot reload.
-pub fn apply_setting_to_env(db_key: &str, value: &str) {
-    let Some(env_key) = env_key_for(db_key) else {
-        return;
-    };
-    if value.is_empty() {
-        std::env::remove_var(env_key);
-    } else {
-        std::env::set_var(env_key, value);
-    }
-}
-
-/// Seed DB from env when the DB key is missing (ephemeral disk / compose boots).
-pub async fn sync_env_mirrors_to_db(pool: &DbPool) {
-    let Ok(entries) = get_all_config(pool).await else {
-        return;
-    };
-    let existing: std::collections::HashSet<&str> =
-        entries.iter().map(|entry| entry.key.as_str()).collect();
-    let mut pending: Vec<(&'static str, String)> = Vec::new();
-    for (db_key, env_key) in ENV_MIRROR_KEYS {
-        if existing.contains(db_key) {
-            continue;
-        }
-        if let Ok(value) = std::env::var(env_key) {
-            if !value.is_empty() {
-                pending.push((*db_key, value));
-            }
-        }
-    }
-    if pending.is_empty() {
-        return;
-    }
-    let refs: Vec<(&str, &str)> = pending
-        .iter()
-        .map(|(key, value)| (*key, value.as_str()))
-        .collect();
-    let _ = set_configs(pool, &refs).await;
 }
 
 #[cfg(test)]

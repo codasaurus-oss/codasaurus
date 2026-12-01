@@ -1,27 +1,26 @@
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use std::time::Duration;
+
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
-use crate::db;
+use crate::{
+    db::{self, installations::ClaimOutcome},
+    github_api::base as github_api_base,
+};
 
-use super::errors::ApiError;
-use super::rbac::{self, MinRole};
-use super::AppState;
-
-// The one process-wide GitHub base lives in `crate::github_api`. These
-// re-exports keep the historical seam names used by this module and its tests.
-use crate::github_api::base as github_api_base;
-
-fn github_client() -> Option<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .ok()
-}
+use super::{
+    errors::ApiError,
+    rbac::{self, MinRole},
+    AppState,
+};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -32,23 +31,33 @@ pub fn router() -> Router<AppState> {
         .route("/install-claim/callback", post(install_claim_callback))
 }
 
-async fn resolve_app_slug(state: &db::DbPool) -> Option<String> {
-    let from_db = db::config::get_config(state, "github_app_slug")
-        .await
+fn github_client() -> Option<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
         .ok()
-        .flatten()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if from_db.is_some() {
-        return from_db;
-    }
-    std::env::var("GITHUB_APP_SLUG")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
-fn slug_unknown_body() -> serde_json::Value {
+fn with_github_headers(request: RequestBuilder, token: &str) -> RequestBuilder {
+    request
+        .header("Authorization", format!("Bearer {token}"))
+        .header("User-Agent", "codasaurus")
+        .header("Accept", "application/vnd.github+json")
+}
+
+async fn github_json(request: RequestBuilder) -> Option<Value> {
+    request
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()
+}
+
+fn slug_unknown_body() -> Value {
     json!({
         "url": null,
         "error": "GitHub App slug is unknown, so no direct install link exists. Open https://github.com/settings/apps, pick your app, and install it from there — or set GITHUB_APP_SLUG to the app slug."
@@ -58,16 +67,16 @@ fn slug_unknown_body() -> serde_json::Value {
 #[utoipa::path(get, path = "/api/github/install-url", tag = "github", responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
 pub(crate) async fn install_url(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    super::rbac::require_role(&state.pool, &headers, super::rbac::MinRole::Viewer).await?;
-    if let Some(slug) = ensure_slug(&state.pool).await {
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    rbac::require_role(&state.pool, &headers, MinRole::Viewer).await?;
+    if let Some(slug) = ensure_slug() {
         return Ok(Json(json!({
-            "url": format!("https://github.com/apps/{}/installations/new", slug)
+            "url": format!("https://github.com/apps/{slug}/installations/new")
         })));
     }
 
-    if crate::util::env_set("GITHUB_APP_ID") {
+    if crate::deployment::deployment().github_app_id().is_some() {
         return Ok(Json(slug_unknown_body()));
     }
 
@@ -80,11 +89,9 @@ pub(crate) async fn install_url(
 #[utoipa::path(get, path = "/api/github/manage-url", tag = "github", responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
 pub(crate) async fn manage_url(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let access =
-        super::rbac::require_organization(&state.pool, &headers, super::rbac::MinRole::Viewer)
-            .await?;
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let access = rbac::require_organization(&state.pool, &headers, MinRole::Viewer).await?;
     let install_id: Option<i64> = crate::db::db_scalar_optional!(
         &state.pool,
         i64,
@@ -109,55 +116,43 @@ pub(crate) async fn manage_url(
     })))
 }
 
-/// Slug with a live fallback: when the slug was never stored (manual or env
-/// setup), ask GitHub `GET /app` with our own App JWT and persist what it
-/// returns — so the dashboard can build install links with zero user action.
-async fn ensure_slug(pool: &db::DbPool) -> Option<String> {
-    if let Some(slug) = resolve_app_slug(pool).await {
-        return Some(slug);
-    }
-    resolve_slug_live(pool).await
+/// Slug from the deployment environment only. Request paths never call GitHub;
+/// an operator who did not set `GITHUB_APP_SLUG` gets the actionable error.
+fn ensure_slug() -> Option<String> {
+    crate::deployment::deployment().github_app_slug()
 }
 
-/// Query `GET /app` with the configured App credentials and store the
-/// returned slug/name. Returns the slug on success.
+/// Query `GET /app` with the configured App credentials. Returns the slug on
+/// success; the deployment environment remains the only persistent source.
 async fn resolve_slug_live(pool: &db::DbPool) -> Option<String> {
-    let (app_id, private_key) = super::github_app_credentials(pool).await?;
+    let (app_id, private_key) = super::github_app_credentials()?;
     let token = crate::github_jwt::create_app_jwt(&app_id, &private_key).ok()?;
     let client = github_client()?;
-    let info: serde_json::Value = client
-        .get(format!("{}/app", github_api_base()))
-        .header("Authorization", format!("Bearer {token}"))
-        .header("User-Agent", "codasaurus")
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .await
-        .ok()?;
-    let slug = info.get("slug").and_then(|v| v.as_str())?.to_string();
+    let info = github_json(with_github_headers(
+        client.get(format!("{}/app", github_api_base())),
+        &token,
+    ))
+    .await?;
+    let slug = info.get("slug")?.as_str()?;
     if slug.trim().is_empty() {
         return None;
     }
-    let _ = db::config::set_config(pool, "github_app_slug", &slug).await;
-    db::config::apply_setting_to_env("github_app_slug", &slug);
-    if let Some(name) = info.get("name").and_then(|v| v.as_str()) {
+    if let Some(name) = info.get("name").and_then(Value::as_str) {
         let _ = db::config::set_config(pool, "github_app_name", name).await;
     }
-    Some(slug)
+    Some(slug.to_owned())
 }
 
-/// POST /api/github/resolve — re-resolve slug/name from GitHub and persist.
+/// POST /api/github/resolve — re-resolve the slug from GitHub for this response
+/// and persist only the App display name; the deployment environment remains
+/// the slug source.
 /// Powers the dashboard "Repair install link" button.
 #[utoipa::path(post, path = "/api/github/resolve", tag = "github", responses((status = 200, description = "OK"), (status = 401, description = "Authentication required")))]
 pub(crate) async fn resolve_slug(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    super::rbac::require_maintainer(&state, &headers).await?;
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    rbac::require_maintainer(&state, &headers).await?;
     match resolve_slug_live(&state.pool).await {
         Some(slug) => Ok(Json(json!({
             "status": "ok",
@@ -176,7 +171,7 @@ async fn claim_url(
     organization_id: &str,
     requested_by: i64,
 ) -> Result<Option<String>, sqlx::Error> {
-    let Some(slug) = ensure_slug(pool).await else {
+    let Some(slug) = ensure_slug() else {
         return Ok(None);
     };
     let token = db::installations::create_claim_token(pool, organization_id, requested_by).await?;
@@ -232,10 +227,7 @@ impl ClaimRejection {
             ),
             Self::Internal(message) => {
                 tracing::error!(error = %message, "install claim failed");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Internal server error",
-                )
+                (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
             }
         };
         (status, Json(json!({ "error": message }))).into_response()
@@ -245,77 +237,61 @@ impl ClaimRejection {
 /// Verify with our own App JWT that GitHub attributes the installation to this
 /// App before any local row is written.
 async fn verify_installation(
-    client: &reqwest::Client,
+    client: &Client,
     jwt: &str,
     installation_id: i64,
 ) -> Result<(), ClaimRejection> {
-    let response = client
-        .get(format!(
+    let response = with_github_headers(
+        client.get(format!(
             "{}/app/installations/{installation_id}",
             github_api_base()
-        ))
-        .header("Authorization", format!("Bearer {jwt}"))
-        .header("User-Agent", "codasaurus")
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|error| {
-            ClaimRejection::Internal(format!("could not verify installation: {error}"))
-        })?;
-    if response.status().is_success() {
-        return Ok(());
+        )),
+        jwt,
+    )
+    .send()
+    .await
+    .map_err(|error| ClaimRejection::Internal(format!("could not verify installation: {error}")))?;
+
+    let status = response.status();
+    if status.is_success() {
+        Ok(())
+    } else if status.is_client_error() {
+        Err(ClaimRejection::UnverifiedApp)
+    } else {
+        Err(ClaimRejection::Internal(format!(
+            "GitHub returned {status} while verifying the installation"
+        )))
     }
-    if response.status().is_client_error() {
-        return Err(ClaimRejection::UnverifiedApp);
-    }
-    Err(ClaimRejection::Internal(format!(
-        "GitHub returned {} while verifying the installation",
-        response.status()
-    )))
 }
 
-/// First page of the installation's repositories, read with a short-lived
-/// installation token.
-/// shortcut: 100 repositories only, the paged full sync stays on POST /api/repos/sync
+/// Reads the first repository page (100 requested) using an installation
+/// token. Full pagination is handled by POST /api/repos/sync.
 async fn installation_repositories(
-    client: &reqwest::Client,
+    client: &Client,
     jwt: &str,
     installation_id: i64,
-) -> Option<Vec<serde_json::Value>> {
-    let token: serde_json::Value = client
-        .post(format!(
+) -> Option<Vec<Value>> {
+    let token = github_json(with_github_headers(
+        client.post(format!(
             "{}/app/installations/{installation_id}/access_tokens",
             github_api_base()
-        ))
-        .header("Authorization", format!("Bearer {jwt}"))
-        .header("User-Agent", "codasaurus")
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .await
-        .ok()?;
+        )),
+        jwt,
+    ))
+    .await?;
     let token = token.get("token")?.as_str()?;
-    let page: serde_json::Value = client
-        .get(format!(
+
+    let mut page = github_json(with_github_headers(
+        client.get(format!(
             "{}/installation/repositories?per_page=100",
             github_api_base()
-        ))
-        .header("Authorization", format!("Bearer {token}"))
-        .header("User-Agent", "codasaurus")
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .await
-        .ok()?;
-    page.get("repositories")?.as_array().cloned()
+        )),
+        token,
+    ))
+    .await?;
+
+    let repositories = page.get_mut("repositories")?.as_array_mut()?;
+    Some(std::mem::take(repositories))
 }
 
 async fn claim_installation(
@@ -337,16 +313,16 @@ async fn claim_installation(
     .await
     .map_err(|error| ClaimRejection::Internal(error.to_string()))?;
     match outcome {
-        db::installations::ClaimOutcome::Claimed => {}
-        db::installations::ClaimOutcome::TokenUnusable => {
-            return Err(ClaimRejection::TokenUnusable)
+        ClaimOutcome::Claimed => {}
+        ClaimOutcome::TokenUnusable => {
+            return Err(ClaimRejection::TokenUnusable);
         }
-        db::installations::ClaimOutcome::OrganizationMismatch => {
-            return Err(ClaimRejection::OrganizationMismatch)
+        ClaimOutcome::OrganizationMismatch => {
+            return Err(ClaimRejection::OrganizationMismatch);
         }
-        db::installations::ClaimOutcome::Tombstoned => return Err(ClaimRejection::Tombstoned),
-        db::installations::ClaimOutcome::OwnedByAnotherOrganization => {
-            return Err(ClaimRejection::OwnedByAnotherOrganization)
+        ClaimOutcome::Tombstoned => return Err(ClaimRejection::Tombstoned),
+        ClaimOutcome::OwnedByAnotherOrganization => {
+            return Err(ClaimRejection::OwnedByAnotherOrganization);
         }
     }
 
@@ -384,7 +360,7 @@ async fn claim_installation(
 pub(crate) async fn install_claim(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let access = rbac::require_organization(&state.pool, &headers, MinRole::Owner).await?;
     let requested_by = db::users::get_user_by_email(&state.pool, &access.user.email)
         .await?
@@ -411,8 +387,7 @@ pub(crate) async fn install_claim_callback(
             "installation_id must be a positive integer",
         ));
     }
-    let (app_id, private_key) = super::github_app_credentials(&state.pool)
-        .await
+    let (app_id, private_key) = super::github_app_credentials()
         .ok_or_else(|| ApiError::internal("GitHub App credentials are not configured"))?;
     let jwt = crate::github_jwt::create_app_jwt(&app_id, &private_key)
         .map_err(ApiError::internal_error)?;
@@ -542,6 +517,27 @@ mod tests {
         }
     }
 
+    /// Sets `GITHUB_APP_SLUG` for the test and restores it on drop, so a panic
+    /// cannot leak the value into the other tests in this binary.
+    struct SlugEnv(Option<String>);
+
+    impl SlugEnv {
+        fn set(slug: &str) -> Self {
+            let previous = std::env::var("GITHUB_APP_SLUG").ok();
+            std::env::set_var("GITHUB_APP_SLUG", slug);
+            Self(previous)
+        }
+    }
+
+    impl Drop for SlugEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("GITHUB_APP_SLUG", value),
+                None => std::env::remove_var("GITHUB_APP_SLUG"),
+            }
+        }
+    }
+
     async fn cleanup_organization(pool: &db::DbPool, organization_id: &str) {
         for statement in [
             "DELETE FROM repos WHERE organization_id = $1::text::uuid",
@@ -566,7 +562,7 @@ mod tests {
         fake_github();
         let fixture = owner_fixture(&pool).await?;
         let slug = format!("slug-{}", uuid::Uuid::new_v4().simple());
-        db::config::set_config(&pool, "github_app_slug", &slug).await?;
+        let _slug_env = SlugEnv::set(&slug);
 
         let headers = session_headers(&pool, &fixture).await;
         let access = rbac::require_organization(&pool, &headers, MinRole::Owner)
@@ -616,7 +612,6 @@ mod tests {
         assert_eq!(repo_owner, fixture.organization_id);
 
         cleanup_organization(&pool, &fixture.organization_id).await;
-        let _ = db::config::delete_config(&pool, "github_app_slug").await;
         let _ = sqlx::query("DELETE FROM users WHERE email = $1")
             .bind(&fixture.email)
             .execute(pool.as_pg())

@@ -173,14 +173,11 @@ impl GatewayClient {
     /// Management always uses the master key. The app key (`CODASAURUS_API_KEY`)
     /// is model-scoped and must never be used for admin calls.
     pub fn from_env() -> Option<Self> {
-        let base = std::env::var("CODASAURUS_BASE_URL").ok()?;
-        let admin = std::env::var("LITELLM_MASTER_KEY").ok()?;
-        let base = base.trim();
-        let admin = admin.trim();
-        if base.is_empty() || admin.is_empty() {
-            return None;
-        }
-        Some(Self::new(base.to_string(), admin.to_string()))
+        let deployment = crate::deployment::deployment();
+        Some(Self::new(
+            deployment.litellm_base_url()?,
+            deployment.litellm_master_key()?,
+        ))
     }
 
     async fn request<T: serde::de::DeserializeOwned>(

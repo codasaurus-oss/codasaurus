@@ -8,7 +8,6 @@ use axum::{
     routing::{get, post},
     BoxError, Router,
 };
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
@@ -27,50 +26,28 @@ use crate::bot;
 use crate::db;
 use crate::redis::StateStore;
 
-const SYNC_KEYS: &[(&str, &str)] = &[
-    ("GITHUB_APP_ID", "github_app_id"),
-    // Private key is NOT synced here — env may hold raw PEM (`GITHUB_APP_PRIVATE_KEY`)
-    // or base64 (`GITHUB_APP_PRIVATE_KEY_B64`), while the DB stores raw PEM.
-    // Syncing base64 into the PEM column would corrupt it; runtime fallback uses
-    // `github_jwt::resolve_private_key_from_env()`.
-    ("GITHUB_WEBHOOK_SECRET", "github_webhook_secret"),
-    ("GITHUB_APP_SLUG", "github_app_slug"),
-    ("CODASAURUS_API_KEY", "llm_api_key"),
-];
-
 /// Start the unified server serving API + SPA + webhook on a single port.
-pub async fn serve(
-    host: &str,
-    port: u16,
-    database_url: &str,
-    env_bot_config: Option<bot::BotConfig>,
-) -> Result<()> {
+pub async fn serve(host: &str, port: u16, database_url: &str) -> Result<()> {
     let telemetry = crate::telemetry::init()?;
 
     let pool = crate::db::create_pool(database_url).await?;
 
-    // Sync env vars → DB config so the setup wizard detects them even
-    // after ephemeral storage is wiped (free-tier hosts, Docker restarts).
-    sync_env_to_db(&pool).await;
-    // Then apply dashboard-stored mirrors into process env when unset,
-    // so env-only readers (OIDC, Jira, runtime caps, etc.) pick them up.
-    db::config::sync_env_mirrors_to_db(&pool).await;
-    db::config::apply_db_to_env(&pool).await;
+    // One-shot upgrade step: apply deployment settings that were stored only in
+    // the dashboard to this process's deployment snapshot. Must run before any
+    // resolver snapshot is taken.
+    let deployment_config = crate::deployment::migrate_legacy_env(&pool).await?;
+    crate::deployment::install(deployment_config);
 
     tracing::info!("Database connected (PostgreSQL)");
     println!("  Database connected (PostgreSQL)");
 
-    // Try loading bot config from DB (setup wizard may have stored it),
-    // with env vars taking precedence.
-    let bot_config = resolve_bot_config(&pool, host, port, env_bot_config).await;
+    // Deployment credentials come from the environment only.
+    let bot_config = resolve_bot_config(host, port);
     if bot_config.is_some() {
         println!("  GitHub bot configured");
     }
 
     // Apply offline mode before accepting traffic so slash commands honor the DB flag.
-    // Prefer the raw DB row for the log source — `apply_db_to_env` may already have
-    // mirrored `offline_mode=true` into process env, which would otherwise look like
-    // a host `CODASAURUS_OFFLINE` setting the operator never added.
     {
         let db_off = crate::db::config::get_config(&pool, "offline_mode")
             .await
@@ -235,15 +212,9 @@ pub fn build_router_with_shutdown(
         .route("/webhook", webhook_handler.clone())
         .route("/webhook/", webhook_handler);
 
-    // Metrics endpoint always registered; handler 404s unless a token is set
-    // via env or dashboard (`metrics_token` / CODASAURUS_METRICS_TOKEN).
+    // Metrics endpoint always registered; handler 404s unless a token is stored
+    // in the dashboard settings (`metrics_token`).
     app = app.route("/metrics", get(metrics_handler));
-    if std::env::var("CODASAURUS_METRICS_TOKEN")
-        .map(|t| !t.is_empty())
-        .unwrap_or(false)
-    {
-        println!("  /metrics enabled (metrics token configured)");
-    }
 
     // SPA static file serving — catch-all, but never mask unknown /api routes as HTML.
     let dist_path = Path::new("codasaurus-frontend").join("dist");
@@ -373,13 +344,8 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    // HSTS when forced, or when PUBLIC_URL (env/dashboard) is https.
-    let hsts = std::env::var("CODASAURUS_HSTS")
-        .map(|v| crate::util::flag_truthy(&v))
-        .unwrap_or(false)
-        || std::env::var("PUBLIC_URL")
-            .map(|u| u.starts_with("https://"))
-            .unwrap_or(false);
+    // HSTS when forced, or when PUBLIC_URL is https.
+    let hsts = crate::deployment::deployment().hsts();
     if hsts {
         headers.insert(
             header::STRICT_TRANSPORT_SECURITY,
@@ -393,58 +359,22 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
     res
 }
 
-/// Try to load bot credentials from environment variables first, then
-/// the DB (stored by the setup wizard). If env vars gave us a partial
-/// config (e.g. GITHUB_APP_ID set but GITHUB_WEBHOOK_SECRET missing),
-/// fall back to DB-stored values for the missing fields.
-async fn resolve_bot_config(
-    pool: &db::DbPool,
-    host: &str,
-    port: u16,
-    env_config: Option<bot::BotConfig>,
-) -> Option<bot::BotConfig> {
-    // If env vars already gave us a config, use it with DB fallbacks
-    if let Some(cfg) = env_config {
-        let webhook_secret = if cfg.webhook_secret.trim().is_empty() {
-            bot::resolve_github_webhook_secret(
-                db::config::get_config(pool, "github_webhook_secret")
-                    .await
-                    .ok()
-                    .flatten(),
-            )
-            .unwrap_or_default()
-        } else {
-            cfg.webhook_secret
-        };
-        return Some(bot::BotConfig {
-            webhook_secret,
-            ..cfg
-        });
-    }
-
-    // Try loading from DB (setup wizard stores here), with env var fallbacks
-    let (stored_app_id, stored_private_key, stored_webhook_secret) = tokio::join!(
-        db::config::get_config(pool, "github_app_id"),
-        db::config::get_config(pool, "github_private_key"),
-        db::config::get_config(pool, "github_webhook_secret"),
-    );
-    let app_id = stored_app_id
-        .ok()
-        .flatten()
-        .or_else(|| std::env::var("GITHUB_APP_ID").ok())?;
-
-    let private_key = match stored_private_key {
-        Ok(Some(key)) if !key.trim().is_empty() => key,
-        _ => crate::github_jwt::resolve_private_key_from_env()?,
+/// Build the bot config from deployment environment variables.
+///
+/// An App ID without a private key runs in dashboard-only mode; the warning
+/// names the missing environment variable instead of failing silently.
+fn resolve_bot_config(host: &str, port: u16) -> Option<bot::BotConfig> {
+    let deployment = crate::deployment::deployment();
+    let app_id = deployment.github_app_id()?;
+    let Some(private_key) = deployment.github_private_key() else {
+        eprintln!("  Warning: GITHUB_APP_ID set but GITHUB_APP_PRIVATE_KEY / _B64 missing");
+        eprintln!("  Running in dashboard-only mode (no GitHub bot)");
+        return None;
     };
-
-    let webhook_secret = bot::resolve_github_webhook_secret(stored_webhook_secret.ok().flatten())
-        .unwrap_or_default();
-
     Some(bot::BotConfig {
         app_id,
         private_key,
-        webhook_secret,
+        webhook_secret: deployment.github_webhook_secret().unwrap_or_default(),
         host: host.to_string(),
         port,
     })
@@ -503,7 +433,7 @@ async fn health_response(require_db: bool) -> impl IntoResponse {
         db_llm_key = config.get("llm_api_key").cloned();
     }
     // Compose injects the gateway key as env only, so a DB row is not guaranteed.
-    let env_llm_key = std::env::var("CODASAURUS_API_KEY").ok();
+    let env_llm_key = crate::deployment::deployment().litellm_api_key();
     let has_llm_endpoint = has_llm_credential(db_llm_key.as_deref(), env_llm_key.as_deref());
     let profile =
         crate::bot::offline::resolve_egress_profile(offline, llm_disabled, has_llm_endpoint);
@@ -527,12 +457,17 @@ async fn health_response(require_db: bool) -> impl IntoResponse {
 }
 
 async fn metrics_handler(headers: axum::http::HeaderMap) -> impl IntoResponse {
-    let Ok(expected) = std::env::var("CODASAURUS_METRICS_TOKEN") else {
+    let Some(pool) = crate::bot::CONFIG_POOL.get() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if expected.is_empty() {
+    let expected = db::config::get_config(pool, "metrics_token")
+        .await
+        .ok()
+        .flatten()
+        .filter(|token| !token.is_empty());
+    let Some(expected) = expected else {
         return StatusCode::NOT_FOUND.into_response();
-    }
+    };
 
     let authorized = headers
         .get(header::AUTHORIZATION)
@@ -547,9 +482,7 @@ async fn metrics_handler(headers: axum::http::HeaderMap) -> impl IntoResponse {
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
-    if let Some(pool) = crate::bot::CONFIG_POOL.get() {
-        crate::metrics::refresh_from_db(pool).await;
-    }
+    crate::metrics::refresh_from_db(pool).await;
     let body = crate::metrics::render_prometheus();
     (
         StatusCode::OK,
@@ -611,54 +544,10 @@ async fn shutdown_signal() {
     }
 }
 
-/// On startup, copy well-known env vars into the database config table.
-/// Idempotent: if the DB already has a value and the env var is unset, leave DB alone.
-/// Needed on hosts without persistent disk so a fresh container still sees the same
-/// env the operator configured (wizard values survive via the next boot's env).
-async fn sync_env_to_db(pool: &db::DbPool) {
-    let existing = match db::config::get_all_config(pool).await {
-        Ok(entries) => entries
-            .into_iter()
-            .map(|entry| (entry.key, entry.value))
-            .collect::<HashMap<_, _>>(),
-        Err(error) => {
-            tracing::warn!(error = %error, "failed to read config while syncing env");
-            return;
-        }
-    };
-    let candidates = SYNC_KEYS.iter().filter_map(|(env_key, config_key)| {
-        std::env::var(env_key)
-            .ok()
-            .map(|value| (*env_key, *config_key, value))
-    });
-    let missing = missing_env_sync_entries(&existing, candidates);
-    if missing.is_empty() {
-        return;
-    }
-    let entries = missing
-        .iter()
-        .map(|(_, config_key, value)| (*config_key, value.as_str()))
-        .collect::<Vec<_>>();
-    if let Err(error) = db::config::set_configs(pool, &entries).await {
-        tracing::warn!(error = %error, "failed to sync env config to database");
-    }
-}
-
-fn missing_env_sync_entries(
-    existing: &HashMap<String, String>,
-    candidates: impl IntoIterator<Item = (&'static str, &'static str, String)>,
-) -> Vec<(&'static str, &'static str, String)> {
-    candidates
-        .into_iter()
-        .filter(|(_, config_key, value)| !value.is_empty() && !existing.contains_key(*config_key))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::{body::Body, http::Request as HttpRequest};
-    use std::collections::HashMap;
 
     #[test]
     fn env_gateway_key_counts_as_llm_endpoint() {
@@ -667,27 +556,6 @@ mod tests {
         assert!(!has_llm_credential(None, None));
         assert!(!has_llm_credential(Some(""), Some("   ")));
         assert!(!has_llm_credential(None, Some("••••••••")));
-    }
-
-    #[test]
-    fn env_sync_only_returns_missing_nonempty_values() {
-        let existing = HashMap::from([("github_app_id".to_string(), "stored".to_string())]);
-        let candidates = vec![
-            ("GITHUB_APP_ID", "github_app_id", "env".to_string()),
-            (
-                "GITHUB_WEBHOOK_SECRET",
-                "github_webhook_secret",
-                String::new(),
-            ),
-            ("CODASAURUS_API_KEY", "llm_api_key", "key".to_string()),
-        ];
-
-        let missing = missing_env_sync_entries(&existing, candidates);
-
-        assert_eq!(missing.len(), 1);
-        assert_eq!(missing[0].0, "CODASAURUS_API_KEY");
-        assert_eq!(missing[0].1, "llm_api_key");
-        assert_eq!(missing[0].2, "key");
     }
 
     #[tokio::test]

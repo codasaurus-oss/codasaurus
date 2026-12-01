@@ -47,9 +47,8 @@ pub fn offline_mode_from_env_and_db(db_offline: Option<&str>) -> bool {
 
 /// Returns `(enabled, source)` where source is `env`, `db`, or `off`.
 ///
-/// Prefer `db` when the row is on — `apply_db_to_env` mirrors that into
-/// `CODASAURUS_OFFLINE`, which would otherwise look like a host-platform env
-/// var the operator never set.
+/// A dashboard row wins over `CODASAURUS_OFFLINE`, so the reported source names
+/// the kill-switch the operator actually set.
 pub fn offline_mode_source(db_offline: Option<&str>) -> (bool, &'static str) {
     let db_on = db_offline.map(crate::util::flag_truthy).unwrap_or(false);
     if db_on {
