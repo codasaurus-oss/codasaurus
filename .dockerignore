@@ -1,17 +1,26 @@
-# Only release build inputs belong in the Docker context.
+
+# Deny by default; allow only release build inputs.
 *
+
+# Rust package
 !Cargo.toml
 !Cargo.lock
 !build.rs
 !src/
 !src/**
+
+# Database migrations
 !migrations/
 migrations/*
 !migrations/*.sql
+
+# Application assets
 !assets/
 assets/*
 !assets/logo.png
 !assets/review-banner.svg
+
+# Frontend package and build configuration
 !codasaurus-frontend/
 codasaurus-frontend/*
 !codasaurus-frontend/package.json
@@ -21,16 +30,27 @@ codasaurus-frontend/*
 !codasaurus-frontend/tsconfig.app.json
 !codasaurus-frontend/tsconfig.node.json
 !codasaurus-frontend/vite.config.ts
+
+# Frontend source and public assets
 !codasaurus-frontend/src/
 !codasaurus-frontend/src/**
 !codasaurus-frontend/public/
 !codasaurus-frontend/public/**
 
-# Exclude credentials and editor state even inside source and asset trees.
+# Credentials and private keys
 **/.env*
-**/.git
 **/*.key
 **/*.pem
 **/*.p12
 **/*.pfx
+
+# Version control
+**/.git
+
+# Editor and operating system artifacts
+**/.idea
+**/.vscode
 **/.DS_Store
+**/Thumbs.db
+**/*.swp
+**/*.swo

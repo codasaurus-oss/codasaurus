@@ -1,83 +1,95 @@
+
 [package]
 name = "codasaurus"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.90"
-description = "Self-hosted GitHub App PR review agent — Tier-1 detectors, BYOK LLM, walkthroughs, and slash commands."
+description = "Self-hosted AI code review agent for GitHub with static analysis, configurable LLMs, and automated pull request reviews."
 authors = ["Lohit Kolluri <iam@thelohit.in>"]
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/codasaurus-oss/codasaurus"
 homepage = "https://github.com/codasaurus-oss/codasaurus"
 documentation = "https://github.com/codasaurus-oss/codasaurus#readme"
 readme = "README.md"
-keywords = [
-    "code-review",
-    "ai",
-    "github-app",
-    "security",
-    "openrouter",
-    "codasaurus",
-    "self-hosted",
-]
+keywords = ["code-review", "ai", "github-app", "security", "self-hosted"]
 categories = ["development-tools"]
 
 [dependencies]
 
-# Multi-pattern string matching
+# Static analysis and code parsing
 aho-corasick = "1"
-
-# Error handling
+# Core utilities
 anyhow = "1"
 
-# Password hashing
+# Authentication and cryptography
 argon2 = "0.5"
 
-# Web server (for GitHub App bot)
+# HTTP and asynchronous runtime
 axum = "0.8"
-
-# Base64 (for PaaS-safe env var encoding of PEM keys)
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
-
-dirs = "6" # Config / paths
+dirs = "6"
 hex = "0.4"
 hmac = "0.12"
 ipnet = "2"
+jsonwebtoken = { version = "12", features = ["use_pem", "rust_crypto"] }
 
-jsonwebtoken = { version = "12", features = ["use_pem", "rust_crypto"] } # JWT generation (for GitHub App auth)
+# Logging and distributed tracing
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["grpc-tonic", "tls-ring", "tls-webpki-roots", "trace"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = [
+    "grpc-tonic",
+    "tls-ring",
+    "tls-webpki-roots",
+    "trace",
+] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
-
-# Code graph
 petgraph = "0.7"
 
-# Shared state (rate limiter counters, OIDC verifiers)
-redis = { version = "1.8.2", default-features = false, features = ["tokio-comp", "connection-manager"] }
-
-# Regex & text processing
+# Database and shared state
+redis = { version = "1.8.2", default-features = false, features = [
+    "tokio-comp",
+    "connection-manager",
+] }
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = [
+    "blocking",
+    "gzip",
+    "http2",
+    "json",
+    "rustls-tls",
+] }
 
-# HTTP & Async
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "gzip", "http2", "json", "rustls-tls"] }
-
-serde = { version = "1", features = ["derive"] } # Serialization
-serde_json = "1" # Serialization
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
-
-# Database (Postgres + TLS for Render / Neon / Supabase / etc.)
-sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "chrono"] }
-
-subtle = "2.6" # Crypto: constant-time primitives
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
+sqlx = { version = "0.8", features = [
+    "runtime-tokio",
+    "tls-rustls-ring-webpki",
+    "postgres",
+    "migrate",
+    "chrono",
+] }
+subtle = "2.6"
+tokio = { version = "1", features = [
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+] }
 toml = "0.8"
 tower = { version = "0.5", features = ["timeout", "util"] }
-tower-http = { version = "0.6", features = ["compression-gzip", "fs", "limit", "trace"] }
-
-tracing = "0.1" # Observability
-tracing-opentelemetry = { version = "0.34", default-features = false } # Observability
-tracing-subscriber = { version = "0.3", features = ["env-filter"] } # Observability
+tower-http = { version = "0.6", features = [
+    "compression-gzip",
+    "fs",
+    "limit",
+    "trace",
+] }
+tracing = "0.1"
+tracing-opentelemetry = { version = "0.34", default-features = false }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tree-sitter = "0.26.11"
 tree-sitter-go = "0.25.0"
 tree-sitter-javascript = "0.25.0"
@@ -86,8 +98,9 @@ tree-sitter-rust = "0.24.2"
 tree-sitter-typescript = "0.23.2"
 url = "2"
 
-utoipa = "6" # OpenAPI
-utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] } # OpenAPI
+# API documentation
+utoipa = "6"
+utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
@@ -102,14 +115,12 @@ tower = { version = "0.5", features = ["util"] }
 warnings = "deny"
 
 [profile.release]
-strip = true
+opt-level = 3
 lto = true
 codegen-units = 1
-# Prefer speed for the long-lived review server (detectors/JSON/LLM paths).
-# Use opt-level = "z" only when binary size is the primary constraint.
-opt-level = 3
+strip = true
 panic = "abort"
 
 [profile.release.build-override]
-# Keep the host dynamic libraries loadable by rustc on macOS.
+# Preserve host dynamic libraries required by rustc on macOS.
 strip = "none"

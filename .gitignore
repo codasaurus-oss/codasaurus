@@ -1,36 +1,48 @@
-# Rust
-target/
 
-# Editor/IDE
+# Rust build artifacts
+/target/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local Docker configuration
+/compose.override.yaml
+/compose.override.yml
+/docker-compose.override.yaml
+/docker-compose.override.yml
+
+# Coverage and profiling
+*.profraw
+*.profdata
+lcov.info
+/coverage/
+/tarpaulin-report.html
+
+# Editor and IDE
 .idea/
 .vscode/
+.cursor/
 *.swp
 *.swo
 *~
 
-# Environment
-.env
-.env.*
-!.env.example
-
-# OS
+# Operating system
 .DS_Store
 Thumbs.db
 
-# Coverage
-*.profraw
-lcov.info
-coverage/
+# Temporary files and logs
+/tmp/
+*.log
 
-# Research artifacts
-.omo/
-tmp/
-
-# Generated tool directories
-.codegraph/
-graphify-out/
-.playwright-mcp/
-.serena/
-
-.cursor/
-docker-compose.override.yml
+# Local research and development tools
+/.omo/
+/.codegraph/
+/graphify-out/
+/.playwright-mcp/
+/.serena/
