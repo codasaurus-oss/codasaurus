@@ -48,8 +48,8 @@ jobs:
           cd codasaurus-frontend
           npm ci
           npm run build
-          mkdir -p "$GITHUB_WORKSPACE/dashboard"
-          cp -r dist "$GITHUB_WORKSPACE/dashboard/dist"
+          mkdir -p "$GITHUB_WORKSPACE/codasaurus-frontend"
+          cp -r dist "$GITHUB_WORKSPACE/codasaurus-frontend/dist"
 
       - name: Build release binary
         env:
@@ -62,7 +62,7 @@ jobs:
           mkdir -p "$staging"
           cp target/${{ matrix.target }}/release/${{ env.BINARY_NAME }} "$staging/"
           cp README.md LICENSE "$staging/"
-          cp -r dashboard "$staging/"
+          cp -r codasaurus-frontend "$staging/"
           echo "$staging"
 
       - name: Package archive
