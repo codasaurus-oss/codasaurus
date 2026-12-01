@@ -281,6 +281,86 @@ pub async fn get_all_config(pool: &DbPool) -> Result<Vec<AppConfig>, sqlx::Error
     Ok(entries)
 }
 
+const OIDC_BOOTSTRAP_ISSUER: &str = "oidc_bootstrap_issuer";
+const OIDC_BOOTSTRAP_CLIENT_ID: &str = "oidc_bootstrap_client_id";
+const OIDC_BOOTSTRAP_REDIRECT_URI: &str = "oidc_bootstrap_redirect_uri";
+const OIDC_BOOTSTRAP_SCOPES: &str = "oidc_bootstrap_scopes";
+const OIDC_BOOTSTRAP_SECRET: &str = "oidc_client_secret";
+
+/// OIDC settings captured by the setup wizard. The client secret is sealed in
+/// `organization_secrets`; only the remaining fields go to `app_config`.
+pub struct StoredOidcConfig {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub redirect_uri: Option<String>,
+    pub scopes: Option<String>,
+}
+
+/// Returns `None` unless everything needed to authenticate is stored.
+pub async fn get_oidc_bootstrap(pool: &DbPool) -> Result<Option<StoredOidcConfig>, sqlx::Error> {
+    let Some(issuer) = get_config(pool, OIDC_BOOTSTRAP_ISSUER).await? else {
+        return Ok(None);
+    };
+    let Some(client_id) = get_config(pool, OIDC_BOOTSTRAP_CLIENT_ID).await? else {
+        return Ok(None);
+    };
+    let client_secret = crate::db::organization_secrets::get_secret(
+        pool,
+        crate::db::DEFAULT_ORGANIZATION_ID,
+        OIDC_BOOTSTRAP_SECRET,
+    )
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, "oidc client secret lookup failed");
+        sqlx::Error::Protocol("oidc client secret is unavailable".into())
+    })?;
+    let Some(client_secret) = client_secret else {
+        return Ok(None);
+    };
+    Ok(Some(StoredOidcConfig {
+        issuer,
+        client_id,
+        client_secret,
+        redirect_uri: get_config(pool, OIDC_BOOTSTRAP_REDIRECT_URI)
+            .await?
+            .filter(|value| !value.is_empty()),
+        scopes: get_config(pool, OIDC_BOOTSTRAP_SCOPES)
+            .await?
+            .filter(|value| !value.is_empty()),
+    }))
+}
+
+/// Absent optionals are written as empty strings and read back as `None`.
+pub async fn set_oidc_bootstrap(pool: &DbPool, cfg: &StoredOidcConfig) -> Result<(), sqlx::Error> {
+    crate::db::organization_secrets::set_secret(
+        pool,
+        crate::db::DEFAULT_ORGANIZATION_ID,
+        OIDC_BOOTSTRAP_SECRET,
+        &cfg.client_secret,
+    )
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, "oidc client secret write failed");
+        sqlx::Error::Protocol("oidc client secret could not be stored".into())
+    })?;
+    set_configs(
+        pool,
+        &[
+            (OIDC_BOOTSTRAP_ISSUER, cfg.issuer.as_str()),
+            (OIDC_BOOTSTRAP_CLIENT_ID, cfg.client_id.as_str()),
+            (
+                OIDC_BOOTSTRAP_REDIRECT_URI,
+                cfg.redirect_uri.as_deref().unwrap_or(""),
+            ),
+            (OIDC_BOOTSTRAP_SCOPES, cfg.scopes.as_deref().unwrap_or("")),
+        ],
+    )
+    .await?;
+    invalidate_config_cache(None);
+    Ok(())
+}
+
 /// Ticket credentials and MCP credentials are the same secret for the
 /// Atlassian and Linear servers; keep both key names in sync.
 pub fn ticket_mcp_key(db_key: &str) -> Option<&'static str> {

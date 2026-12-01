@@ -36,8 +36,24 @@ fn zitadel_managed() -> bool {
 /// Provider-managed auth is only active once the provider can actually start
 /// an OIDC flow. This keeps a fresh/local install recoverable when the
 /// optional ZITADEL mode is selected before its client credentials exist.
-pub(super) async fn provider_managed() -> bool {
-    zitadel_managed() && OidcConfig::enabled()
+pub(super) async fn provider_managed(pool: &DbPool) -> Result<bool, ApiError> {
+    if !zitadel_managed() {
+        return Ok(false);
+    }
+    Ok(OidcConfig::resolve(pool)
+        .await
+        .map_err(ApiError::internal_error)?
+        .is_some())
+}
+
+/// Password sign-in closes by default once an identity provider is configured.
+/// `CODASAURUS_ALLOW_PASSWORD_LOGIN=1` keeps a recovery path for local admins.
+pub(crate) async fn password_login_enabled(pool: &DbPool) -> bool {
+    let provider_configured = OidcConfig::resolve(pool)
+        .await
+        .is_ok_and(|config| config.is_some());
+    !provider_configured
+        || std::env::var("CODASAURUS_ALLOW_PASSWORD_LOGIN").is_ok_and(|value| value.trim() == "1")
 }
 
 fn login_rate_limit() -> u32 {
@@ -224,9 +240,14 @@ pub(crate) async fn login(
     headers: HeaderMap,
     Json(body): Json<LoginBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if provider_managed().await {
+    if provider_managed(&state.pool).await? {
         return Err(ApiError::gone(
             "Local password sign-in is disabled; use the configured ZITADEL sign-in",
+        ));
+    }
+    if !password_login_enabled(&state.pool).await {
+        return Err(ApiError::forbidden(
+            "Password sign-in is disabled; use the identity provider",
         ));
     }
     check_auth_rate_limit(&state.redis, peer.ip(), &headers, &body.email).await?;
@@ -326,20 +347,36 @@ pub(crate) async fn logout(State(state): State<AppState>, headers: HeaderMap) ->
         (status = 401, description = "Authentication required")
     )
 )]
-pub(crate) async fn oidc_status() -> Json<Value> {
-    let enabled = OidcConfig::enabled();
-    let managed = provider_managed().await;
-    Json(json!({
+pub(crate) async fn oidc_status(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let enabled = OidcConfig::resolve(&state.pool)
+        .await
+        .map_err(ApiError::internal_error)?
+        .is_some();
+    let managed = enabled && zitadel_managed();
+    Ok(Json(json!({
         "enabled": enabled,
         "provider": if zitadel_managed() { "zitadel" } else { "oidc" },
         "managed_by_provider": managed,
-        "local_password_enabled": !managed,
-    }))
+        "local_password_enabled": password_login_enabled(&state.pool).await,
+    })))
 }
 
 fn oidc_login_error(err: impl Display) -> ApiError {
     tracing::error!(error = %err, "failed to start OIDC sign-in");
     ApiError::bad_request("Unable to start sign-in")
+}
+
+#[derive(Deserialize)]
+pub(crate) struct OidcLoginParams {
+    idp: Option<String>,
+}
+
+/// ZITADEL organization ids and names are limited to these characters.
+fn valid_idp(idp: &str) -> bool {
+    idp.len() <= 255
+        && idp
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 #[utoipa::path(
@@ -353,10 +390,17 @@ fn oidc_login_error(err: impl Display) -> ApiError {
 )]
 pub(crate) async fn oidc_login(
     State(state): State<AppState>,
+    Query(params): Query<OidcLoginParams>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let cfg =
-        OidcConfig::from_env().ok_or_else(|| ApiError::bad_request("OIDC is not configured"))?;
-    let (url, _state) = oidc::authorization_url(&cfg, &state.redis)
+    let idp = params.idp.as_deref().filter(|idp| !idp.is_empty());
+    if idp.is_some_and(|idp| !valid_idp(idp)) {
+        return Err(ApiError::bad_request("Invalid identity provider"));
+    }
+    let cfg = OidcConfig::resolve(&state.pool)
+        .await
+        .map_err(ApiError::internal_error)?
+        .ok_or_else(|| ApiError::bad_request("OIDC is not configured"))?;
+    let (url, _state) = oidc::authorization_url(&cfg, &state.redis, idp)
         .await
         .map_err(oidc_login_error)?;
     Ok(Redirect::temporary(&url))
@@ -394,8 +438,10 @@ pub(crate) async fn oidc_callback(
     let code_verifier = oidc::take_pending(&state.redis, &state_param)
         .await
         .ok_or_else(|| ApiError::bad_request("invalid or expired OIDC state"))?;
-    let cfg =
-        OidcConfig::from_env().ok_or_else(|| ApiError::bad_request("OIDC is not configured"))?;
+    let cfg = OidcConfig::resolve(&state.pool)
+        .await
+        .map_err(ApiError::internal_error)?
+        .ok_or_else(|| ApiError::bad_request("OIDC is not configured"))?;
     let identity = oidc::exchange_code(&cfg, &code, &code_verifier)
         .await
         .map_err(|_| ApiError::bad_request("Unable to verify the identity provider response"))?;
@@ -411,6 +457,14 @@ pub(crate) async fn oidc_callback(
     .ok_or_else(|| {
         ApiError::forbidden("Sign-in requires a linked account or a verified invited email")
     })?;
+    tracing::info!(
+        email = %email,
+        role = %identity.role,
+        "mirroring the identity provider role onto the default workspace"
+    );
+    db::identities::refresh_zitadel_membership(&state.pool, &email, &identity.role)
+        .await
+        .map_err(ApiError::internal_error)?;
     let token = db::sessions::create_oidc_session(
         &state.pool,
         &email,
@@ -463,8 +517,10 @@ pub(crate) async fn oidc_backchannel_logout(
     headers: HeaderMap,
     Form(body): Form<BackchannelLogoutBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let config =
-        OidcConfig::from_env().ok_or_else(|| ApiError::not_found("OIDC is not configured"))?;
+    let config = OidcConfig::resolve(&state.pool)
+        .await
+        .map_err(ApiError::internal_error)?
+        .ok_or_else(|| ApiError::not_found("OIDC is not configured"))?;
     rate_limit::check_webhook_rate_limit(&state.redis, peer.ip(), &headers).await?;
     let logout = oidc::verify_logout_token(&config, &body.logout_token)
         .await
@@ -473,8 +529,14 @@ pub(crate) async fn oidc_backchannel_logout(
     Ok((StatusCode::OK, [(header::CACHE_CONTROL, "no-store")]))
 }
 
-pub(super) async fn invite_requires_oidc(organization_id: &str) -> bool {
-    organization_id != db::DEFAULT_ORGANIZATION_ID || provider_managed().await
+pub(super) async fn invite_requires_oidc(
+    pool: &DbPool,
+    organization_id: &str,
+) -> Result<bool, ApiError> {
+    if organization_id != db::DEFAULT_ORGANIZATION_ID {
+        return Ok(true);
+    }
+    provider_managed(pool).await
 }
 
 /// GET /api/auth/invite/:token
@@ -500,7 +562,7 @@ pub(crate) async fn invite_info(
         "role": invite.role,
         "expires_at": invite.expires_at,
         "email_locked": invite.email.is_some(),
-        "requires_oidc": invite_requires_oidc(&invite.organization_scope).await,
+        "requires_oidc": invite_requires_oidc(&state.pool, &invite.organization_scope).await?,
     })))
 }
 
@@ -561,7 +623,7 @@ pub(crate) async fn accept_invite(
     let invite = db::invites::get_pending_by_token(&state.pool, &token)
         .await?
         .ok_or_else(|| ApiError::not_found("Invite not found or expired"))?;
-    if invite_requires_oidc(&invite.organization_scope).await {
+    if invite_requires_oidc(&state.pool, &invite.organization_scope).await? {
         return Err(ApiError::gone(
             "Sign in with the identity provider using the invited email",
         ));

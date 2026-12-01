@@ -11,6 +11,7 @@ pub mod github;
 pub mod learning;
 pub mod mcp;
 pub mod mcp_oauth;
+pub mod onboarding;
 pub mod openapi;
 mod organizations;
 pub mod rate_limit;
@@ -49,6 +50,7 @@ pub fn public_router() -> Router<AppState> {
     Router::new()
         .nest("/api/setup", setup::router())
         .nest("/api/auth", auth::router())
+        .nest("/api/onboarding", onboarding::router())
         .merge(openapi::router())
 }
 

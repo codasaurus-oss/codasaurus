@@ -39,6 +39,22 @@ pub async fn consume(store: &StateStore, secret: &str) -> Result<(), ApiError> {
     }
 }
 
+/// Verifies the bootstrap secret and immediately re-arms it, so the setup
+/// wizard can post more than once with the same operator-supplied secret.
+pub async fn validate(store: &StateStore, secret: &str) -> Result<(), ApiError> {
+    consume(store, secret).await?;
+    arm(
+        store,
+        secret,
+        Duration::from_secs(crate::env::u64("CODASAURUS_BOOTSTRAP_TTL_SECS", 900)),
+    )
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, "bootstrap secret re-arm failed");
+        ApiError::internal_error("bootstrap secret re-arm failed")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
