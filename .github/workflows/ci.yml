@@ -139,8 +139,8 @@ jobs:
   dco:
     name: DCO
     # release-please commits are generated; they are not authored by a person
-    # who can add a sign-off.
-    if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'app/github-actions'
+    # who can add a sign-off. Its PRs use the release-please-- head prefix.
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'app/github-actions' && !startsWith(github.event.pull_request.head.ref, 'release-please--')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
