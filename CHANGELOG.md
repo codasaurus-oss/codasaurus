@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/codasaurus-oss/codasaurus/compare/v0.2.1...v0.2.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* **release:** build the dashboard into the archive staging directory ([#82](https://github.com/codasaurus-oss/codasaurus/issues/82)) ([bdc7ed5](https://github.com/codasaurus-oss/codasaurus/commit/bdc7ed5b1e2edbf31db061f343ddbad338767888))
+
 ## [0.2.1](https://github.com/codasaurus-oss/codasaurus/compare/v0.2.0...v0.2.1) (2026-12-01)
 
 
