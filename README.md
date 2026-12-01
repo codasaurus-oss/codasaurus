@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Codasaurus" width="96">
+  <img src="assets/logo.svg" alt="Codasaurus" width="200">
 </p>
 
 <h1 align="center">Codasaurus</h1>
