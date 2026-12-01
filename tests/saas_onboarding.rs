@@ -112,10 +112,9 @@ async fn workspace_selection_requires_membership() {
         .await
         .unwrap();
 
-    let bound =
-        db::identities::bind_session_organization(&pool, &token, user_id, &organization_id)
-            .await
-            .unwrap();
+    let bound = db::identities::bind_session_organization(&pool, &token, user_id, &organization_id)
+        .await
+        .unwrap();
     assert!(!bound, "a non-member cannot select the organization");
 
     let session = db::identities::onboarding_session(&pool, &token)
@@ -192,10 +191,9 @@ async fn local_membership_role_is_preserved() {
         .await
         .unwrap();
 
-    let bound =
-        db::identities::bind_session_organization(&pool, &token, user_id, &organization_id)
-            .await
-            .unwrap();
+    let bound = db::identities::bind_session_organization(&pool, &token, user_id, &organization_id)
+        .await
+        .unwrap();
     assert!(bound);
 
     let role: String = sqlx::query_scalar(
@@ -232,10 +230,9 @@ async fn workspace_binds_the_session() {
         .expect("orgless session resolves");
     assert_eq!(session.organization_id, None);
 
-    let bound =
-        db::identities::bind_session_organization(&pool, &token, user_id, &organization_id)
-            .await
-            .unwrap();
+    let bound = db::identities::bind_session_organization(&pool, &token, user_id, &organization_id)
+        .await
+        .unwrap();
     assert!(bound);
 
     let rebound = db::identities::onboarding_session(&pool, &token)

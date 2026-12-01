@@ -119,11 +119,8 @@ impl OidcConfig {
                 stored.as_ref().and_then(|cfg| cfg.redirect_uri.clone()),
             )
             .unwrap_or_else(|| deployment.oidc_redirect_uri()),
-            scopes: pick(
-                scopes,
-                stored.as_ref().and_then(|cfg| cfg.scopes.clone()),
-            )
-            .unwrap_or_else(|| deployment.oidc_scopes()),
+            scopes: pick(scopes, stored.as_ref().and_then(|cfg| cfg.scopes.clone()))
+                .unwrap_or_else(|| deployment.oidc_scopes()),
         }))
     }
 
@@ -859,10 +856,19 @@ mod tests {
         };
 
         assert_eq!(role(serde_json::json!({"owner": {"123": {}}})), "owner");
-        assert_eq!(role(serde_json::json!({"maintainer": {"123": {}}})), "maintainer");
+        assert_eq!(
+            role(serde_json::json!({"maintainer": {"123": {}}})),
+            "maintainer"
+        );
         assert_eq!(role(serde_json::json!({"viewer": {"123": {}}})), "viewer");
-        assert_eq!(role_from_claims(&serde_json::json!({"sub": "account"})), "viewer");
-        assert_eq!(role(serde_json::json!({"administrator": {"1": {}}})), "viewer");
+        assert_eq!(
+            role_from_claims(&serde_json::json!({"sub": "account"})),
+            "viewer"
+        );
+        assert_eq!(
+            role(serde_json::json!({"administrator": {"1": {}}})),
+            "viewer"
+        );
         assert_eq!(role(serde_json::json!("owner")), "viewer");
         assert_eq!(role(serde_json::json!({})), "viewer");
     }
@@ -894,11 +900,17 @@ mod tests {
         assert_eq!(requested_scopes(&cfg), "openid email");
 
         std::env::set_var("ZITADEL_ISSUER", "https://id.example.test/");
-        assert_eq!(requested_scopes(&cfg), "openid email urn:zitadel:iam:org:project:roles");
+        assert_eq!(
+            requested_scopes(&cfg),
+            "openid email urn:zitadel:iam:org:project:roles"
+        );
 
         std::env::remove_var("ZITADEL_ISSUER");
         std::env::set_var("CODASAURUS_AUTH_MODE", "ZiTaDeL");
-        assert_eq!(requested_scopes(&cfg), "openid email urn:zitadel:iam:org:project:roles");
+        assert_eq!(
+            requested_scopes(&cfg),
+            "openid email urn:zitadel:iam:org:project:roles"
+        );
 
         std::env::remove_var("CODASAURUS_AUTH_MODE");
         std::env::set_var("ZITADEL_ISSUER", "https://unrelated.example.test");
