@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.1](https://github.com/codasaurus-oss/codasaurus/compare/v0.3.0...v0.3.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **auth:** point the login screen at the OIDC endpoints, so GitHub sign-in reports its real state instead of a dead endpoint ([91da034](https://github.com/codasaurus-oss/codasaurus-frontend/commit/91da034))
+* **e2e:** mock the OIDC status endpoint in the sign-in specs ([98533d7](https://github.com/codasaurus-oss/codasaurus-frontend/commit/98533d7))
+
+
 ## [0.3.0](https://github.com/codasaurus-oss/codasaurus/compare/v0.2.2...v0.3.0) (2026-12-01)
 
 
