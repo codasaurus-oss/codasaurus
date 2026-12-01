@@ -4,6 +4,11 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and upload"
+        required: true
 
 permissions:
   contents: write
@@ -11,6 +16,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   BINARY_NAME: codasaurus
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build-release:
@@ -25,6 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ env.RELEASE_TAG }}
           submodules: recursive
 
       - uses: actions-rust-lang/setup-rust-toolchain@v2
@@ -48,8 +55,6 @@ jobs:
           cd codasaurus-frontend
           npm ci
           npm run build
-          mkdir -p "$GITHUB_WORKSPACE/codasaurus-frontend"
-          cp -r dist "$GITHUB_WORKSPACE/codasaurus-frontend/dist"
 
       - name: Build release binary
         env:
@@ -58,17 +63,18 @@ jobs:
 
       - name: Prepare staging directory
         run: |
-          staging="${{ env.BINARY_NAME }}-${{ github.ref_name }}-${{ matrix.target }}"
+          staging="${{ env.BINARY_NAME }}-${{ env.RELEASE_TAG }}-${{ matrix.target }}"
           mkdir -p "$staging"
           cp target/${{ matrix.target }}/release/${{ env.BINARY_NAME }} "$staging/"
           cp README.md LICENSE "$staging/"
-          cp -r codasaurus-frontend "$staging/"
+          mkdir -p "$staging/codasaurus-frontend"
+          cp -r codasaurus-frontend/dist "$staging/codasaurus-frontend/dist"
           echo "$staging"
 
       - name: Package archive
         id: package
         run: |
-          staging="${{ env.BINARY_NAME }}-${{ github.ref_name }}-${{ matrix.target }}"
+          staging="${{ env.BINARY_NAME }}-${{ env.RELEASE_TAG }}-${{ matrix.target }}"
           archive="${staging}.tar.gz"
           tar czf "$archive" "$staging/"
           sha256sum "$archive" > "${archive}.sha256"
@@ -80,7 +86,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: release-archive-${{ matrix.target }}
-          path: ${{ env.BINARY_NAME }}-${{ github.ref_name }}-${{ matrix.target }}.tar.gz*
+          path: ${{ env.BINARY_NAME }}-${{ env.RELEASE_TAG }}-${{ matrix.target }}.tar.gz*
 
   create-release:
     name: Create Release
@@ -89,6 +95,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ env.RELEASE_TAG }}
           fetch-depth: 0
 
       - name: Download release artifacts
@@ -100,5 +107,5 @@ jobs:
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.ref_name }}" "$BINARY_NAME"-*.tar.gz* --clobber
+        run: gh release upload "${{ env.RELEASE_TAG }}" "$BINARY_NAME"-*.tar.gz* --clobber
 
