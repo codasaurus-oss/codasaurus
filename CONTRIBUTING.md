@@ -117,6 +117,22 @@ Optional body for non-obvious context. [Conventional Commits](https://www.conven
 
 Releases and changelog entries are generated from Conventional Commit messages by release-please, so write the commit subject accordingly and do not edit a changelog by hand.
 
+## Brand assets
+
+The supplied pack is the source of truth. Dashboard variants live in `codasaurus-frontend/public/brand/light/` and `codasaurus-frontend/public/brand/dark/`; `assets/` mirrors the files GitHub renders (`logo.svg`, `logo-dark.svg`, `logo.png`, `review-banner.svg`).
+
+Use the supplied SVGs unchanged. Do not recolour, invert, apply CSS filters, crop, or redraw them. The wordmark is outlined artwork, not a font, so do not re-set the name in a typeface.
+
+Theming is per surface:
+
+- The dashboard mark renders both variants and follows the app's `.dark` class.
+- Tab icons follow `prefers-color-scheme` in `index.html`.
+- Three surfaces cannot switch and stay on one file: the web app manifest (`public/brand/manifest.webmanifest`, light set only), the iOS home-screen icon (captured once when added to the home screen), and the GitHub App badge (`assets/logo.png`). Treat these as limits, not bugs.
+
+To add an asset, put it in both theme directories and reference it with an explicit path. Do not share one file across themes or fake a variant with a filter.
+
+The documentation site is a separate repository (`codasaurus-oss/docs`), so its pages are not edited here.
+
 ## Project layout (orientation)
 
 | Repository | Role |
