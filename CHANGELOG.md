@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.1](https://github.com/codasaurus-oss/codasaurus/compare/v0.2.0...v0.2.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **release:** correct dashboard folder and checksum file ([#79](https://github.com/codasaurus-oss/codasaurus/issues/79)) ([305fb08](https://github.com/codasaurus-oss/codasaurus/commit/305fb081016e588964c3a2fff3cf3b7b9f4620c0))
+* **release:** stage dashboard at the served path ([#81](https://github.com/codasaurus-oss/codasaurus/issues/81)) ([b1bf900](https://github.com/codasaurus-oss/codasaurus/commit/b1bf900d17532fcbbff73f566dd87d665fb568fd))
+
 ## [0.2.0](https://github.com/codasaurus-oss/codasaurus/compare/v0.1.0...v0.2.0) (2026-12-01)
 
 
