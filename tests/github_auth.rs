@@ -14,9 +14,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 
-use codasaurus::api::github_auth::{
-    callback_inner, success_response, GithubClient, GithubConfig,
-};
+use codasaurus::api::github_auth::{callback_inner, success_response, GithubClient, GithubConfig};
 use codasaurus::db;
 use codasaurus::redis::StateStore;
 
@@ -57,7 +55,11 @@ fn config() -> GithubConfig {
 }
 
 /// Local mock GitHub. No test needs network access or real credentials.
-async fn mock_github(email: &str, verified: bool, orgs: Value) -> (String, tokio::task::JoinHandle<()>) {
+async fn mock_github(
+    email: &str,
+    verified: bool,
+    orgs: Value,
+) -> (String, tokio::task::JoinHandle<()>) {
     let emails = emails(email, verified);
     let token_route = post(|| async { Json(json!({"access_token": "mock-token"})) });
     let user_route = get(|| async { Json(json!({"id": 424242, "login": "octocat"})) });
@@ -139,18 +141,33 @@ async fn state_replay_is_rejected() {
     let redis = test_redis().await;
     let email = unique_email();
     let org_id = 91_001_i64;
-    let (base, server) = mock_github(&email, true, json!([membership("admin", "acme", org_id)])).await;
+    let (base, server) =
+        mock_github(&email, true, json!([membership("admin", "acme", org_id)])).await;
     let state = seed_state(&redis, None).await;
 
     let first = callback_inner(
-        &client(&base), &pool, &redis, &config(), "code", &state, Some(&state),
+        &client(&base),
+        &pool,
+        &redis,
+        &config(),
+        "code",
+        &state,
+        Some(&state),
     )
     .await
     .expect("first callback succeeds");
-    assert!(success_response(&first).1[0].1.contains("codasaurus_session="));
+    assert!(success_response(&first).1[0]
+        .1
+        .contains("codasaurus_session="));
 
     let replay = callback_inner(
-        &client(&base), &pool, &redis, &config(), "code", &state, Some(&state),
+        &client(&base),
+        &pool,
+        &redis,
+        &config(),
+        "code",
+        &state,
+        Some(&state),
     )
     .await
     .expect_err("state must be single-use");
@@ -168,18 +185,27 @@ async fn browser_state_mismatch_is_rejected_without_consuming_state() {
     let pool = test_pool().await;
     let redis = test_redis().await;
     let email = unique_email();
-    let (base, server) = mock_github(&email, true, json!([membership("admin", "acme", 91_002)])).await;
+    let (base, server) =
+        mock_github(&email, true, json!([membership("admin", "acme", 91_002)])).await;
     let state = seed_state(&redis, None).await;
 
     let err = callback_inner(
-        &client(&base), &pool, &redis, &config(), "code", &state, Some("other-state"),
+        &client(&base),
+        &pool,
+        &redis,
+        &config(),
+        "code",
+        &state,
+        Some("other-state"),
     )
     .await
     .expect_err("cookie must match the state parameter");
     let response = err.into_response();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(response.headers().get(header::LOCATION).is_none());
-    let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
     assert!(String::from_utf8_lossy(&body).contains("state mismatch"));
     assert!(
         redis
@@ -207,17 +233,26 @@ async fn verified_email_linking_preserves_existing_owner_and_sets_session_cookie
     .fetch_one(pool.as_pg())
     .await
     .unwrap();
-    let (base, server) = mock_github(&email, true, json!([membership("member", "acme", org_id)])).await;
+    let (base, server) =
+        mock_github(&email, true, json!([membership("member", "acme", org_id)])).await;
     let state = seed_state(&redis, None).await;
 
     let token = callback_inner(
-        &client(&base), &pool, &redis, &config(), "code", &state, Some(&state),
+        &client(&base),
+        &pool,
+        &redis,
+        &config(),
+        "code",
+        &state,
+        Some(&state),
     )
     .await
     .expect("existing owner can link a GitHub identity");
     let (status, headers) = success_response(&token);
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert!(headers[0].1.contains(&format!("codasaurus_session={token}")));
+    assert!(headers[0]
+        .1
+        .contains(&format!("codasaurus_session={token}")));
     assert_eq!(headers[1].1, "/#/app/dashboard");
     let role: String = sqlx::query_scalar("SELECT role FROM users WHERE id = $1")
         .bind(user_id)
@@ -236,7 +271,8 @@ async fn no_verified_email_creates_nothing() {
     let pool = test_pool().await;
     let redis = test_redis().await;
     let email = unique_email();
-    let (base, server) = mock_github(&email, false, json!([membership("admin", "acme", 91_004)])).await;
+    let (base, server) =
+        mock_github(&email, false, json!([membership("admin", "acme", 91_004)])).await;
     let state = seed_state(&redis, None).await;
     let before: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE email = $1")
         .bind(&email)
@@ -245,7 +281,13 @@ async fn no_verified_email_creates_nothing() {
         .unwrap();
 
     let err = callback_inner(
-        &client(&base), &pool, &redis, &config(), "code", &state, Some(&state),
+        &client(&base),
+        &pool,
+        &redis,
+        &config(),
+        "code",
+        &state,
+        Some(&state),
     )
     .await
     .expect_err("unverified email must fail");
@@ -256,7 +298,10 @@ async fn no_verified_email_creates_nothing() {
         .fetch_one(pool.as_pg())
         .await
         .unwrap();
-    assert_eq!(after, before, "no user may be created without a verified email");
+    assert_eq!(
+        after, before,
+        "no user may be created without a verified email"
+    );
     server.abort();
 }
 
@@ -279,7 +324,13 @@ async fn admin_maps_to_owner_and_member_to_maintainer() {
         .await;
         let state = seed_state(&redis, None).await;
         callback_inner(
-            &client(&base), &pool, &redis, &config(), "code", &state, Some(&state),
+            &client(&base),
+            &pool,
+            &redis,
+            &config(),
+            "code",
+            &state,
+            Some(&state),
         )
         .await
         .expect("callback succeeds");
@@ -319,7 +370,13 @@ async fn selected_org_login_chooses_that_membership() {
     .await;
     let state = seed_state(&redis, Some("second-org")).await;
     callback_inner(
-        &client(&base), &pool, &redis, &config(), "code", &state, Some(&state),
+        &client(&base),
+        &pool,
+        &redis,
+        &config(),
+        "code",
+        &state,
+        Some(&state),
     )
     .await
     .expect("selected membership is active");
@@ -335,13 +392,12 @@ async fn selected_org_login_chooses_that_membership() {
     .await
     .unwrap();
     assert_eq!(mapped, "maintainer");
-    let admin_org: Option<i64> = sqlx::query_scalar(
-        "SELECT github_org_id FROM organizations WHERE github_org_id = $1",
-    )
-    .bind(admin_id)
-    .fetch_optional(pool.as_pg())
-    .await
-    .unwrap();
+    let admin_org: Option<i64> =
+        sqlx::query_scalar("SELECT github_org_id FROM organizations WHERE github_org_id = $1")
+            .bind(admin_id)
+            .fetch_optional(pool.as_pg())
+            .await
+            .unwrap();
     assert_eq!(admin_org, None, "the unselected org must not be created");
     cleanup(&pool, &email, &[admin_id, member_id]).await;
     server.abort();

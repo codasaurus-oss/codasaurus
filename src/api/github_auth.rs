@@ -83,11 +83,7 @@ struct GithubMembership {
 }
 
 impl GithubClient {
-    async fn exchange_code(
-        &self,
-        config: &GithubConfig,
-        code: &str,
-    ) -> Result<String, ApiError> {
+    async fn exchange_code(&self, config: &GithubConfig, code: &str) -> Result<String, ApiError> {
         let response = self
             .http
             .post(&self.token_url)
@@ -112,7 +108,10 @@ impl GithubClient {
             .await
             .map_err(|err| ApiError::upstream("Could not complete GitHub sign-in", err))?;
         if let Some(error) = payload.error {
-            return Err(ApiError::upstream("GitHub rejected the sign-in request", error));
+            return Err(ApiError::upstream(
+                "GitHub rejected the sign-in request",
+                error,
+            ));
         }
         payload
             .access_token
@@ -171,9 +170,7 @@ fn configured(config: &GithubConfig) -> Result<(), ApiError> {
 fn valid_github_login(login: &str) -> bool {
     !login.is_empty()
         && login.len() <= 39
-        && login
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 fn encode(value: &str) -> String {
@@ -185,8 +182,7 @@ fn state_key(state: &str) -> String {
 }
 
 fn state_cookie(state: &str) -> String {
-    let mut cookie =
-        format!("{STATE_COOKIE}={state}; HttpOnly; Path=/; Max-Age=600; SameSite=Lax");
+    let mut cookie = format!("{STATE_COOKIE}={state}; HttpOnly; Path=/; Max-Age=600; SameSite=Lax");
     if auth::cookie_should_be_secure() {
         cookie.push_str("; Secure");
     }
@@ -347,13 +343,10 @@ pub async fn callback_inner(
     )
     .await
     .map_err(ApiError::internal_error)?;
-    let session = db::identities::create_orgless_session(
-        pool,
-        &linked_email,
-        db::sessions::max_age_secs(),
-    )
-    .await
-    .map_err(ApiError::internal_error)?;
+    let session =
+        db::identities::create_orgless_session(pool, &linked_email, db::sessions::max_age_secs())
+            .await
+            .map_err(ApiError::internal_error)?;
     if !db::identities::bind_session_organization(pool, &session, user_id, &organization_id)
         .await
         .map_err(ApiError::internal_error)?

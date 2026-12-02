@@ -200,12 +200,11 @@ pub(crate) async fn create_for_github_member(
     role: &str,
 ) -> Result<String, sqlx::Error> {
     let mut tx = pool.as_pg().begin().await?;
-    let existing: Option<String> = sqlx::query_scalar(
-        "SELECT id::text FROM organizations WHERE github_org_id = $1",
-    )
-    .bind(github_org_id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT id::text FROM organizations WHERE github_org_id = $1")
+            .bind(github_org_id)
+            .fetch_optional(&mut *tx)
+            .await?;
     let id = match existing {
         Some(id) => id,
         None => {
