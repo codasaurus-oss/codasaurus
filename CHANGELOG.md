@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.1](https://github.com/codasaurus-oss/codasaurus/compare/v0.4.0...v0.4.1) (2026-12-02)
+
+
+### Features
+
+* **deploy:** SaaS is the default mode; self-hosted is opt-in via CODASAURUS_MODE
+
+
 ## [0.4.0](https://github.com/codasaurus-oss/codasaurus/compare/v0.3.1...v0.4.0) (2026-12-02)
 
 
