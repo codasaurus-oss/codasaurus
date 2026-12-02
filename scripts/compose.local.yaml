@@ -1,0 +1,14 @@
+# Local-only override: app on host network so browser and app share localhost
+# URLs. Production uses docker-compose.yml alone.
+services:
+  litellm:
+    ports:
+      - "127.0.0.1:4000:4000"
+
+  codasaurus:
+    network_mode: host
+    ports: !reset []
+    environment:
+      DATABASE_URL: postgres://codasaurus:${POSTGRES_PASSWORD}@localhost:5432/codasaurus
+      REDIS_URL: redis://localhost:6379
+      CODASAURUS_BASE_URL: http://localhost:4000/v1

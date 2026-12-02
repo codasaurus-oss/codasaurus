@@ -1,0 +1,28 @@
+# syntax=docker/dockerfile:1
+
+# Runtime-only image assembled from the published release archives. The release
+# workflow extracts each archive into <arch>/ of the build context, so this file
+# never builds or cross-compiles Rust.
+FROM gcr.io/distroless/cc-debian13:nonroot
+
+WORKDIR /app
+
+ARG TARGETARCH
+
+COPY ${TARGETARCH}/codasaurus /app/codasaurus
+COPY ${TARGETARCH}/codasaurus-frontend/dist/ /app/codasaurus-frontend/dist/
+
+ENV PORT=3000 \
+    CODASAURUS_DATA_DIR=/home/nonroot \
+    HOME=/home/nonroot
+
+USER 65532:65532
+
+EXPOSE 3000
+
+# Allow sufficient time for startup and the CLI's 5-second request timeout.
+HEALTHCHECK --interval=30s --timeout=8s --start-period=90s --retries=5 \
+    CMD ["/app/codasaurus", "health", "--ready"]
+
+ENTRYPOINT ["/app/codasaurus"]
+CMD ["serve", "--host", "0.0.0.0"]
