@@ -267,8 +267,15 @@ mod tests {
         let email = format!("{subject}@example.test");
         let issuer = "https://logout.example.test";
         assert_eq!(
-            db::identities::resolve_oidc_sign_in(&pool, issuer, &subject, Some(&email), true)
-                .await?,
+            db::identities::resolve_oidc_sign_in(
+                &pool,
+                issuer,
+                &subject,
+                Some(&email),
+                true,
+                "viewer",
+            )
+            .await?,
             Some(email.clone()),
         );
         let start = chrono::Utc::now().timestamp() - 60;

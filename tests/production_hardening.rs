@@ -27,7 +27,7 @@ fn unique_email(prefix: &str) -> String {
 }
 
 #[tokio::test]
-async fn oidc_identity_survives_email_changes_without_linking_existing_accounts() {
+async fn verified_email_links_identities_without_duplicate_accounts() {
     let pool = test_pool().await;
     let email = unique_email("oidc");
     let issuer = "https://id.example.test";
@@ -35,11 +35,7 @@ async fn oidc_identity_survives_email_changes_without_linking_existing_accounts(
     let resolve = db::identities::resolve_oidc_sign_in;
 
     assert_eq!(
-        resolve(&pool, issuer, &subject, None, true).await.unwrap(),
-        None
-    );
-    assert_eq!(
-        resolve(&pool, issuer, &subject, Some(&email), false)
+        resolve(&pool, issuer, &subject, None, true, "viewer")
             .await
             .unwrap(),
         None
@@ -56,7 +52,7 @@ async fn oidc_identity_survives_email_changes_without_linking_existing_accounts(
     .await
     .unwrap();
     assert_eq!(
-        resolve(&pool, issuer, &subject, Some(&email), false)
+        resolve(&pool, issuer, &subject, Some(&email), false, "viewer")
             .await
             .unwrap()
             .as_deref(),
@@ -80,10 +76,17 @@ async fn oidc_identity_survives_email_changes_without_linking_existing_accounts(
             .unwrap();
     assert!(accepted);
     assert_eq!(
-        resolve(&pool, issuer, &subject, Some("changed@example.test"), false)
-            .await
-            .unwrap()
-            .as_deref(),
+        resolve(
+            &pool,
+            issuer,
+            &subject,
+            Some("changed@example.test"),
+            false,
+            "viewer"
+        )
+        .await
+        .unwrap()
+        .as_deref(),
         Some(email.as_str())
     );
     assert_eq!(
@@ -92,18 +95,35 @@ async fn oidc_identity_survives_email_changes_without_linking_existing_accounts(
             "https://other.example.test",
             &subject,
             Some(&email),
-            true
+            true,
+            "viewer"
         )
         .await
-        .unwrap(),
-        None
+        .unwrap()
+        .as_deref(),
+        Some(email.as_str())
     );
     assert_eq!(
-        resolve(&pool, issuer, "different-subject", Some(&email), true)
-            .await
-            .unwrap(),
-        None
+        resolve(
+            &pool,
+            issuer,
+            "different-subject",
+            Some(&email),
+            true,
+            "viewer"
+        )
+        .await
+        .unwrap()
+        .as_deref(),
+        Some(email.as_str())
     );
+    let users: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE lower(email) = lower($1)")
+            .bind(&email)
+            .fetch_one(pool.as_pg())
+            .await
+            .unwrap();
+    assert_eq!(users, 1);
 }
 
 fn redis_url() -> String {

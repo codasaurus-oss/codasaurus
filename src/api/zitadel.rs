@@ -148,7 +148,7 @@ mod tests {
         let other_email = format!("other-{subject}@example.test");
         for (issuer, email) in [(issuer, &email), (other_issuer, &other_email)] {
             assert_eq!(
-                resolve_oidc_sign_in(&pool, issuer, &subject, Some(email), true).await?,
+                resolve_oidc_sign_in(&pool, issuer, &subject, Some(email), true, "viewer").await?,
                 Some(email.clone())
             );
         }
@@ -195,7 +195,7 @@ mod tests {
         );
         assert!(send("user.reactivated", 1, now).await.is_ok());
         assert_eq!(
-            resolve_oidc_sign_in(&pool, issuer, &subject, Some(&email), true).await?,
+            resolve_oidc_sign_in(&pool, issuer, &subject, Some(&email), true, "viewer").await?,
             None
         );
         assert!(

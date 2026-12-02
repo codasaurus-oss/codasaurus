@@ -1282,6 +1282,194 @@ async fn auth_endpoints_oidc_login_callback_and_status() {
 }
 
 #[tokio::test]
+async fn oidc_login_resolves_github_to_the_stored_numeric_id() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = test_pool().await;
+    let app = app(pool.clone()).await;
+    let keys = [
+        "OIDC_ISSUER",
+        "OIDC_CLIENT_ID",
+        "OIDC_CLIENT_SECRET",
+        "OIDC_REDIRECT_URI",
+        "OIDC_SCOPES",
+        "ZITADEL_ISSUER",
+        "ZITADEL_CLIENT_ID",
+        "ZITADEL_CLIENT_SECRET",
+    ];
+    let previous: Vec<(&str, Option<String>)> = keys
+        .iter()
+        .map(|key| (*key, std::env::var(key).ok()))
+        .collect();
+    for key in keys {
+        std::env::remove_var(key);
+    }
+    db::config::delete_configs(
+        &pool,
+        &[
+            "oidc_bootstrap_issuer",
+            "oidc_bootstrap_client_id",
+            "oidc_bootstrap_redirect_uri",
+            "oidc_bootstrap_scopes",
+        ],
+    )
+    .await
+    .unwrap();
+    db::organization_secrets::delete_secret(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        "oidc_github_idp_id",
+    )
+    .await
+    .unwrap();
+
+    let unconfigured = call(
+        &app,
+        req("GET", "/api/auth/oidc/login?idp=github", None, None),
+    )
+    .await;
+    assert_eq!(
+        unconfigured.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        unconfigured.body
+    );
+    assert!(unconfigured.headers.get(header::LOCATION).is_none());
+
+    let discovery = Router::new().route(
+        "/.well-known/openid-configuration",
+        axum::routing::get(|| async {
+            axum::Json(serde_json::json!({
+                "authorization_endpoint": "https://idp.example.com/authorize",
+                "token_endpoint": "https://idp.example.com/token",
+                "jwks_uri": "https://idp.example.com/jwks"
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, discovery).await.unwrap();
+    });
+    std::env::set_var("OIDC_ISSUER", format!("http://{addr}"));
+    std::env::set_var("OIDC_CLIENT_ID", unique("numeric-idp-client"));
+    std::env::set_var("OIDC_CLIENT_SECRET", "harness-secret");
+    std::env::set_var(
+        "OIDC_REDIRECT_URI",
+        "http://127.0.0.1:3000/api/auth/oidc/callback",
+    );
+    std::env::set_var("OIDC_SCOPES", "openid email");
+
+    let without_id = call(
+        &app,
+        req("GET", "/api/auth/oidc/login?idp=github", None, None),
+    )
+    .await;
+    assert_eq!(
+        without_id.status,
+        StatusCode::TEMPORARY_REDIRECT,
+        "{}",
+        without_id.body
+    );
+    let location = without_id.headers[header::LOCATION].to_str().unwrap();
+    assert!(!location.contains("idp_id="), "{location}");
+
+    db::config::set_oidc_github_idp_id(&pool, "987654321")
+        .await
+        .unwrap();
+    let with_id = call(
+        &app,
+        req("GET", "/api/auth/oidc/login?idp=github", None, None),
+    )
+    .await;
+    assert_eq!(
+        with_id.status,
+        StatusCode::TEMPORARY_REDIRECT,
+        "{}",
+        with_id.body
+    );
+    assert!(with_id.headers[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .contains("idp_id=987654321"));
+
+    db::organization_secrets::delete_secret(
+        &pool,
+        db::DEFAULT_ORGANIZATION_ID,
+        "oidc_github_idp_id",
+    )
+    .await
+    .unwrap();
+    for (key, value) in previous {
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn zitadel_password_override_matches_status_and_unblocks_login() {
+    let _guard = TEST_SERIAL.lock().await;
+    let pool = test_pool().await;
+    let app = app(pool).await;
+    let keys = [
+        "CODASAURUS_AUTH_MODE",
+        "CODASAURUS_ALLOW_PASSWORD_LOGIN",
+        "OIDC_ISSUER",
+        "OIDC_CLIENT_ID",
+        "OIDC_CLIENT_SECRET",
+        "OIDC_REDIRECT_URI",
+        "OIDC_SCOPES",
+    ];
+    let previous: Vec<(&str, Option<String>)> = keys
+        .iter()
+        .map(|key| (*key, std::env::var(key).ok()))
+        .collect();
+    std::env::set_var("CODASAURUS_AUTH_MODE", "zitadel");
+    std::env::set_var("OIDC_ISSUER", "https://zitadel.example.test");
+    std::env::set_var("OIDC_CLIENT_ID", unique("zitadel-client"));
+    std::env::set_var("OIDC_CLIENT_SECRET", "harness-secret");
+    std::env::set_var(
+        "OIDC_REDIRECT_URI",
+        "http://127.0.0.1:3000/api/auth/oidc/callback",
+    );
+    std::env::set_var("OIDC_SCOPES", "openid email");
+    let credentials =
+        || serde_json::json!({"email": unique_email("zitadel-login"), "password": "wrong"});
+
+    std::env::remove_var("CODASAURUS_ALLOW_PASSWORD_LOGIN");
+    let status = call(&app, req("GET", "/api/auth/oidc/status", None, None)).await;
+    let status: serde_json::Value = serde_json::from_str(&status.body).unwrap();
+    assert_eq!(status["local_password_enabled"], false);
+    let blocked = call(
+        &app,
+        req("POST", "/api/auth/login", None, Some(credentials())),
+    )
+    .await;
+    assert_eq!(blocked.status, StatusCode::GONE, "{}", blocked.body);
+
+    std::env::set_var("CODASAURUS_ALLOW_PASSWORD_LOGIN", "1");
+    let status = call(&app, req("GET", "/api/auth/oidc/status", None, None)).await;
+    let status: serde_json::Value = serde_json::from_str(&status.body).unwrap();
+    assert_eq!(status["local_password_enabled"], true);
+    let allowed = call(
+        &app,
+        req("POST", "/api/auth/login", None, Some(credentials())),
+    )
+    .await;
+    assert_ne!(allowed.status, StatusCode::GONE, "{}", allowed.body);
+    assert_ne!(allowed.status, StatusCode::FORBIDDEN, "{}", allowed.body);
+
+    for (key, value) in previous {
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+}
+
+#[tokio::test]
 async fn auth_endpoints_invite_info_and_invalid_token() {
     let _guard = TEST_SERIAL.lock().await;
     let pool = test_pool().await;
@@ -2928,7 +3116,8 @@ async fn organization_switch_scopes_roster_and_revokes_only_removed_memberships(
             "https://identity.example",
             &slug,
             Some(&invited_email),
-            false
+            false,
+            "viewer"
         )
         .await
         .unwrap(),
@@ -2967,7 +3156,8 @@ async fn organization_switch_scopes_roster_and_revokes_only_removed_memberships(
             "https://identity.example",
             &slug,
             Some(&invited_email),
-            false
+            false,
+            "viewer"
         )
         .await
         .unwrap(),

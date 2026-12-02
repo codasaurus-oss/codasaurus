@@ -106,6 +106,8 @@ pub fn router() -> Router<AppState> {
         .route("/oidc/status", get(oidc_status))
         .route("/oidc/login", get(oidc_login))
         .route("/oidc/callback", get(oidc_callback))
+        .route("/github/start", get(super::github_auth::github_start))
+        .route("/github/callback", get(super::github_auth::github_callback))
         .route(
             "/oidc/backchannel-logout",
             post(oidc_backchannel_logout).layer(DefaultBodyLimit::max(16 * 1024)),
@@ -152,7 +154,7 @@ fn secure_cookie_for(public_url: &str, source: PublicUrlSource) -> bool {
     source == PublicUrlSource::Default || public_url.to_ascii_lowercase().starts_with("https://")
 }
 
-fn session_cookie(token: &str, max_age: impl Display) -> String {
+pub(crate) fn session_cookie(token: &str, max_age: impl Display) -> String {
     let mut cookie =
         format!("{SESSION_COOKIE}={token}; HttpOnly; Path=/; Max-Age={max_age}; SameSite=Lax");
     if cookie_should_be_secure() {
@@ -240,12 +242,12 @@ pub(crate) async fn login(
     headers: HeaderMap,
     Json(body): Json<LoginBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if provider_managed(&state.pool).await? {
-        return Err(ApiError::gone(
-            "Local password sign-in is disabled; use the configured ZITADEL sign-in",
-        ));
-    }
     if !password_login_enabled(&state.pool).await {
+        if provider_managed(&state.pool).await? {
+            return Err(ApiError::gone(
+                "Local password sign-in is disabled; use the configured ZITADEL sign-in",
+            ));
+        }
         return Err(ApiError::forbidden(
             "Password sign-in is disabled; use the identity provider",
         ));
@@ -358,6 +360,7 @@ pub(crate) async fn oidc_status(State(state): State<AppState>) -> Result<Json<Va
         "provider": if zitadel_managed() { "zitadel" } else { "oidc" },
         "managed_by_provider": managed,
         "local_password_enabled": password_login_enabled(&state.pool).await,
+        "github_oauth_enabled": super::github_auth::github_oauth_enabled(&deployment()),
     })))
 }
 
@@ -400,7 +403,10 @@ pub(crate) async fn oidc_login(
         .await
         .map_err(ApiError::internal_error)?
         .ok_or_else(|| ApiError::bad_request("OIDC is not configured"))?;
-    let (url, _state) = oidc::authorization_url(&cfg, &state.redis, idp)
+    let resolved_idp = oidc::resolve_idp(&state.pool, idp)
+        .await
+        .map_err(ApiError::internal_error)?;
+    let (url, _state) = oidc::authorization_url(&cfg, &state.redis, resolved_idp.as_deref())
         .await
         .map_err(oidc_login_error)?;
     Ok(Redirect::temporary(&url))
@@ -451,20 +457,11 @@ pub(crate) async fn oidc_callback(
         &identity.subject,
         identity.verified_email.as_deref(),
         deployment().oidc_allow_open_join(),
+        &identity.role,
     )
     .await
     .map_err(ApiError::internal_error)?
-    .ok_or_else(|| {
-        ApiError::forbidden("Sign-in requires a linked account or a verified invited email")
-    })?;
-    tracing::info!(
-        email = %email,
-        role = %identity.role,
-        "mirroring the identity provider role onto the default workspace"
-    );
-    db::identities::refresh_zitadel_membership(&state.pool, &email, &identity.role)
-        .await
-        .map_err(ApiError::internal_error)?;
+    .ok_or_else(|| ApiError::forbidden("Sign-in could not be completed for this identity"))?;
     let token = db::sessions::create_oidc_session(
         &state.pool,
         &email,

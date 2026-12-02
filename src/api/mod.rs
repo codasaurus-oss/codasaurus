@@ -8,6 +8,7 @@ pub mod auth;
 pub mod bootstrap;
 pub mod errors;
 pub mod github;
+pub mod github_auth;
 pub mod learning;
 pub mod mcp;
 pub mod mcp_oauth;

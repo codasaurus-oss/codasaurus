@@ -255,6 +255,26 @@ fn validate_idp(idp: &str) -> Result<()> {
     Ok(())
 }
 
+/// Resolve a requested provider to the value ZITADEL expects in `idp_id`.
+/// `github` is a local alias for the configured numeric provider id; other
+/// validated names pass through unchanged.
+pub(crate) async fn resolve_idp(
+    pool: &crate::db::DbPool,
+    idp: Option<&str>,
+) -> Result<Option<String>> {
+    match idp {
+        Some("github") => Ok(crate::db::config::get_oidc_github_idp_id(pool).await?),
+        Some(name) => Ok(Some(name.to_owned())),
+        None => Ok(None),
+    }
+}
+
+fn append_idp_id(url: &mut String, idp: Option<&str>) {
+    if let Some(idp) = idp {
+        url.push_str(&format!("&idp_id={}", crate::util::url_encode(idp)));
+    }
+}
+
 pub async fn authorization_url(
     cfg: &OidcConfig,
     store: &StateStore,
@@ -269,18 +289,25 @@ pub async fn authorization_url(
     let state = Uuid::new_v4().to_string();
     let (verifier, challenge) = generate_pkce();
     store_pending(store, &state, &verifier).await?;
+    // ZITADEL v4 selects an external IdP through a custom scope, not idp_id.
+    let scopes = match idp {
+        Some(id) => format!(
+            "{} urn:zitadel:iam:org:idp:id:{}",
+            requested_scopes(cfg),
+            id
+        ),
+        None => requested_scopes(cfg),
+    };
     let mut url = format!(
         "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
         disc.authorization_endpoint,
         crate::util::url_encode(&cfg.client_id),
         crate::util::url_encode(&cfg.redirect_uri),
-        crate::util::url_encode(&requested_scopes(cfg)),
+        crate::util::url_encode(&scopes),
         crate::util::url_encode(&state),
         crate::util::url_encode(&challenge),
     );
-    if let Some(idp) = idp {
-        url.push_str(&format!("&idp_id={}", crate::util::url_encode(idp)));
-    }
+    append_idp_id(&mut url, idp);
     Ok((url, state))
 }
 
@@ -882,6 +909,43 @@ mod tests {
         assert!(validate_idp("github.example").is_err());
         assert!(validate_idp("").is_err());
         assert!(validate_idp(&"a".repeat(256)).is_err());
+    }
+
+    #[test]
+    fn append_idp_id_adds_the_provider_only_when_requested() {
+        let base = "https://idp.example.test/authorize?state=s";
+        let mut with_id = base.to_owned();
+        append_idp_id(&mut with_id, Some("123456789"));
+        assert_eq!(with_id, format!("{base}&idp_id=123456789"));
+
+        let mut without_id = base.to_owned();
+        append_idp_id(&mut without_id, None);
+        assert_eq!(without_id, base);
+    }
+
+    #[tokio::test]
+    async fn resolve_idp_maps_github_to_the_stored_numeric_id() -> anyhow::Result<()> {
+        let _db = crate::db::TEST_POOL_LOCK.lock().await;
+        let pool = oidc_test_pool().await?;
+        let org = crate::db::DEFAULT_ORGANIZATION_ID;
+        let key = "oidc_github_idp_id";
+        crate::db::organization_secrets::delete_secret(&pool, org, key).await?;
+
+        assert_eq!(resolve_idp(&pool, None).await?, None);
+        assert_eq!(resolve_idp(&pool, Some("github")).await?, None);
+        assert_eq!(
+            resolve_idp(&pool, Some("google-oauth_2")).await?.as_deref(),
+            Some("google-oauth_2")
+        );
+
+        crate::db::config::set_oidc_github_idp_id(&pool, "123456789").await?;
+        assert_eq!(
+            resolve_idp(&pool, Some("github")).await?.as_deref(),
+            Some("123456789")
+        );
+        crate::db::organization_secrets::delete_secret(&pool, org, key).await?;
+        assert_eq!(resolve_idp(&pool, Some("github")).await?, None);
+        Ok(())
     }
 
     #[tokio::test]

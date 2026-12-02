@@ -189,6 +189,65 @@ pub(crate) async fn set_setting(
     Ok(())
 }
 
+/// Reuse or create the workspace for a GitHub organization, then grant the
+/// member access without overwriting a role they already hold.
+pub(crate) async fn create_for_github_member(
+    pool: &DbPool,
+    user_id: i64,
+    github_org_id: i64,
+    slug: &str,
+    name: &str,
+    role: &str,
+) -> Result<String, sqlx::Error> {
+    let mut tx = pool.as_pg().begin().await?;
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT id::text FROM organizations WHERE github_org_id = $1",
+    )
+    .bind(github_org_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let id = match existing {
+        Some(id) => id,
+        None => {
+            let inserted: Option<String> = sqlx::query_scalar(
+                "INSERT INTO organizations (slug, name, github_org_id) VALUES ($1, $2, $3)
+                 ON CONFLICT (slug) DO NOTHING RETURNING id::text",
+            )
+            .bind(slug)
+            .bind(name)
+            .bind(github_org_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            match inserted {
+                Some(id) => id,
+                None => {
+                    sqlx::query_scalar(
+                        "INSERT INTO organizations (slug, name, github_org_id)
+                         VALUES ($1, $2, $3) RETURNING id::text",
+                    )
+                    .bind(format!("github-{github_org_id}"))
+                    .bind(name)
+                    .bind(github_org_id)
+                    .fetch_one(&mut *tx)
+                    .await?
+                }
+            }
+        }
+    };
+    sqlx::query(
+        "INSERT INTO organization_memberships (organization_id, user_id, role)
+         VALUES ($1::text::uuid, $2, $3)
+         ON CONFLICT (organization_id, user_id) DO NOTHING",
+    )
+    .bind(&id)
+    .bind(user_id)
+    .bind(role)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
 pub(crate) async fn create_for_member(
     pool: &DbPool,
     actor: &str,

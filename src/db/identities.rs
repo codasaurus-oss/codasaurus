@@ -95,7 +95,16 @@ pub async fn resolve_oidc_sign_in(
     subject: &str,
     verified_email: Option<&str>,
     open_join: bool,
+    claimed_role: &str,
 ) -> Result<Option<String>, sqlx::Error> {
+    let Some(email) = verified_email else {
+        return Ok(None);
+    };
+    let claimed_role = if matches!(claimed_role, "owner" | "maintainer" | "viewer") {
+        claimed_role
+    } else {
+        "viewer"
+    };
     let mut tx = pool.as_pg().begin().await?;
 
     // Serialize concurrent enrolments for one identity through the commit. The
@@ -113,38 +122,34 @@ pub async fn resolve_oidc_sign_in(
     .bind(subject)
     .fetch_optional(&mut *tx)
     .await?;
-    let invites: Vec<(i64, String, String, String)> = if let Some(email) = verified_email {
-        sqlx::query_as(
-            "SELECT id, organization_id::text, role, capabilities FROM invites
+    let invites: Vec<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT id, organization_id::text, role, capabilities FROM invites
              WHERE id IN (
                  SELECT DISTINCT ON (organization_id) id FROM invites
                  WHERE lower(email) = $1 AND accepted_at IS NULL AND expires_at > NOW()
                  ORDER BY organization_id, created_at DESC, id DESC
              ) AND accepted_at IS NULL AND expires_at > NOW()
              ORDER BY organization_id FOR UPDATE",
-        )
-        .bind(email)
-        .fetch_all(&mut *tx)
-        .await?
-    } else {
-        Vec::new()
-    };
+    )
+    .bind(email)
+    .fetch_all(&mut *tx)
+    .await?;
 
     let (user_id, email) = if let Some(account) = existing {
         account
     } else {
-        let Some(email) = verified_email else {
-            return Ok(None);
-        };
-        if invites.is_empty() && !open_join {
+        let existing_user: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = lower($1)")
+                .bind(email)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if existing_user.is_none() && invites.is_empty() && !open_join {
             return Ok(None);
         }
-        let default_role = invites
+        let default_capabilities = invites
             .iter()
             .find(|(_, organization, _, _)| organization == DEFAULT_ORGANIZATION_ID)
-            .map_or(("viewer", "[]"), |(_, _, role, capabilities)| {
-                (role.as_str(), capabilities.as_str())
-            });
+            .map_or("[]", |(_, _, _, capabilities)| capabilities.as_str());
         // The compatibility trigger must not enroll a user from a secondary
         // organization's invitation into the default workspace.
         sqlx::query("SET LOCAL codasaurus.explicit_oidc_membership = 'on'")
@@ -157,27 +162,37 @@ pub async fn resolve_oidc_sign_in(
              ON CONFLICT (email) DO NOTHING RETURNING id",
         )
         .bind(email)
-        .bind(default_role.0)
-        .bind(default_role.1)
+        .bind(claimed_role)
+        .bind(default_capabilities)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(id) = id else {
-            // A matching email alone is insufficient to link an existing account.
-            return Ok(None);
+        let id = match id {
+            Some(id) => id,
+            None => {
+                sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = lower($1)")
+                    .bind(email)
+                    .fetch_one(&mut *tx)
+                    .await?
+            }
         };
-        sqlx::query("INSERT INTO oidc_identities (issuer, subject, user_id) VALUES ($1, $2, $3)")
-            .bind(issuer)
-            .bind(subject)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "INSERT INTO oidc_identities (issuer, subject, user_id) VALUES ($1, $2, $3)
+             ON CONFLICT (user_id, issuer) DO NOTHING",
+        )
+        .bind(issuer)
+        .bind(subject)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
         if invites.is_empty() {
             sqlx::query(
                 "INSERT INTO organization_memberships (organization_id, user_id, role)
-                 VALUES ($1::text::uuid, $2, 'viewer')",
+                 VALUES ($1::text::uuid, $2, $3)
+                 ON CONFLICT (organization_id, user_id) DO NOTHING",
             )
             .bind(DEFAULT_ORGANIZATION_ID)
             .bind(id)
+            .bind(claimed_role)
             .execute(&mut *tx)
             .await?;
         }
@@ -227,38 +242,6 @@ pub async fn resolve_oidc_sign_in(
     .await?;
     tx.commit().await?;
     Ok(has_membership.then_some(email))
-}
-
-/// Mirror the identity provider's role onto the single Codasaurus tenant.
-/// Called on every provider sign-in so a local membership can never outlive
-/// the provider grant. ZITADEL organizations are not used for tenancy.
-pub async fn refresh_zitadel_membership(
-    pool: &DbPool,
-    email: &str,
-    role: &str,
-) -> Result<(), sqlx::Error> {
-    if !matches!(role, "owner" | "maintainer" | "viewer") {
-        return Err(sqlx::Error::Protocol(format!(
-            "Unsupported membership role: {role}"
-        )));
-    }
-    let mut tx = pool.as_pg().begin().await?;
-    let user_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = lower($1)")
-        .bind(email)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(sqlx::Error::RowNotFound)?;
-    sqlx::query(
-        "INSERT INTO organization_memberships (organization_id, user_id, role)
-         VALUES ($1::text::uuid, $2, $3)
-         ON CONFLICT (organization_id, user_id) DO UPDATE SET role = EXCLUDED.role",
-    )
-    .bind(DEFAULT_ORGANIZATION_ID)
-    .bind(user_id)
-    .bind(role)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await
 }
 
 fn hash_session_token(token: &str) -> String {
@@ -341,4 +324,130 @@ pub async fn bind_session_organization(
     .await?
     .rows_affected();
     Ok(updated == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{create_pool, test_database_url, TEST_POOL_LOCK};
+
+    async fn test_pool() -> DbPool {
+        create_pool(&test_database_url())
+            .await
+            .expect("create postgres test pool")
+    }
+
+    fn unique_email(prefix: &str) -> String {
+        format!("{prefix}-{}@example.test", uuid::Uuid::new_v4().simple())
+    }
+
+    #[tokio::test]
+    async fn first_sign_in_with_claimed_role_creates_user_and_membership() -> anyhow::Result<()> {
+        let _guard = TEST_POOL_LOCK.lock().await;
+        let pool = test_pool().await;
+        let email = unique_email("first-sign-in");
+        let issuer = "https://claim.example.test";
+        let subject = uuid::Uuid::new_v4().to_string();
+
+        assert_eq!(
+            resolve_oidc_sign_in(&pool, issuer, &subject, Some(&email), true, "maintainer").await?,
+            Some(email.clone())
+        );
+        let (role, membership_role): (String, String) = sqlx::query_as(
+            "SELECT u.role, m.role FROM users u
+             JOIN organization_memberships m ON m.user_id = u.id
+             WHERE lower(u.email) = lower($1)",
+        )
+        .bind(&email)
+        .fetch_one(pool.as_pg())
+        .await?;
+        assert_eq!(role, "maintainer");
+        assert_eq!(membership_role, "maintainer");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn existing_owner_email_links_identity_and_keeps_owner() -> anyhow::Result<()> {
+        let _guard = TEST_POOL_LOCK.lock().await;
+        let pool = test_pool().await;
+        let email = unique_email("owner-link");
+        let issuer = "https://link.example.test";
+        let subject = uuid::Uuid::new_v4().to_string();
+        let owner_id: i64 =
+            sqlx::query_scalar("INSERT INTO users (email, role) VALUES ($1, 'owner') RETURNING id")
+                .bind(&email)
+                .fetch_one(pool.as_pg())
+                .await?;
+        assert_eq!(
+            resolve_oidc_sign_in(&pool, issuer, &subject, Some(&email), false, "viewer").await?,
+            Some(email.clone())
+        );
+        let users: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE lower(email) = lower($1)")
+                .bind(&email)
+                .fetch_one(pool.as_pg())
+                .await?;
+        assert_eq!(users, 1);
+        let linked: i64 = sqlx::query_scalar(
+            "SELECT user_id FROM oidc_identities WHERE issuer = $1 AND subject = $2",
+        )
+        .bind(issuer)
+        .bind(&subject)
+        .fetch_one(pool.as_pg())
+        .await?;
+        assert_eq!(linked, owner_id);
+        let roles: Vec<(String, String)> = sqlx::query_as(
+            "SELECT u.role, m.role FROM users u
+             JOIN organization_memberships m ON m.user_id = u.id
+             WHERE u.id = $1",
+        )
+        .bind(owner_id)
+        .fetch_all(pool.as_pg())
+        .await?;
+        assert_eq!(roles, vec![("owner".to_owned(), "owner".to_owned())]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn closed_join_without_invite_does_not_enroll() -> anyhow::Result<()> {
+        let _guard = TEST_POOL_LOCK.lock().await;
+        let pool = test_pool().await;
+        let email = unique_email("closed-join");
+        let issuer = "https://closed.example.test";
+        let subject = uuid::Uuid::new_v4().to_string();
+
+        assert_eq!(
+            resolve_oidc_sign_in(&pool, issuer, &subject, Some(&email), false, "viewer").await?,
+            None
+        );
+        let users: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE lower(email) = lower($1)")
+                .bind(&email)
+                .fetch_one(pool.as_pg())
+                .await?;
+        assert_eq!(users, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unverified_email_is_rejected_without_creating_anything() -> anyhow::Result<()> {
+        let _guard = TEST_POOL_LOCK.lock().await;
+        let pool = test_pool().await;
+        let issuer = "https://unverified.example.test";
+        let subject = uuid::Uuid::new_v4().to_string();
+
+        assert_eq!(
+            resolve_oidc_sign_in(&pool, issuer, &subject, None, true, "owner").await?,
+            None
+        );
+        let identities: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM oidc_identities WHERE issuer = $1 AND subject = $2",
+        )
+        .bind(issuer)
+        .bind(&subject)
+        .fetch_one(pool.as_pg())
+        .await?;
+        assert_eq!(identities, 0);
+        Ok(())
+    }
 }

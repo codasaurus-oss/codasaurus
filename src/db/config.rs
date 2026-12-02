@@ -286,6 +286,7 @@ const OIDC_BOOTSTRAP_CLIENT_ID: &str = "oidc_bootstrap_client_id";
 const OIDC_BOOTSTRAP_REDIRECT_URI: &str = "oidc_bootstrap_redirect_uri";
 const OIDC_BOOTSTRAP_SCOPES: &str = "oidc_bootstrap_scopes";
 const OIDC_BOOTSTRAP_SECRET: &str = "oidc_client_secret";
+const OIDC_GITHUB_IDP_ID: &str = "oidc_github_idp_id";
 
 /// OIDC settings captured by the setup wizard. The client secret is sealed in
 /// `organization_secrets`; only the remaining fields go to `app_config`.
@@ -361,6 +362,33 @@ pub async fn set_oidc_bootstrap(pool: &DbPool, cfg: &StoredOidcConfig) -> Result
     Ok(())
 }
 
+pub async fn set_oidc_github_idp_id(pool: &DbPool, id: &str) -> Result<(), sqlx::Error> {
+    crate::db::organization_secrets::set_secret(
+        pool,
+        crate::db::DEFAULT_ORGANIZATION_ID,
+        OIDC_GITHUB_IDP_ID,
+        id,
+    )
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, "oidc github idp id write failed");
+        sqlx::Error::Protocol("oidc github idp id could not be stored".into())
+    })
+}
+
+pub async fn get_oidc_github_idp_id(pool: &DbPool) -> Result<Option<String>, sqlx::Error> {
+    crate::db::organization_secrets::get_secret(
+        pool,
+        crate::db::DEFAULT_ORGANIZATION_ID,
+        OIDC_GITHUB_IDP_ID,
+    )
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, "oidc github idp id lookup failed");
+        sqlx::Error::Protocol("oidc github idp id is unavailable".into())
+    })
+}
+
 /// Ticket credentials and MCP credentials are the same secret for the
 /// Atlassian and Linear servers; keep both key names in sync.
 pub fn ticket_mcp_key(db_key: &str) -> Option<&'static str> {
@@ -382,6 +410,24 @@ pub fn mcp_ticket_key(db_key: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn oidc_github_idp_id_round_trips_through_encrypted_storage() -> anyhow::Result<()> {
+        let _guard = crate::db::TEST_POOL_LOCK.lock().await;
+        let pool = crate::db::create_pool(&crate::db::test_database_url()).await?;
+        let org = crate::db::DEFAULT_ORGANIZATION_ID;
+        crate::db::organization_secrets::delete_secret(&pool, org, "oidc_github_idp_id").await?;
+        assert_eq!(get_oidc_github_idp_id(&pool).await?, None);
+
+        set_oidc_github_idp_id(&pool, "123456789").await?;
+        assert_eq!(
+            get_oidc_github_idp_id(&pool).await?.as_deref(),
+            Some("123456789")
+        );
+        crate::db::organization_secrets::delete_secret(&pool, org, "oidc_github_idp_id").await?;
+        assert_eq!(get_oidc_github_idp_id(&pool).await?, None);
+        Ok(())
+    }
 
     #[test]
     fn cache_round_trip_snapshot_and_ttl_disable() {

@@ -1536,6 +1536,8 @@ pub struct OidcBody {
     pub scopes: Option<String>,
     #[serde(default)]
     pub force: Option<bool>,
+    #[serde(default)]
+    pub github_idp_id: Option<String>,
 }
 
 fn require_non_empty(value: &str, field: &str) -> Result<(), ApiError> {
@@ -1603,6 +1605,9 @@ pub(crate) async fn setup_oidc(
         },
     )
     .await?;
+    if let Some(id) = optional(body.github_idp_id) {
+        db::config::set_oidc_github_idp_id(&state.pool, &id).await?;
+    }
 
     Ok(Json(json!({"configured": true, "issuer": issuer})).into_response())
 }
