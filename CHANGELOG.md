@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.0](https://github.com/codasaurus-oss/codasaurus/compare/v0.3.1...v0.4.0) (2026-12-02)
+
+
+### Features
+
+* **auth:** sign in directly with GitHub; derive roles from GitHub organization membership
+* **deploy:** remove ZITADEL from the stack; publish multi-arch container images
+
+
 ## [0.3.1](https://github.com/codasaurus-oss/codasaurus/compare/v0.3.0...v0.3.1) (2026-12-01)
 
 
