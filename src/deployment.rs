@@ -251,8 +251,8 @@ impl DeploymentConfig {
     /// unset is the self-hosted single-workspace deployment.
     pub(crate) fn mode(&self) -> Mode {
         match self.var("CODASAURUS_MODE") {
-            Some(value) if value.eq_ignore_ascii_case("saas") => Mode::Saas,
-            _ => Mode::SelfHosted,
+            Some(value) if value.eq_ignore_ascii_case("selfhosted") => Mode::SelfHosted,
+            _ => Mode::Saas,
         }
     }
 
@@ -504,20 +504,21 @@ mod tests {
     }
 
     #[test]
-    fn mode_defaults_to_self_hosted_and_reads_saas_case_insensitively() {
+    fn mode_defaults_to_saas_and_reads_selfhosted_case_insensitively() {
         assert_eq!(
             DeploymentConfig::from_map(HashMap::new()).mode(),
-            Mode::SelfHosted
+            Mode::Saas
         );
         assert_eq!(
             DeploymentConfig::from_map(map(&[("CODASAURUS_MODE", " SaaS ")])).mode(),
             Mode::Saas
         );
         let unknown = DeploymentConfig::from_map(map(&[("CODASAURUS_MODE", "multi-tenant")]));
-        assert_eq!(unknown.mode(), Mode::SelfHosted);
-        assert_eq!(unknown.mode().as_str(), "selfhosted");
+        assert_eq!(unknown.mode(), Mode::Saas);
+        assert_eq!(unknown.mode().as_str(), "saas");
+        assert!(!DeploymentConfig::from_map(map(&[("CODASAURUS_MODE", "selfhosted")])).is_saas());
         assert!(DeploymentConfig::from_map(map(&[("CODASAURUS_MODE", "saas")])).is_saas());
-        assert!(!unknown.is_saas());
+        assert!(unknown.is_saas());
     }
 
     #[test]
