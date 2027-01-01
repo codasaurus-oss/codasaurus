@@ -26,7 +26,7 @@ RUN if [ "$SKIP_FRONTEND" = "1" ]; then \
 
 
 # Backend build — keep the Rust version aligned with rust-toolchain.toml.
-FROM rust:1.90.0-slim-bookworm AS backend
+FROM rust:1.101.0-slim-bookworm AS backend
 
 WORKDIR /app
 
